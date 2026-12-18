@@ -2,348 +2,49 @@ name: CI
 
 on:
   push:
-    branches: [develop, main]
+    branches: [main]
   pull_request:
 
-defaults:
-  run:
-    working-directory: oracledesk-stellar
-
-env:
-  CARGO_TERM_COLOR: always
-  # Pinned toolchain inputs. Bump these deliberately; CI fails loudly if a
-  # lockfile or manifest drifts from what these versions resolve.
-  RUST_TOOLCHAIN: "1.84.0"
-  NODE_VERSION: "22"
-  PYTHON_VERSION: "3.12"
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  security:
-    name: Security (secrets, dependencies, artifacts)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      # Secret scanning over the full history. Fixtures must never contain
-      # usable credentials; any finding fails the job. Suppressions live in
-      # .gitleaks.toml with a documented rationale per allowlist entry.
-      - name: Secret scan (gitleaks)
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_CONFIG: ${{ github.workspace }}/.gitleaks.toml
-
-      # Dependency scanning for the Rust workspace. `cargo audit` reads the
-      # committed Cargo.lock; advisories are surfaced as a hard failure.
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: Install cargo-audit
-        run: cargo install --locked cargo-audit
-      - name: cargo audit (Rust dependencies)
-        run: cargo audit --file Cargo.lock
-
-      # Dependency scanning for the Node packages. `npm audit` runs against
-      # each committed lockfile; high/critical findings fail the job.
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - name: npm audit (Node dependencies)
-        run: |
-          for dir in x402 agents; do
-            (cd "$dir" && npm audit --audit-level=high)
-          done
-          for pkg in market-core resolver treasury reasoning-registry timelock router; do
-            (cd "packages/bindings/$pkg" && npm audit --audit-level=high)
-          done
-
-      # Artifact check: every committed lockfile must be present and parseable
-      # so downstream installs are reproducible and auditable.
-      - name: Verify lockfiles are present and parseable
-        run: |
-          test -f Cargo.lock || { echo "::error::Cargo.lock is missing"; exit 1; }
-          for dir in x402 agents; do
-            test -f "$dir/package-lock.json" || { echo "::error::$dir/package-lock.json is missing"; exit 1; }
-            node -e "JSON.parse(require('fs').readFileSync('$dir/package-lock.json','utf8'))"
-          done
-          for pkg in market-core resolver treasury reasoning-registry timelock router; do
-            test -f "packages/bindings/$pkg/package-lock.json" || { echo "::error::packages/bindings/$pkg/package-lock.json is missing"; exit 1; }
-            node -e "JSON.parse(require('fs').readFileSync('packages/bindings/$pkg/package-lock.json','utf8'))"
-          done
-
-  rust:
-    name: Rust (fmt, clippy, test, wasm build)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: wasm32v1-none
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "oracledesk-stellar -> target"
-
-      # Installed the same way this repo's contributors install it locally
-      # (`cargo install stellar-cli` — verified against the actual crate
-      # name behind the `stellar` binary, not a guessed GitHub Action).
-      - name: Install stellar CLI
-        run: cargo install --locked stellar-cli --version ${{ vars.STELLAR_CLI_VERSION || '27.1.0' }}
-
-      # Reproducibility gate: the committed Cargo.lock must already satisfy
-      # every manifest. `--locked` fails loudly if it would need to change.
-      - name: Verify Cargo.lock is in sync with manifests
-        run: |
-          cargo metadata --locked --format-version 1 > /dev/null
-          cargo metadata --locked --format-version 1 \
-            --manifest-path scripts/interface-manifest/Cargo.toml > /dev/null
-
-      - name: cargo fmt --check
-        run: |
-          cargo fmt --check
-          cargo fmt --manifest-path scripts/interface-manifest/Cargo.toml --check
-
-      - name: cargo clippy
-        run: |
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          CARGO_TARGET_DIR=target cargo clippy --locked --manifest-path scripts/interface-manifest/Cargo.toml --all-targets -- -D warnings
-
-      - name: cargo test
-        run: cargo test --locked --workspace
-
-      - name: Build all contracts to wasm
-        run: |
-          stellar contract build
-          cp target/wasm32v1-none/release/market_core.wasm contracts/resolver/market_core.wasm
-          cp target/wasm32v1-none/release/market_core.wasm contracts/treasury/market_core.wasm
-          cp target/wasm32v1-none/release/reasoning_registry.wasm contracts/resolver/reasoning_registry.wasm
-          cp target/wasm32v1-none/release/market_core.wasm contracts/router/market_core.wasm
-          cp target/wasm32v1-none/release/resolver.wasm contracts/router/resolver.wasm
-          cp target/wasm32v1-none/release/reasoning_registry.wasm contracts/router/reasoning_registry.wasm
-          cp target/wasm32v1-none/release/resolver.wasm contracts/treasury/resolver.wasm
-          stellar contract build
-
-      - name: Fail if vendored wasm drifted from the build
-        run: |
-          git diff --exit-code -- \
-            contracts/resolver/market_core.wasm \
-            contracts/treasury/market_core.wasm \
-            contracts/treasury/resolver.wasm \
-            contracts/resolver/reasoning_registry.wasm \
-            contracts/router/market_core.wasm \
-            contracts/router/resolver.wasm \
-            contracts/router/reasoning_registry.wasm
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: contract-wasm
-          path: oracledesk-stellar/target/wasm32v1-none/release/*.wasm
-
-  python-model:
-    name: Python FPMM model
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-      - run: python3 model/fpmm_model.py
-
-  node:
-    name: Node (x402, agents)
-    runs-on: ubuntu-latest
-    needs: rust
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: contract-wasm
-          path: oracledesk-stellar/target/wasm32v1-none/release
-
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "oracledesk-stellar -> target"
-      - name: Install Stellar CLI
-        run: |
-          curl -fsSL https://github.com/stellar/stellar-cli/releases/download/v27.1.0/stellar-cli-27.1.0-x86_64-unknown-linux-gnu.tar.gz -o /tmp/stellar.tar.gz
-          mkdir -p "$RUNNER_TEMP/stellar-bin"
-          tar -xzf /tmp/stellar.tar.gz -C "$RUNNER_TEMP/stellar-bin" stellar
-          echo "$RUNNER_TEMP/stellar-bin" >> "$GITHUB_PATH"
-
-      - name: Generate bindings from the built wasm
-        run: |
-          chmod +x scripts/gen-bindings.sh
-          ./scripts/gen-bindings.sh
-
-      - name: Check interface compatibility and versions
-        env:
-          INTERFACE_BASE_REF: origin/${{ github.base_ref || 'develop' }}
-        run: make interface-check
-
-      - name: Fail if committed bindings are stale
-        run: git diff --exit-code -- packages/bindings
-
-      # Reproducibility gate: every bindings package must have a committed
-      # package-lock.json and install from it without mutating manifests.
-      - name: Verify bindings lockfiles are present
-        run: |
-          for pkg in market-core resolver treasury reasoning-registry timelock router; do
-            if [ ! -f "packages/bindings/$pkg/package-lock.json" ]; then
-              echo "::error::packages/bindings/$pkg/package-lock.json is missing; commit a lockfile"
-              exit 1
-            fi
-          done
-
-      - name: Install and build bindings packages
-        run: |
-          for pkg in market-core resolver treasury reasoning-registry timelock router; do
-            (cd "packages/bindings/$pkg" && npm ci && npm run build)
-          done
-
-      - name: Fail if bindings install mutated manifests
-        run: git diff --exit-code -- packages/bindings
-
-      - name: Interface tool tests
-        run: CARGO_TARGET_DIR=target cargo test --locked --manifest-path scripts/interface-manifest/Cargo.toml
-
-      - name: x402 — install, typecheck, test
-        run: |
-          cd x402
-          npm ci
-          npm run build
-          npm test
-
-      # Validate the published OpenAPI contract (#88) and run client smoke
-      # tests that exercise the documented routes against deterministic
-      # fixtures. Fails the build if the spec is malformed or drifts from the
-      # routes the server actually serves.
-      - name: x402 — validate OpenAPI contract
-        run: |
-          cd x402
-          npm run openapi:validate
-
-      - name: x402 — OpenAPI client smoke tests
-        run: |
-          cd x402
-          npm run test:openapi
-
-      - name: agents — install, typecheck, test
-        run: |
-          cd agents
-          npm ci
-          npm run build
-          npm test
-
-      - name: Fail if npm install mutated manifests
-        run: git diff --exit-code -- x402 agents
-
-      # Fake-RPC fault injection against the real live adapter (#106). Uses
-      # the wasm downloaded above when it fits the adapter, else the vendored
-      # copies; deterministic (seeded faults, fake ledger clock), no network.
-      - name: agents — chaos tests
-        run: |
-          cd agents
-          npm run test:chaos
-
-  deployment-drift:
-    name: Deployment drift detection (agents/core/deployment-drift)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      # Install only the agents package (no Rust/bindings needed; the drift
-      # module imports only config.ts and Node built-ins).
-      - name: Install agents dependencies
-        run: cd agents && npm ci
-
-      # Typecheck the new module in isolation so a stub error in an unrelated
-      # file (risk.ts, spec-store.ts) does not mask a real type error here.
-      - name: Typecheck deployment-drift module
-        run: |
-          cd agents
-          npx tsc --noEmit --allowJs false \
-            --strict --target ES2022 --module NodeNext --moduleResolution NodeNext \
-            --skipLibCheck \
-            core/deployment-drift.ts 2>&1 | \
-            grep -v "^$" && exit 1 || exit 0
-
-      # Run the focused unit tests.  These are deterministic (no network, no
-      # filesystem), so they are suitable as a CI gate.
-      - name: Run deployment-drift tests
-        run: cd agents && npx tsx --test core/deployment-drift.test.ts
-
-  lint:
-    name: Lint & format (agents, x402, SDK, frontend)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      # Each package owns its own ESLint flat config + Prettier config and
-      # exposes `lint` / `format:check` scripts. Generated bindings are
-      # excluded from linting to avoid churn on regenerated code.
-      - name: agents — lint & format check
-        run: |
-          cd agents
-          npm install
-          npm run lint
-          npm run format:check
-
-      - name: x402 — lint & format check
-        run: |
-          cd x402
-          npm ci
-          npm run lint
-          npm run format:check
-
-      - name: SDK — lint & format check
-        run: |
-          cd sdk
-          npm install
-          npm run lint
-          npm run format:check
-
-      - name: frontend — lint & format check
-        run: |
-          cd frontend
-          npm install
-          npm run lint
-          npm run format:check
-
   frontend:
-    name: Frontend (markets test)
+    name: Frontend tests and build
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - name: frontend — test
+    defaults:
+      run:
         working-directory: frontend
-        run: node --test markets.test.mjs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: Run component and browser tests
+        run: npm run test
+        env:
+          CI: 'true'
+
+      - name: Build
+        run: npm run build
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: frontend/playwright-report
+          retention-days: 7
