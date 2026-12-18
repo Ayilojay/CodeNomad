@@ -101,28 +101,31 @@
           <p class="trace-viewer-message" id="trace-viewer-message">Enter a trace hash to request the paid trace. Content is shown only after payment and hash/signature verification.</p>
         </div>
         <div class="trace-viewer-content" id="trace-viewer-content" hidden></div>
-        <div class="trace-provenance" id="trace-provenance" hidden aria-labelledby="trace-provenance-title">
-          <div class="section-heading compact">
-            <div><p class="eyebrow">Provenance</p><h3 id="trace-provenance-title">Trace provenance &amp; verification</h3></div>
-            <span class="provenance-source" id="trace-provenance-source" data-source="unknown">Unknown source</span>
-          </div>
-          <dl class="provenance-grid" id="trace-provenance-grid">
-            <div class="provenance-item"><dt>Registry</dt><dd id="provenance-registry">—</dd></div>
-            <div class="provenance-item"><dt>Agent</dt><dd id="provenance-agent">—</dd></div>
-            <div class="provenance-item"><dt>Key identity</dt><dd id="provenance-key">—</dd></div>
-            <div class="provenance-item"><dt>Trace hash</dt><dd id="provenance-hash">—</dd></div>
-            <div class="provenance-item"><dt>Schema version</dt><dd id="provenance-schema">—</dd></div>
-            <div class="provenance-item"><dt>Signature</dt><dd id="provenance-signature" data-state="unknown">—</dd></div>
+        <div class="trace-provenance" id="trace-provenance" aria-labelledby="trace-provenance-title" hidden>
+          <h3 id="trace-provenance-title">Trace provenance &amp; signature verification</h3>
+          <p class="trace-provenance-note">A valid signature proves the trace was authored by the listed key and matches the content hash. It does not prove the strategy is economically sound or profitable.</p>
+          <dl class="trace-provenance-grid">
+            <div class="provenance-item"><dt>Registry</dt><dd id="provenance-registry" data-state="unavailable">Unavailable</dd></div>
+            <div class="provenance-item"><dt>Agent</dt><dd id="provenance-agent" data-state="unavailable">Unavailable</dd></div>
+            <div class="provenance-item"><dt>Key identity</dt><dd id="provenance-key" data-state="unavailable">Unavailable</dd></div>
+            <div class="provenance-item"><dt>Content hash</dt><dd id="provenance-hash" data-state="unavailable">Unavailable</dd></div>
+            <div class="provenance-item"><dt>Schema version</dt><dd id="provenance-schema" data-state="unavailable">Unavailable</dd></div>
+            <div class="provenance-item"><dt>Verification result</dt><dd id="provenance-verification" data-state="unavailable">Unverified</dd></div>
           </dl>
-          <p class="provenance-disclaimer" id="provenance-disclaimer">A valid signature proves the trace was authored by the listed key and matches the on-chain hash. It does not prove the strategy is economically sound.</p>
-          <div class="provenance-actions">
-            <button class="text-button" id="provenance-export" type="button" disabled>Export evidence <span aria-hidden="true">↓</span></button>
-            <span class="provenance-export-note" id="provenance-export-note">Export is available only after verification succeeds.</span>
+          <h4 class="trace-provenance-subtitle">Flow states</h4>
+          <dl class="trace-provenance-grid">
+            <div class="provenance-item"><dt>Payment</dt><dd id="provenance-payment" data-state="unavailable">Not paid</dd></div>
+            <div class="provenance-item"><dt>Retrieval</dt><dd id="provenance-retrieval" data-state="unavailable">Not retrieved</dd></div>
+            <div class="provenance-item"><dt>Hash verification</dt><dd id="provenance-hash-verification" data-state="unavailable">Unverified</dd></div>
+            <div class="provenance-item"><dt>Provenance</dt><dd id="provenance-provenance" data-state="unavailable">Unavailable</dd></div>
+          </dl>
+          <div class="trace-provenance-actions">
+            <button class="text-button" id="trace-export-button" type="button" disabled aria-label="Export offline-verifiable evidence">Export evidence <span aria-hidden="true">↓</span></button>
           </div>
         </div>
       </section>
     </main>
-    <footer><span>ORACLE<span class="footer-accent">DESK</span> · AUTONOMOUS MARKETS</span><span>Built on Stellar / Soroban</span></footer>
+
     <script type="module" src="/app.js"></script>
   </body>
 </html>
