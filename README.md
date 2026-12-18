@@ -4,6 +4,12 @@ OracleDesk is a coordination layer for autonomous agents on Stellar. It exposes 
 x402-style HTTP API for paid agent coordination, backed by Soroban contracts and a
 versioned event stream.
 
+## Architecture map
+
+See [`docs/architecture.md`](docs/architecture.md) for the component and data-flow
+map covering contracts, agents, x402, the frontend, and the future indexer, along
+with trust boundaries, authoritative data sources, and review ownership.
+
 ## x402 API contract
 
 The HTTP surface is described by an OpenAPI 3.1 contract published at

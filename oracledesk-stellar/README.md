@@ -4,6 +4,17 @@ OracleDesk Stellar is the agent and payment layer for the OracleDesk network. It
 provides the x402 payment flow, agent signing utilities, metrics, and the
 payer-facing error taxonomy used to communicate payment outcomes to clients.
 
+## Architecture map
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the maintained component and
+data-flow map covering contracts, agents, x402, the frontend, and the future
+indexer, including trust boundaries and authoritative data sources.
+
+**Review ownership:** the architecture map is owned by the maintainers listed
+in `CODEOWNERS`; changes to component boundaries, trust boundaries, or
+authoritative data sources require review from the owning maintainer of the
+affected component before merge.
+
 ## x402 payer-facing payment error taxonomy
 
 Payers receive a stable, versioned, machine-readable error envelope. The
@@ -172,5 +183,4 @@ cd oracledesk-stellar && go test ./deploy/...
 
 On localnet, run propose, monitor, accept, and verify for one contract, then
 repeat with an intentional expiry and an intentional cancellation to confirm
-recovery paths behave as documented. Record the observed pending-admin state and
-final admin read-back in the change ticket.
+recovery paths behave as documented.
