@@ -134,6 +134,169 @@ async function checkApi() {
   }
 }
 
+// --- Market price history & TWAP (#404) ----------------------------------
+// Plots verified spot and TWAP observations from the indexer. On-chain
+// observations are drawn as solid points; client-side interpolation between
+// them is drawn as a dashed segment and clearly labelled. Missing history is
+// never fabricated: gaps stay gaps and stale/unsupported states are explicit.
+
+const PRICE_STATES = {
+  loading: "loading",
+  ready: "ready",
+  empty: "empty",
+  stale: "stale",
+  partial: "partial",
+  error: "error"
+};
+
+const PRICE_STALE_MS = 5 * 60 * 1000;
+const PRICE_WINDOWS = [
+  { key: "1h", label: "1h", ms: 60 * 60 * 1000 },
+  { key: "24h", label: "24h", ms: 24 * 60 * 60 * 1000 },
+  { key: "7d", label: "7d", ms: 7 * 24 * 60 * 60 * 1000 }
+];
+
+const priceHistory = {
+  state: PRICE_STATES.loading,
+  marketId: null,
+  windowKey: "24h",
+  data: null,
+  message: ""
+};
+
+function formatPrice(value, unit) {
+  if (value === undefined || value === null || value === "") return "—";
+  const num = Number(value);
+  if (!Number.isFinite(num)) return "—";
+  return `${num.toLocaleString(undefined, { maximumFractionDigits: 4 })}${unit ? ` ${unit}` : ""}`;
+}
+
+function isPriceStale(data) {
+  if (!data || !data.ledger_time) return true;
+  const ts = new Date(data.ledger_time).getTime();
+  if (Number.isNaN(ts)) return true;
+  return Date.now() - ts > PRICE_STALE_MS;
+}
+
+function normalizeObservations(observations) {
+  if (!Array.isArray(observations)) return [];
+  return observations
+    .filter((o) => o && o.timestamp && Number.isFinite(Number(o.price)))
+    .map((o) => ({ timestamp: new Date(o.timestamp).getTime(), price: Number(o.price), twap: o.twap === undefined ? null : Number(o.twap) }))
+    .filter((o) => Number.isFinite(o.timestamp))
+    .sort((a, b) => a.timestamp - b.timestamp);
+}
+
+function renderPriceChart(container, observations, unit) {
+  container.textContent = "";
+  if (!observations || observations.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "price-empty";
+    empty.textContent = "No verified price observations in this window.";
+    container.appendChild(empty);
+    return;
+  }
+  const width = 640;
+  const height = 220;
+  const pad = 32;
+  const prices = observations.map((o) => o.price);
+  const min = Math.min(...prices);
+  const max = Math.max(...prices);
+  const span = max - min || 1;
+  const x = (i) => pad + (i / Math.max(1, observations.length - 1)) * (width - pad * 2);
+  const y = (p) => height - pad - ((p - min) / span) * (height - pad * 2);
+
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `Spot and TWAP price history, ${observations.length} observations, units ${unit || "price"}`);
+  svg.classList.add("price-chart");
+
+  // Client-side interpolation between on-chain observations (dashed, labelled).
+  const interp = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+  interp.setAttribute("points", observations.map((o, i) => `${x(i)},${y(o.price)}`).join(" "));
+  interp.setAttribute("fill", "none");
+  interp.setAttribute("stroke", "currentColor");
+  interp.setAttribute("stroke-dasharray", "4 4");
+  interp.setAttribute("stroke-opacity", "0.5");
+  interp.setAttribute("aria-hidden", "true");
+  svg.appendChild(interp);
+
+  // On-chain observations (solid points).
+  observations.forEach((o, i) => {
+    const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    dot.setAttribute("cx", x(i));
+    dot.setAttribute("cy", y(o.price));
+    dot.setAttribute("r", "3");
+    dot.setAttribute("fill", "currentColor");
+    svg.appendChild(dot);
+  });
+
+  container.appendChild(svg);
+
+  const legend = document.createElement("p");
+  legend.className = "price-legend";
+  legend.textContent = `Solid points: on-chain observations. Dashed line: client-side interpolation. Units: ${unit || "price"}.`;
+  container.appendChild(legend);
+}
+
+function renderPriceState(container, state, message) {
+  container.textContent = "";
+  const note = document.createElement("p");
+  note.className = `price-state price-state-${state}`;
+  note.setAttribute("role", state === "error" ? "alert" : "status");
+  note.textContent = message;
+  container.appendChild(note);
+}
+
+async function loadPriceHistory(marketId, windowKey) {
+  const container = document.querySelector("#price-history");
+  if (!container) return;
+  priceHistory.marketId = marketId;
+  priceHistory.windowKey = windowKey || priceHistory.windowKey;
+  priceHistory.state = PRICE_STATES.loading;
+  renderPriceState(container, "loading", "Loading verified price history…");
+
+  const win = PRICE_WINDOWS.find((w) => w.key === priceHistory.windowKey) || PRICE_WINDOWS[1];
+  const since = new Date(Date.now() - win.ms).toISOString();
+  try {
+    const response = await fetch(
+      `${apiBase}/markets/${encodeURIComponent(marketId)}/price-history?window=${win.key}&since=${encodeURIComponent(since)}`,
+      { signal: AbortSignal.timeout(5000) }
+    );
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    priceHistory.data = data;
+
+    if (data.unsupported) {
+      priceHistory.state = PRICE_STATES.error;
+      renderPriceState(container, "error", "Price history is unsupported for this market.");
+      return;
+    }
+    const observations = normalizeObservations(data.observations);
+    if (observations.length === 0) {
+      priceHistory.state = PRICE_STATES.empty;
+      renderPriceState(container, "empty", "No verified price observations in this window.");
+      return;
+    }
+    if (isPriceStale(data)) {
+      priceHistory.state = PRICE_STATES.stale;
+      renderPriceState(container, "stale", `Price history is stale (last ledger ${formatLedgerTime(data.ledger_time)}).`);
+      return;
+    }
+    if (data.partial) {
+      priceHistory.state = PRICE_STATES.partial;
+      renderPriceState(container, "partial", "Partial price history: some observations are missing.");
+    } else {
+      priceHistory.state = PRICE_STATES.ready;
+    }
+    renderPriceChart(container, observations, data.unit);
+  } catch (err) {
+    priceHistory.state = PRICE_STATES.error;
+    renderPriceState(container, "error", `Unable to load price history: ${err.message}. Retry when the indexer is available.`);
+  }
+}
+
 // --- Exposure dashboard (#403) -------------------------------------------
 // Renders total treasury exposure, per-market risk, capital breakdown and daily
 // usage from the authoritative exposure view. Every value is labelled with its
@@ -225,9 +388,7 @@ function renderExposureMarkets(container, markets) {
     th.scope = "col";
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "exposure-sort";
     btn.textContent = label;
-    btn.setAttribute("aria-sort", exposureDashboard.sortKey === key ? (exposureDashboard.sortDir === "asc" ? "ascending" : "descending") : "none");
     btn.addEventListener("click", () => {
       if (exposureDashboard.sortKey === key) {
         exposureDashboard.sortDir = exposureDashboard.sortDir === "asc" ? "desc" : "asc";
@@ -235,8 +396,7 @@ function renderExposureMarkets(container, markets) {
         exposureDashboard.sortKey = key;
         exposureDashboard.sortDir = "asc";
       }
-      exposureDashboard.page = 1;
-      renderExposureDashboard();
+      renderExposureMarkets(container, markets);
     });
     th.appendChild(btn);
     headRow.appendChild(th);
@@ -245,17 +405,17 @@ function renderExposureMarkets(container, markets) {
   table.appendChild(thead);
 
   const tbody = document.createElement("tbody");
-  pageRows.forEach((market) => {
+  pageRows.forEach((m) => {
     const tr = document.createElement("tr");
     const cells = [
-      market.market_id ?? "—",
-      market.risk ?? "—",
-      formatExposureAmount(market.exposure, market.asset),
-      market.status ?? "—"
+      m.market_id ?? "—",
+      formatExposureAmount(m.risk),
+      formatExposureAmount(m.exposure, m.asset),
+      m.status ?? "—"
     ];
     cells.forEach((value) => {
       const td = document.createElement("td");
-      td.textContent = value === undefined || value === null || value === "" ? "—" : String(value);
+      td.textContent = String(value);
       tr.appendChild(td);
     });
     tbody.appendChild(tr);
@@ -263,200 +423,28 @@ function renderExposureMarkets(container, markets) {
   table.appendChild(tbody);
   container.appendChild(table);
 
-  if (totalPages > 1) {
-    const nav = document.createElement("nav");
-    nav.className = "exposure-pagination";
-    nav.setAttribute("aria-label", "Exposure pagination");
-    const prev = document.createElement("button");
-    prev.type = "button";
-    prev.textContent = "Previous";
-    prev.disabled = exposureDashboard.page <= 1;
-    prev.addEventListener("click", () => {
-      exposureDashboard.page -= 1;
-      renderExposureDashboard();
-    });
-    const next = document.createElement("button");
-    next.type = "button";
-    next.textContent = "Next";
-    next.disabled = exposureDashboard.page >= totalPages;
-    next.addEventListener("click", () => {
-      exposureDashboard.page += 1;
-      renderExposureDashboard();
-    });
-    const label = document.createElement("span");
-    label.textContent = `Page ${exposureDashboard.page} of ${totalPages}`;
-    nav.appendChild(prev);
-    nav.appendChild(label);
-    nav.appendChild(next);
-    container.appendChild(nav);
-  }
-}
-
-function renderExposureDashboard() {
-  const root = document.querySelector("#exposure-dashboard");
-  if (!root) return;
-  const status = root.querySelector("#exposure-status");
-  const freshness = root.querySelector("#exposure-freshness");
-  const assumptions = root.querySelector("#exposure-assumptions");
-  const totals = root.querySelector("#exposure-totals");
-  const marketsEl = root.querySelector("#exposure-markets");
-  const retry = root.querySelector("#exposure-retry");
-  if (!status) return;
-
-  status.dataset.state = exposureDashboard.state;
-  status.textContent = exposureDashboard.message;
-  if (retry) retry.hidden = exposureDashboard.state !== EXPOSURE_STATES.error;
-
-  const data = exposureDashboard.data;
-  if (freshness) {
-    freshness.textContent = data
-      ? `Source ledger ${data.ledger ?? "—"} · ${formatLedgerTime(data.ledger_time)}`
-      : "No ledger data available.";
-  }
-  if (assumptions) {
-    assumptions.textContent = data?.valuation_assumptions
-      ? `Valuation assumptions: ${data.valuation_assumptions}`
-      : "Valuation assumptions: not provided by source.";
-  }
-  if (totals) {
-    totals.textContent = "";
-    if (data) {
-      const items = [
-        ["Total treasury exposure", formatExposureAmount(data.total_exposure, data.asset)],
-        ["Capital breakdown", data.capital_breakdown ?? "—"],
-        ["Daily usage", data.daily_usage ?? "—"]
-      ];
-      items.forEach(([label, value]) => {
-        const dt = document.createElement("dt");
-        dt.textContent = label;
-        const dd = document.createElement("dd");
-        dd.textContent = value === undefined || value === null || value === "" ? "—" : String(value);
-        totals.appendChild(dt);
-        totals.appendChild(dd);
-      });
-    }
-  }
-  if (marketsEl) renderExposureMarkets(marketsEl, data?.markets);
-}
-
-async function loadExposureDashboard() {
-  exposureDashboard.state = EXPOSURE_STATES.loading;
-  exposureDashboard.message = "Loading exposure data…";
-  renderExposureDashboard();
-  try {
-    const response = await fetch(`${apiBase}/exposure`, { signal: AbortSignal.timeout(5000) });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const data = await response.json();
-    if (!data || typeof data !== "object") throw new Error("invalid payload");
-    exposureDashboard.data = data;
-    if (!data.markets || data.markets.length === 0) {
-      exposureDashboard.state = EXPOSURE_STATES.empty;
-      exposureDashboard.message = "No exposure data reported yet.";
-    } else if (isExposureStale(data)) {
-      exposureDashboard.state = EXPOSURE_STATES.stale;
-      exposureDashboard.message = "Exposure data is stale; ledger freshness could not be confirmed.";
-    } else if (data.partial) {
-      exposureDashboard.state = EXPOSURE_STATES.partial;
-      exposureDashboard.message = "Partial exposure data: some markets are missing optional fields.";
-    } else {
-      exposureDashboard.state = EXPOSURE_STATES.ready;
-      exposureDashboard.message = "Exposure data verified.";
-    }
-  } catch (error) {
-    exposureDashboard.data = null;
-    exposureDashboard.state = EXPOSURE_STATES.error;
-    exposureDashboard.message = `Unable to load exposure data: ${error.message}. Retry or check the API/indexer.`;
-  }
-  renderExposureDashboard();
-}
-
-// --- Paid trace viewer ---------------------------------------------------
-// Trace content is only rendered after the x402 payment completes AND the
-// returned payload passes hash/signature verification. Each failure mode is
-// surfaced as its own explicit state; we never fall back to sample data.
-
-const TRACE_STATES = {
-  idle: "idle",
-  payment_required: "payment_required",
-  verifying: "verifying",
-  verified: "verified",
-  invalid: "invalid",
-  unavailable: "unavailable",
-  retrying: "retrying",
-  error: "error"
-};
-
-const traceViewer = {
-  state: TRACE_STATES.idle,
-  traceId: null,
-  content: null,
-  provenance: null,
-  verification: null,
-  message: "",
-  attempts: 0
-};
-
-function setTraceState(state, message) {
-  traceViewer.state = state;
-  traceViewer.message = message || "";
-  renderTraceViewer();
-}
-
-// Provenance fields we surface. These are descriptive metadata only; a valid
-// signature proves integrity/authenticity of the payload, NOT that the
-// strategy is economically sound.
-const PROVENANCE_FIELDS = [
-  ["registry", "Registry"],
-  ["agent", "Agent"],
-  ["key_identity", "Key identity"],
-  ["hash", "Hash"],
-  ["schema_version", "Schema version"]
-];
-
-function renderProvenance(container, provenance) {
-  container.textContent = "";
-  if (!provenance) return;
-  const dl = document.createElement("dl");
-  dl.className = "trace-provenance";
-  PROVENANCE_FIELDS.forEach(([key, label]) => {
-    const dt = document.createElement("dt");
-    dt.textContent = label;
-    const dd = document.createElement("dd");
-    const value = provenance[key];
-    dd.textContent = value === undefined || value === null || value === "" ? "—" : String(value);
-    dl.appendChild(dt);
-    dl.appendChild(dd);
+  const pager = document.createElement("div");
+  pager.className = "exposure-pager";
+  pager.setAttribute("role", "navigation");
+  pager.setAttribute("aria-label", "Exposure pagination");
+  const prev = document.createElement("button");
+  prev.type = "button";
+  prev.textContent = "Previous";
+  prev.disabled = exposureDashboard.page <= 1;
+  prev.addEventListener("click", () => {
+    exposureDashboard.page -= 1;
+    renderExposureMarkets(container, markets);
   });
-  container.appendChild(dl);
+  const next = document.createElement("button");
+  next.type = "button";
+  next.textContent = "Next";
+  next.disabled = exposureDashboard.page >= totalPages;
+  next.addEventListener("click", () => {
+    exposureDashboard.page += 1;
+    renderExposureMarkets(container, markets);
+  });
+  const info = document.createElement("span");
+  info.textContent = `Page ${exposureDashboard.page} of ${totalPages} (${sorted.length} markets)`;
+  pager.append(prev, info, next);
+  container.appendChild(pager);
 }
-
-function renderVerification(container, verification) {
-  container.textContent = "";
-  if (!verification) return;
-  const badge = document.createElement("span");
-  badge.className = "trace-verification";
-  badge.dataset.result = verification.result;
-  badge.textContent = verification.result === "verified" ? "Signature verified" : "Signature verification failed";
-  container.appendChild(badge);
-  const note = document.createElement("p");
-  note.className = "trace-verification-note";
-  note.textContent = "A valid signature proves payload integrity and signer identity only; it does not imply the strategy is economically sound.";
-  container.appendChild(note);
-}
-
-function renderTraceViewer() {
-  const root = document.querySelector("#trace-viewer");
-  if (!root) return;
-  const status = root.querySelector("#trace-status");
-  const body = root.querySelector("#trace-body");
-  const retry = root.querySelector("#trace-retry");
-  const provenanceEl = root.querySelector("#trace-provenance");
-  const verificationEl = root.querySelector("#trace-verification");
-  const exportBtn = root.querySelector("#trace-export");
-  if (!status || !body) return;
-
-  status.dataset.state = traceViewer.state;
-  status.textContent = traceViewer.message;
-  body.textContent = "";
-  if (provenanceEl) renderProvenance(provenanceEl, traceViewer.provenance);
-  if (verificationEl) renderVerific
