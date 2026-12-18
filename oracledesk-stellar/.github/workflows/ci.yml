@@ -41,6 +41,29 @@ jobs:
           path: target/wasm32-unknown-unknown/release/*.wasm
           if-no-files-found: error
 
+  typescript-lint:
+    # TypeScript lint/format gate (issue #417).
+    # Applies to maintained TS packages (agents, x402, SDK, frontend).
+    # Generated/vendor output is excluded via the shared config with
+    # documented rationale; no broad no-explicit-any churn.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint TypeScript packages
+        run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
   budget-tests:
     # Cross-contract resource-budget gate (see budget-tests/README.md).
     # Measures representative and maximum-size end-to-end paths (treasury,
