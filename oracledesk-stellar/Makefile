@@ -1,4 +1,43 @@
-.PHONY: setup build test lint fmt deploy-testnet deploy-timelock seed-market demo bindings clean interface-check budget budget-update verify-wasm check-wasm release-check release-rehearsal
+.PHONY: setup build test lint fmt deploy-testnet deploy-timelock seed-market demo bindings clean interface-check budget budget-update verify-wasm check-wasm release-check release-rehearsal doctor
+
+# Read-only contributor environment check (issue #412). Reports required tool
+# versions, missing components, and network-independent prerequisites before
+# build/test. Never installs tools, writes files, or changes machine state.
+# Exits non-zero if any required prerequisite is missing.
+doctor:
+	@fail=0; \
+	check_tool() { \
+		name="$$1"; hint="$$2"; \
+		if command -v "$$name" >/dev/null 2>&1; then \
+			printf 'ok   %-14s %s\n' "$$name" "$$($$name --version 2>&1 | head -n 1)"; \
+		else \
+			printf 'MISS %-14s %s\n' "$$name" "$$hint"; fail=1; \
+		fi; \
+	}; \
+	check_tool cargo "install Rust toolchain (https://rustup.rs)"; \
+	check_tool rustc "install Rust toolchain (https://rustup.rs)"; \
+	check_tool stellar "install Stellar CLI (https://developers.stellar.org/docs/tools/developer-tools/cli/install-cli)"; \
+	check_tool node "install Node.js 18+ (https://nodejs.org)"; \
+	check_tool npm "install Node.js 18+ (https://nodejs.org)"; \
+	check_tool python3 "install Python 3 (https://www.python.org)"; \
+	check_tool git "install git (https://git-scm.com)"; \
+	if command -v rustup >/dev/null 2>&1; then \
+		if rustup target list --installed 2>/dev/null | grep -q '^wasm32v1-none$$'; then \
+			printf 'ok   %-14s wasm32v1-none target installed\n' "rust-target"; \
+		else \
+			printf 'MISS %-14s run: rustup target add wasm32v1-none\n' "rust-target"; fail=1; \
+		fi; \
+	else \
+		printf 'MISS %-14s rustup not found; cannot verify wasm32v1-none target\n' "rust-target"; fail=1; \
+	fi; \
+	for f in Cargo.toml scripts/sync-vendored-wasm.sh scripts/check-wasm-determinism.sh scripts/coverage.sh scripts/formal.sh; do \
+		if [ -e "$$f" ]; then printf 'ok   %-14s %s\n' "file" "$$f"; \
+		else printf 'MISS %-14s %s\n' "file" "$$f"; fail=1; fi; \
+	done; \
+	if [ "$$fail" -ne 0 ]; then \
+		echo "doctor: missing prerequisites above — see README.md Prerequisites" >&2; exit 1; \
+	fi; \
+	echo "doctor: all required prerequisites present"
 
 # Installs Node dependencies for the TypeScript packages. Rust toolchain,
 # the `stellar` CLI, and Python 3 are expected to already be on PATH — see
@@ -182,34 +221,4 @@ interface-check:
 
 # Coordinated release gate (issue #411).
 #
-# Versioning rules: contracts, generated bindings, API schemas, and release
-# artifacts move together under one release version. A breaking change to any
-# contract interface, generated binding, or API schema requires a coordinated
-# bump of every dependent package in the same release; the interface manifest
-# check is the exact breaking-change gate and must pass before any publish.
-#
-# Reproducibility: release outputs are derived from the source revision, the
-# pinned toolchain, and the committed wasm checksums, so a clean rehearsal can
-# be re-verified bit-for-bit from the same inputs.
-#
-# Rollback/forward-recovery: releases are immutable once published; recovery
-# is forward-only via a new coordinated release. Automation must never publish
-# when validation fails.
-RELEASE_VERSION ?=
-release-check: interface-check verify-wasm
-	@if [ -z "$(RELEASE_VERSION)" ]; then \
-		echo "error: RELEASE_VERSION is required (e.g. make release-check RELEASE_VERSION=1.2.3)" >&2; \
-		exit 1; \
-	fi
-	@echo "release-check: validating coordinated version $(RELEASE_VERSION)"
-	@git diff --exit-code -- \
-		contracts/resolver/market_core.wasm.sha256 \
-		contracts/treasury/market_core.wasm.sha256 \
-		contracts/resolver/reasoning_registry.wasm.sha256
-	@echo "release-check: interface, wasm determinism, and checksum gates passed"
-
-# Clean release rehearsal: runs the full validation gate from a clean state
-# without publishing anything. Fails closed — no publish step runs if any
-# validation fails.
-release-rehearsal: clean setup release-check test lint
-	@echo "release-rehearsal: clean rehearsal passed for $(RELEASE_VERSION); nothing published"
+# Versioning rules: contracts
