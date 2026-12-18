@@ -98,10 +98,34 @@
           </label>
           <button class="text-button" id="trace-viewer-submit" type="submit">Request trace <span aria-hidden="true">→</span></button>
         </form>
-        <div class="trace-viewer-status" id="trace-viewer-status" role="status" aria-live="polite" data-state="idle">
-          <p class="trace-viewer-message" id="trace-viewer-message">Enter a trace hash to request the paid trace. Content is shown only after payment and hash/signature verification.</p>
-        </div>
-        <div class="trace-viewer-content" id="trace-viewer-content" hidden></div>
-        <div class="trace-provenance" id="trace-p
+        <div class="trace-viewer-status" id="trace-viewer-status" role="status" aria-live="polite" data-state="idle"></div>
+      </section>
 
-/* … truncated 2306 chars — edit only what you need near the top … */
+      <section class="preferences reveal" id="preferences" aria-labelledby="preferences-heading">
+        <div class="section-heading"><div><p class="eyebrow">Local preferences</p><h2 id="preferences-heading">API endpoint &amp; UI settings</h2></div></div>
+        <form class="preferences-form" id="preferences-form" novalidate>
+          <label class="preferences-field">
+            <span>API base URL</span>
+            <input id="api-url-input" name="apiUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com" aria-describedby="api-url-help api-url-status" />
+          </label>
+          <p class="preferences-help" id="api-url-help">Only https endpoints (or http on localhost) are accepted. Changing the API endpoint requires explicit confirmation because requests may include your wallet address.</p>
+          <label class="preferences-field">
+            <span>Compact density</span>
+            <input id="pref-compact" name="compact" type="checkbox" />
+          </label>
+          <label class="preferences-field">
+            <span>Reduce motion</span>
+            <input id="pref-reduce-motion" name="reduceMotion" type="checkbox" />
+          </label>
+          <div class="preferences-actions">
+            <button class="text-button" id="preferences-save" type="submit">Save preferences</button>
+            <button class="text-button" id="preferences-reset" type="button">Reset to defaults</button>
+          </div>
+          <p class="preferences-status" id="api-url-status" role="status" aria-live="polite" data-state="idle"></p>
+        </form>
+      </section>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
