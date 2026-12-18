@@ -119,6 +119,74 @@
         </div>
       </section>
 
+      <section class="workspace reveal" id="lifecycle-panel" aria-labelledby="lifecycle-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Market lifecycle</p>
+            <h2 id="lifecycle-heading">Resolution evidence</h2>
+          </div>
+          <button class="text-button" type="button" id="lifecycle-refresh" aria-label="Refresh lifecycle and resolution evidence">Refresh evidence <span aria-hidden="true">↻</span></button>
+        </div>
+        <div
+          id="lifecycle-status"
+          class="market-list-status"
+          role="status"
+          aria-live="polite"
+          data-state="loading"
+        >
+          <span class="market-list-status-message" id="lifecycle-message">Loading lifecycle evidence…</span>
+          <button
+            class="text-button"
+            id="lifecycle-retry"
+            type="button"
+            hidden
+            aria-label="Retry loading lifecycle evidence"
+          >Retry <span aria-hidden="true">↻</span></button>
+        </div>
+        <div id="lifecycle-freshness" class="ledger-freshness" aria-live="polite" hidden>
+          <span class="ledger-freshness-label">Ledger sequence</span>
+          <span id="lifecycle-ledger-sequence">—</span>
+          <span class="divider"></span>
+          <span class="ledger-freshness-label">Indexed at</span>
+          <span id="lifecycle-indexed-at">—</span>
+          <span class="divider"></span>
+          <span
+            id="lifecycle-staleness"
+            class="ledger-staleness"
+            data-state="fresh"
+            role="status"
+            aria-live="polite"
+          ></span>
+        </div>
+        <dl class="lifecycle-grid" id="lifecycle-grid" aria-label="Market lifecycle and resolution evidence">
+          <div class="lifecycle-item">
+            <dt>Close time</dt>
+            <dd id="lifecycle-close-time">—</dd>
+          </div>
+          <div class="lifecycle-item">
+            <dt>Resolution rule / version</dt>
+            <dd id="lifecycle-rule">—</dd>
+          </div>
+          <div class="lifecycle-item">
+            <dt>Proposal</dt>
+            <dd id="lifecycle-proposal">—</dd>
+          </div>
+          <div class="lifecycle-item">
+            <dt>Dispute / fallback timing</dt>
+            <dd id="lifecycle-dispute">—</dd>
+          </div>
+          <div class="lifecycle-item">
+            <dt>Final outcome</dt>
+            <dd id="lifecycle-outcome">—</dd>
+          </div>
+          <div class="lifecycle-item">
+            <dt>Evidence</dt>
+            <dd id="lifecycle-evidence">—</dd>
+          </div>
+        </dl>
+        <p class="chart-note" id="lifecycle-note" role="note">Lifecycle fields are sourced from verified chain and indexer state. Missing optional data is shown as unavailable rather than inferred.</p>
+      </section>
+
       <section class="workspace reveal" id="exposure-dashboard" aria-labelledby="exposure-heading">
         <div class="section-heading">
           <div>
@@ -131,52 +199,6 @@
           id="exposure-status"
           class="market-list-status"
           role="status"
-          aria-live="polite"
-          data-state="loading"
-        >
-          <span class="market-list-status-message" id="exposure-message">Loading exposure…</span>
-          <button
-            class="text-button"
-            id="exposure-retry"
-            type="button"
-            hidden
-            aria-label="Retry loading exposure data"
-          >Retry <span aria-hidden="true">↻</span></button>
-        </div>
-        <div id="exposure-freshness" class="ledger-freshness" aria-live="polite" hidden>
-          <span class="ledger-freshness-label">Source ledger</span>
-          <span id="exposure-ledger-sequence">—</span>
-          <span class="divider"></span>
-          <span class="ledger-freshness-label">Indexed at</span>
-          <span id="exposure-ledger-indexed-at">—</span>
-          <span class="divider"></span>
-          <span
-            id="exposure-staleness"
-            class="ledger-staleness"
-            data-state="fresh"
-            role="status"
-            aria-live="polite"
-          ></span>
-        </div>
-        <div class="stats" aria-label="Exposure summary">
-          <article class="stat">
-            <span class="stat-label">Total treasury exposure</span>
-            <strong id="exposure-total">—</strong>
-            <span class="trend" id="exposure-total-assumption">Valuation assumptions pending</span>
-          </article>
-          <article class="stat">
-            <span class="stat-label">Capital breakdown</span>
-            <strong id="exposure-capital">—</strong>
-            <span class="trend" id="exposure-capital-assumption">USDC · 7 decimals</span>
-          </article>
-          <article class="stat">
-            <span class="stat-label">Daily usage</span>
-            <strong id="exposure-daily-usage">—</strong>
-            <span class="trend" id="exposure-daily-usage-assumption">Rolling 24h</span>
-          </article>
-          <article class="stat status-stat">
-            <span class="stat-label">Data completeness</span>
-            <strong id="exposure-completeness">—</strong>
-        
+   
 
-/* … truncated 3915 chars — edit only what you need near the top … */
+/* … truncated 2135 chars — edit only what you need near the top … */
