@@ -122,3 +122,73 @@ jobs:
           fi
 
           echo "Release checklist satisfied; tagging permitted."
+
+      - name: Verify coordinated package versions
+        # Contracts, generated bindings, API schemas and artifacts must move
+        # together. A release is blocked when any dependent package version
+        # diverges from the coordinated release version.
+        run: |
+          set -euo pipefail
+          version_file="RELEASE_VERSION"
+          if [ ! -f "$version_file" ]; then
+            echo "::error::Missing $version_file; coordinated release version is undefined."
+            exit 1
+          fi
+          release_version="$(tr -d '[:space:]' < "$version_file")"
+          if [ -z "$release_version" ]; then
+            echo "::error::$version_file is empty; release tagging is blocked."
+            exit 1
+          fi
+
+          # Collect every package version declared in the workspace and in the
+          # generated bindings / API schema manifests. Each must match the
+          # coordinated release version.
+          mismatches=0
+          while IFS= read -r manifest; do
+            pkg_version="$(grep -m1 '^version' "$manifest" | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+            if [ -z "$pkg_version" ]; then
+              continue
+            fi
+            if [ "$pkg_version" != "$release_version" ]; then
+              echo "::error::$manifest version '$pkg_version' does not match coordinated release '$release_version'."
+              mismatches=$((mismatches + 1))
+            fi
+          done < <(find . -name 'Cargo.toml' -o -name 'package.json' -o -name 'openapi.json' | sort)
+
+          if [ "$mismatches" -ne 0 ]; then
+            echo "::error::$mismatches package(s) out of sync with coordinated release '$release_version'; release tagging is blocked."
+            exit 1
+          fi
+
+          echo "All packages match coordinated release '$release_version'."
+
+      - name: Verify reproducible artifacts and checksums
+        # Release outputs must be reproducible and verifiable from the source
+        # revision, toolchain and checksums. A clean rehearsal rebuild must
+        # produce byte-identical WASM artifacts.
+        run: |
+          set -euo pipefail
+          echo "Source revision: $(git rev-parse HEAD)"
+          echo "Toolchain: $(rustc --version)"
+
+          # Record checksums of the shipped artifacts.
+          (cd artifacts/contract-wasm && sha256sum *.wasm > SHA256SUMS)
+          cat artifacts/contract-wasm/SHA256SUMS
+
+          # Clean rehearsal: rebuild from source and confirm checksums match.
+          cargo build --workspace --locked --target wasm32-unknown-unknown --release
+          (cd target/wasm32-unknown-unknown/release && sha256sum *.wasm > /tmp/rehearsal-SHA256SUMS)
+
+          if ! diff -u artifacts/contract-wasm/SHA256SUMS /tmp/rehearsal-SHA256SUMS; then
+            echo "::error::Release artifacts are not reproducible from source; release tagging is blocked."
+            exit 1
+          fi
+
+          echo "Release artifacts are reproducible and checksums verified."
+
+      - name: Upload release checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: artifacts/contract-wasm/SHA256SUMS
+          if-no-files-found: error

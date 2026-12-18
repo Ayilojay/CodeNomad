@@ -27,6 +27,98 @@ The `bindings-toolchain-matrix` workflow job runs the following combinations:
 - **minimum**: Rust 1.74.0, Node 18.18.0, Stellar CLI 21.0.0
 - **pinned**: Rust 1.79.0, Node 20.11.0, Stellar CLI 21.1.0
 
+## Package versioning and coordinated release flow
+
+### Versioned surfaces
+
+Four surfaces are versioned and released together. A release is a single
+coordinated unit: the contract WASM, its generated bindings, the API schema,
+and the published artifacts must all describe the same source revision.
+
+| Surface | Version source | Artifact |
+| ------- | -------------- | -------- |
+| Contract | `Cargo.toml` `version` per contract crate | `*.wasm` + `interface.json` |
+| Generated bindings | `@oracledesk/bindings-<pkg>` `package.json` `version` | npm tarball (`dist`, `src`, `interface.json`) |
+| API schema | `oracledesk-stellar/api/schema.json` `version` | schema JSON |
+| Release artifacts | release manifest (`release-manifest.json`) | WASM, bindings tarballs, schema, checksums |
+
+### Compatibility rules
+
+- **Contract ↔ bindings**: bindings are generated from the contract's
+  `interface.json` at the same source revision. A bindings package MUST NOT be
+  published unless its `interface.json` matches the built WASM (see checklist
+  row 3).
+- **Contract ↔ API schema**: the API schema version tracks the contract minor
+  version. A contract major bump requires an API schema major bump in the same
+  release.
+- **Bindings ↔ API schema**: bindings and schema are consumed together by the
+  SDK; they share the release manifest `sourceCommit` and must be bumped in the
+  same release PR.
+- **Pre-1.0 convention**: for `0.x` packages, a breaking change maps to a
+  **minor** bump (semver 0.x convention); non-breaking additions map to patch.
+- **Post-1.0 convention**: breaking changes map to **major**, additions to
+  **minor**, fixes to **patch**.
+
+### Breaking-change gate (exact rule)
+
+A change is **breaking** — and therefore requires the corresponding bump on
+*every* dependent surface in the same release — when any of the following is
+true in the `interface.json` diff:
+
+1. A function is removed.
+2. A function's inputs or outputs change (name, type, or order).
+3. A struct field is removed or its type changes.
+4. An enum case is removed or its discriminant changes.
+5. An error variant is removed or its numeric value changes.
+6. An event's fields change.
+
+`scripts/bindings-semver.ts` classifies the diff and emits a changeset. The
+release job **fails** if the classified bump is not reflected in the version of
+the contract, the generated bindings package, and the API schema. A release
+that omits a required dependent package bump is blocked — there is no override.
+
+### Changelog and interface checks
+
+- Every release PR must include a changeset entry for each changed surface.
+- CI runs `bindings-semver` against the last published `interface.json` and the
+  freshly built WASM; a non-empty diff without a matching changeset fails the
+  job.
+- The committed `interface.json` must match the built WASM byte-for-byte after
+  regeneration; drift fails the job.
+
+### Reproducible, verifiable outputs
+
+Release artifacts are reproducible from the tagged source revision and the
+pinned toolchain:
+
+- The release manifest records `sourceCommit`, the pinned toolchain versions
+  (Rust, Node.js, Stellar CLI), and the SHA-256 of every artifact.
+- `sha256sum` of a clean rebuild from the tagged commit must match the manifest
+  checksums; any mismatch fails the release job.
+- A **clean release rehearsal** runs the full pipeline in dry-run mode from a
+  fresh checkout and must produce identical checksums before a real release is
+  allowed.
+
+### Rollback and forward-recovery boundaries
+
+- **Rollback**: a published bindings package or schema can be deprecated but
+  not unpublished; consumers pin the previous version. Contract WASM rollback is
+  only possible before the contract is upgraded on-chain.
+- **Forward recovery**: once a contract upgrade is live, recovery is forward
+  only — publish a corrected release with a higher version and a migration
+  note. Never re-tag or re-publish an existing version.
+- **Boundary**: the release manifest `sourceCommit` is the single source of
+  truth for what was shipped; any artifact whose checksum does not match the
+  manifest is treated as invalid and must be re-released, not patched in place.
+
+### No publish on failed validation
+
+Release automation publishes only after every validation job (toolchain
+matrix, interface/changelog checks, checksum verification, and the review
+checklist gate below) has passed. A failed validation leaves the release
+untagged and unpublished; the operator sees the failing job and must fix and
+re-run.
+
 ## Independent review checklist (release gate)
 
 Every contract release must be accompanied by a completed copy of the
@@ -177,127 +269,6 @@ function classifyDiff(oldSpec: ContractSpec, newSpec: ContractSpec, currentVersi
   for (const [name, _] of newFuncs) {
     if (!oldFuncs.has(name)) {
       changes.push(`Added function: ${name}`);
-      if (!bump || bump === 'patch') bump = 'minor';
-    }
-  }
+      if (!bump || bump === 'patch') 
 
-  // Check errors
-  const oldErrors = new Map(oldSpec.errors.map(e => [e.name, e.value]));
-  const newErrors = new Map(newSpec.errors.map(e => [e.name, e.value]));
-
-  for (const [name, oldVal] of oldErrors) {
-    const newVal = newErrors.get(name);
-    if (newVal !== undefined && newVal !== oldVal) {
-      changes.push(`Renumbered error code: ${name}`);
-      bump = 'major';
-    }
-    if (newVal === undefined) {
-      changes.push(`Removed error: ${name}`);
-      bump = 'major';
-    }
-  }
-
-  for (const [name, _] of newErrors) {
-    if (!oldErrors.has(name)) {
-      changes.push(`Added error: ${name}`);
-      if (!bump || bump === 'patch') bump = 'minor';
-    }
-  }
-
-  // Check structs (field order matters for hashing per ADR-0001)
-  const oldStructs = new Map(oldSpec.structs.map(s => [s.name, s]));
-  const newStructs = new Map(newSpec.structs.map(s => [s.name, s]));
-
-  for (const [name, oldStruct] of oldStructs) {
-    const newStruct = newStructs.get(name);
-    if (!newStruct) {
-      changes.push(`Removed struct: ${name}`);
-      bump = 'major';
-    } else if (JSON.stringify(oldStruct.fields) !== JSON.stringify(newStruct.fields)) {
-      changes.push(`Changed struct fields/order: ${name}`);
-      bump = 'major';
-    }
-  }
-
-  for (const [name, _] of newStructs) {
-    if (!oldStructs.has(name)) {
-      changes.push(`Added struct: ${name}`);
-      if (!bump || bump === 'patch') bump = 'minor';
-    }
-  }
-
-  // Check enums
-  const oldEnums = new Map(oldSpec.enums.map(e => [e.name, e]));
-  const newEnums = new Map(newSpec.enums.map(e => [e.name, e]));
-
-  for (const [name, oldEnum] of oldEnums) {
-    const newEnum = newEnums.get(name);
-    if (!newEnum) {
-      changes.push(`Removed enum: ${name}`);
-      bump = 'major';
-    } else if (JSON.stringify(oldEnum.cases) !== JSON.stringify(newEnum.cases)) {
-      changes.push(`Changed enum variants: ${name}`);
-      bump = 'major';
-    }
-  }
-
-  for (const [name, _] of newEnums) {
-    if (!oldEnums.has(name)) {
-      changes.push(`Added enum: ${name}`);
-      if (!bump || bump === 'patch') bump = 'minor';
-    }
-  }
-
-  // Check events
-  const oldEvents = new Map(oldSpec.events.map(e => [e.name, e]));
-  const newEvents = new Map(newSpec.events.map(e => [e.name, e]));
-
-  for (const [name, oldEvent] of oldEvents) {
-    const newEvent = newEvents.get(name);
-    if (!newEvent) {
-      changes.push(`Removed event: ${name}`);
-      bump = 'major';
-    } else if (JSON.stringify(oldEvent.fields) !== JSON.stringify(newEvent.fields)) {
-      changes.push(`Changed event fields: ${name}`);
-      bump = 'major';
-    }
-  }
-
-  for (const [name, _] of newEvents) {
-    if (!oldEvents.has(name)) {
-      changes.push(`Added event: ${name}`);
-      if (!bump || bump === 'patch') bump = 'minor';
-    }
-  }
-
-  // For pre-1.0 packages, map major → minor (semver 0.x convention)
-  if (bump === 'major' && currentVersion.startsWith('0.')) {
-    bump = 'minor';
-  }
-
-  return { bump, changes };
-}
-
-function writeChangeset(packageName: string, bump: BumpType, changes: string[]) {
-  const hash = createHash('md5').update(Date.now().toString()).digest('hex').slice(0, 8);
-  const changesetDir = '.changeset';
-  mkdirSync(changesetDir, { recursive: true });
-
-  const content = `---
-"@oracledesk/bindings-${packageName}": ${bump}
----
-
-${changes.map(c => `- ${c}`).join('\n')}
-`;
-
-  const filename = `${changesetDir}/${hash}-${packageName}.md`;
-  writeFileSync(filename, content);
-  console.log(`Created changeset: ${filename}`);
-}
-
-function main() {
-  const packageName = process.argv[2];
-  if (!packageName) {
-    console.error('Usage: tsx scripts
-
-/* … truncated 6877 chars — edit only what you need near the top … */
+/* … truncated 3701 chars — edit only what you need near the top … */

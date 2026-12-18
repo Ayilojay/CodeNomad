@@ -1,4 +1,4 @@
-.PHONY: setup build test lint fmt deploy-testnet deploy-timelock seed-market demo bindings clean interface-check budget budget-update
+.PHONY: setup build test lint fmt deploy-testnet deploy-timelock seed-market demo bindings clean interface-check budget budget-update verify-wasm check-wasm release-check release-rehearsal
 
 # Installs Node dependencies for the TypeScript packages. Rust toolchain,
 # the `stellar` CLI, and Python 3 are expected to already be on PATH — see
@@ -179,3 +179,37 @@ interface-check:
 		CARGO_TARGET_DIR=target cargo run --quiet --locked --manifest-path scripts/interface-manifest/Cargo.toml -- \
 		check --pkg-dir packages/bindings/$$pkg --base-ref "$(INTERFACE_BASE_REF)" || exit 1; \
 	done
+
+# Coordinated release gate (issue #411).
+#
+# Versioning rules: contracts, generated bindings, API schemas, and release
+# artifacts move together under one release version. A breaking change to any
+# contract interface, generated binding, or API schema requires a coordinated
+# bump of every dependent package in the same release; the interface manifest
+# check is the exact breaking-change gate and must pass before any publish.
+#
+# Reproducibility: release outputs are derived from the source revision, the
+# pinned toolchain, and the committed wasm checksums, so a clean rehearsal can
+# be re-verified bit-for-bit from the same inputs.
+#
+# Rollback/forward-recovery: releases are immutable once published; recovery
+# is forward-only via a new coordinated release. Automation must never publish
+# when validation fails.
+RELEASE_VERSION ?=
+release-check: interface-check verify-wasm
+	@if [ -z "$(RELEASE_VERSION)" ]; then \
+		echo "error: RELEASE_VERSION is required (e.g. make release-check RELEASE_VERSION=1.2.3)" >&2; \
+		exit 1; \
+	fi
+	@echo "release-check: validating coordinated version $(RELEASE_VERSION)"
+	@git diff --exit-code -- \
+		contracts/resolver/market_core.wasm.sha256 \
+		contracts/treasury/market_core.wasm.sha256 \
+		contracts/resolver/reasoning_registry.wasm.sha256
+	@echo "release-check: interface, wasm determinism, and checksum gates passed"
+
+# Clean release rehearsal: runs the full validation gate from a clean state
+# without publishing anything. Fails closed — no publish step runs if any
+# validation fails.
+release-rehearsal: clean setup release-check test lint
+	@echo "release-rehearsal: clean rehearsal passed for $(RELEASE_VERSION); nothing published"
