@@ -19,8 +19,32 @@
           <option value="future" disabled>Future (unavailable)</option>
         </select>
       </label>
-      <button class="wallet-button" id="wallet-button" type="button"><span class="wallet-dot"></span> Connect wallet</button>
+      <button class="wallet-button" id="wallet-button" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="wallet-panel"><span class="wallet-dot"></span> Connect wallet</button>
     </header>
+
+    <section class="wallet-panel" id="wallet-panel" role="region" aria-label="Wallet connection" hidden>
+      <div class="wallet-panel-row">
+        <span class="wallet-panel-label">Public key</span>
+        <code id="wallet-public-key" class="wallet-public-key">Not connected</code>
+      </div>
+      <div class="wallet-panel-row">
+        <span class="wallet-panel-label">Wallet network</span>
+        <span id="wallet-network" class="wallet-network">—</span>
+      </div>
+      <div class="wallet-panel-row">
+        <span class="wallet-panel-label">Expected network</span>
+        <span id="wallet-expected-network" class="wallet-expected-network">Stellar testnet</span>
+      </div>
+      <div class="wallet-panel-actions">
+        <button class="text-button" id="wallet-connect" type="button">Connect</button>
+        <button class="text-button" id="wallet-disconnect" type="button" hidden>Disconnect</button>
+      </div>
+      <p class="wallet-status" id="wallet-status" role="status" aria-live="polite" data-state="disconnected">Wallet disconnected. Connect a supported Stellar wallet to continue.</p>
+      <div class="wallet-recovery" id="wallet-recovery" hidden>
+        <button class="text-button" id="wallet-retry" type="button">Retry connection</button>
+        <button class="text-button" id="wallet-switch-network" type="button" hidden>Switch wallet network</button>
+      </div>
+    </section>
 
     <main id="main-content" tabindex="-1">
       <section class="intro reveal">
@@ -101,28 +125,6 @@
           <p class="trace-viewer-message" id="trace-viewer-message">Enter a trace hash to request the paid trace. Content is shown only after payment and hash/signature verification.</p>
         </div>
         <div class="trace-viewer-content" id="trace-viewer-content" hidden></div>
-        <div class="trace-provenance" id="trace-provenance" hidden aria-labelledby="trace-provenance-title">
-          <div class="section-heading compact">
-            <div><p class="eyebrow">Provenance</p><h3 id="trace-provenance-title">Trace provenance &amp; verification</h3></div>
-            <span class="provenance-source" id="trace-provenance-source" data-source="unknown">Unknown source</span>
-          </div>
-          <dl class="provenance-grid" id="trace-provenance-grid">
-            <div class="provenance-item"><dt>Registry</dt><dd id="provenance-registry">—</dd></div>
-            <div class="provenance-item"><dt>Agent</dt><dd id="provenance-agent">—</dd></div>
-            <div class="provenance-item"><dt>Key identity</dt><dd id="provenance-key">—</dd></div>
-            <div class="provenance-item"><dt>Trace hash</dt><dd id="provenance-hash">—</dd></div>
-            <div class="provenance-item"><dt>Schema version</dt><dd id="provenance-schema">—</dd></div>
-            <div class="provenance-item"><dt>Signature</dt><dd id="provenance-signature" data-state="unknown">—</dd></div>
-          </dl>
-          <p class="provenance-disclaimer" id="provenance-disclaimer">A valid signature proves the trace was authored by the listed key and matches the on-chain hash. It does not prove the strategy is economically sound.</p>
-          <div class="provenance-actions">
-            <button class="text-button" id="provenance-export" type="button" disabled>Export evidence <span aria-hidden="true">↓</span></button>
-            <span class="provenance-export-note" id="provenance-export-note">Export is available only after verification succeeds.</span>
-          </div>
-        </div>
-      </section>
-    </main>
-    <footer><span>ORACLE<span class="footer-accent">DESK</span> · AUTONOMOUS MARKETS</span><span>Built on Stellar / Soroban</span></footer>
-    <script type="module" src="/app.js"></script>
-  </body>
-</html>
+        <div class="trace-provenance" id="trace-p
+
+/* … truncated 1890 chars — edit only what you need near the top … */
