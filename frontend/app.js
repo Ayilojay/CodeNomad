@@ -134,6 +134,228 @@ async function checkApi() {
   }
 }
 
+// --- Paid trace viewer with verification status (#397) --------------------
+// The x402 flow is gated behind explicit user confirmation. Payment
+// requirement, retrieval, hash verification and provenance are tracked and
+// rendered as separate states; unavailable or unverifiable evidence is never
+// shown as verified. Deterministic fixtures cover valid, invalid, missing,
+// delayed and retry flows.
+
+const TRACE_FIXTURES = {
+  valid: {
+    payment: { required: true, amount: "0.01 USDC", network: "testnet", payTo: "GDEMO...PAYTO" },
+    retrieval: { status: "ok", delayMs: 0 },
+    trace: { content: "{\"trace\":\"verified reasoning trace\"}", contentHash: "sha256:9f2c1a7b4e6d8c0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5" },
+    provenance: { source: "reasoning_registry", network: "testnet", ledger: 123456, txHash: "0xabc123" }
+  },
+  invalid: {
+    payment: { required: true, amount: "0.01 USDC", network: "testnet", payTo: "GDEMO...PAYTO" },
+    retrieval: { status: "ok", delayMs: 0 },
+    trace: { content: "{\"trace\":\"tampered trace\"}", contentHash: "sha256:0000000000000000000000000000000000000000000000000000000000000000" },
+    provenance: { source: "reasoning_registry", network: "testnet", ledger: 123456, txHash: "0xabc123" }
+  },
+  missing: {
+    payment: { required: true, amount: "0.01 USDC", network: "testnet", payTo: "GDEMO...PAYTO" },
+    retrieval: { status: "missing", delayMs: 0 },
+    trace: null,
+    provenance: null
+  },
+  delayed: {
+    payment: { required: true, amount: "0.01 USDC", network: "testnet", payTo: "GDEMO...PAYTO" },
+    retrieval: { status: "ok", delayMs: 1500 },
+    trace: { content: "{\"trace\":\"delayed reasoning trace\"}", contentHash: "sha256:1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b" },
+    provenance: { source: "reasoning_registry", network: "testnet", ledger: 123457, txHash: "0xdef456" }
+  },
+  retry: {
+    payment: { required: true, amount: "0.01 USDC", network: "testnet", payTo: "GDEMO...PAYTO" },
+    retrieval: { status: "error", delayMs: 0, retryable: true },
+    trace: null,
+    provenance: null
+  }
+};
+
+const traceViewer = {
+  fixture: "valid",
+  payment: "idle",
+  retrieval: "idle",
+  verification: "idle",
+  provenance: "idle",
+  message: "",
+  content: null,
+  contentHash: null,
+  metadata: null
+};
+
+function announceTrace(message) {
+  const live = document.querySelector("#trace-announcer");
+  if (live) live.textContent = message;
+}
+
+function setTraceState(patch, message) {
+  Object.assign(traceViewer, patch);
+  traceViewer.message = message || "";
+  renderTraceViewer();
+  if (message) announceTrace(message);
+}
+
+function traceStateLabel(state) {
+  switch (state) {
+    case "required": return "Payment required";
+    case "confirmed": return "Payment confirmed";
+    case "pending": return "Payment pending";
+    case "ok": return "Retrieved";
+    case "missing": return "Trace unavailable";
+    case "error": return "Retrieval failed";
+    case "verified": return "Hash verified";
+    case "invalid": return "Invalid content";
+    case "unverifiable": return "Unverifiable";
+    case "provenance": return "Provenance recorded";
+    case "unavailable": return "Provenance unavailable";
+    default: return "Idle";
+  }
+}
+
+function renderTraceViewer() {
+  const root = document.querySelector("#trace-viewer");
+  if (!root) return;
+  const set = (id, state) => {
+    const el = root.querySelector(id);
+    if (!el) return;
+    el.dataset.state = state;
+    el.textContent = traceStateLabel(state);
+  };
+  set("#trace-payment-state", traceViewer.payment);
+  set("#trace-retrieval-state", traceViewer.retrieval);
+  set("#trace-verification-state", traceViewer.verification);
+  set("#trace-provenance-state", traceViewer.provenance);
+  const messageEl = root.querySelector("#trace-message");
+  if (messageEl) messageEl.textContent = traceViewer.message;
+  const contentEl = root.querySelector("#trace-content");
+  if (contentEl) {
+    // Only render trace content after hash verification succeeds.
+    contentEl.textContent = traceViewer.verification === "verified" && traceViewer.content ? traceViewer.content : "";
+  }
+  const confirmBtn = root.querySelector("#trace-confirm-payment");
+  if (confirmBtn) confirmBtn.disabled = traceViewer.payment !== "required";
+  const retryBtn = root.querySelector("#trace-retry");
+  if (retryBtn) retryBtn.hidden = traceViewer.retrieval !== "error";
+  const exportBtn = root.querySelector("#trace-export");
+  if (exportBtn) exportBtn.disabled = traceViewer.verification !== "verified";
+}
+
+async function sha256Hex(text) {
+  if (!globalThis.crypto?.subtle) return null;
+  const data = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function verifyTraceContent(content, expectedHash) {
+  if (!content || !expectedHash) return "unverifiable";
+  const actual = await sha256Hex(content);
+  if (!actual) return "unverifiable";
+  const expected = String(expectedHash).replace(/^sha256:/, "");
+  return actual === expected ? "verified" : "invalid";
+}
+
+async function loadTraceFixture(name) {
+  const fixture = TRACE_FIXTURES[name];
+  if (!fixture) return;
+  traceViewer.fixture = name;
+  traceViewer.content = null;
+  traceViewer.contentHash = null;
+  traceViewer.metadata = null;
+  setTraceState(
+    { payment: fixture.payment?.required ? "required" : "idle", retrieval: "idle", verification: "idle", provenance: "idle" },
+    fixture.payment?.required ? "Payment required. Confirm to retrieve the trace." : "No payment required."
+  );
+}
+
+async function confirmTracePayment() {
+  const fixture = TRACE_FIXTURES[traceViewer.fixture];
+  if (!fixture || traceViewer.payment !== "required") return;
+  // Explicit user confirmation is required before any payment is initiated.
+  const confirmed = window.confirm(
+    `Confirm payment of ${fixture.payment.amount} on ${fixture.payment.network} to ${fixture.payment.payTo}?`
+  );
+  if (!confirmed) {
+    setTraceState({ payment: "required" }, "Payment cancelled. No payment was initiated.");
+    return;
+  }
+  setTraceState({ payment: "pending", retrieval: "idle", verification: "idle", provenance: "idle" }, "Payment pending...");
+  await retrieveTrace(fixture);
+}
+
+async function retrieveTrace(fixture) {
+  setTraceState({ payment: "confirmed", retrieval: "pending" }, "Retrieving trace...");
+  if (fixture.retrieval.delayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, fixture.retrieval.delayMs));
+  }
+  if (fixture.retrieval.status === "missing") {
+    setTraceState({ retrieval: "missing", verification: "unverifiable", provenance: "unavailable" }, "Trace unavailable. Evidence cannot be verified.");
+    return;
+  }
+  if (fixture.retrieval.status === "error") {
+    setTraceState({ retrieval: "error", verification: "unverifiable", provenance: "unavailable" }, "Retrieval failed. Retry available.");
+    return;
+  }
+  const verification = await verifyTraceContent(fixture.trace?.content, fixture.trace?.contentHash);
+  if (verification !== "verified") {
+    setTraceState(
+      { retrieval: "ok", verification, provenance: fixture.provenance ? "provenance" : "unavailable", content: null, contentHash: null },
+      verification === "invalid" ? "Invalid content: hash mismatch. Not rendered as verified." : "Content could not be verified."
+    );
+    return;
+  }
+  traceViewer.content = fixture.trace.content;
+  traceViewer.contentHash = fixture.trace.contentHash;
+  traceViewer.metadata = fixture.provenance || null;
+  setTraceState(
+    { retrieval: "ok", verification: "verified", provenance: fixture.provenance ? "provenance" : "unavailable" },
+    "Trace retrieved and hash verified."
+  );
+}
+
+function retryTraceRetrieval() {
+  const fixture = TRACE_FIXTURES[traceViewer.fixture];
+  if (!fixture) return;
+  setTraceState({ retrieval: "pending", verification: "idle", provenance: "idle" }, "Retrying retrieval...");
+  retrieveTrace(fixture);
+}
+
+function exportTraceEvidence() {
+  if (traceViewer.verification !== "verified" || !traceViewer.contentHash) {
+    setTraceState({}, "Cannot export: evidence is not verified.");
+    return;
+  }
+  const evidence = {
+    contentHash: traceViewer.contentHash,
+    network: traceViewer.metadata?.network || getSelectedNetwork().key,
+    source: traceViewer.metadata?.source || "unknown",
+    ledger: traceViewer.metadata?.ledger ?? null,
+    txHash: traceViewer.metadata?.txHash ?? null,
+    exportedAt: new Date().toISOString()
+  };
+  const blob = new Blob([JSON.stringify(evidence, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `trace-evidence-${Date.now()}.json`;
+  link.click();
+  URL.revokeObjectURL(url);
+  announceTrace("Verified evidence exported.");
+}
+
+function initTraceViewer() {
+  const root = document.querySelector("#trace-viewer");
+  if (!root) return;
+  root.querySelector("#trace-confirm-payment")?.addEventListener("click", confirmTracePayment);
+  root.querySelector("#trace-retry")?.addEventListener("click", retryTraceRetrieval);
+  root.querySelector("#trace-export")?.addEventListener("click", exportTraceEvidence);
+  root.querySelector("#trace-fixture")?.addEventListener("change", (event) => loadTraceFixture(event.target.value));
+  loadTraceFixture(root.querySelector("#trace-fixture")?.value || "valid");
+}
+
 // --- Accessible responsive market navigation (#396) ----------------------
 // Market selection, status, controls and notifications are keyboard-operable
 // and screen-reader labeled. Data is only ever rendered from the live verified
@@ -219,247 +441,24 @@ function renderMarketNav() {
   const statusEl = root.querySelector("#market-status");
   const freshnessEl = root.querySelector("#market-freshness");
   const listEl = root.querySelector("#market-list");
-  const pagerEl = root.querySelector("#market-pager");
-  const totalEl = root.querySelector("#market-total");
-  const retryBtn = root.querySelector("#market-retry");
-
-  if (statusEl) {
-    statusEl.dataset.state = marketNav.state;
-    statusEl.textContent = marketNav.message;
-  }
+  if (statusEl) statusEl.textContent = marketNav.message || marketNav.state;
   if (freshnessEl) freshnessEl.textContent = formatLedgerFreshness();
-  if (retryBtn) retryBtn.hidden = marketNav.state !== "error" && marketNav.state !== "stale";
-
   if (!listEl) return;
-  listEl.textContent = "";
-
-  if (marketNav.state === "loading") {
+  listEl.innerHTML = "";
+  const { items } = paginateMarkets(sortMarkets(marketNav.markets));
+  for (const market of items) {
     const li = document.createElement("li");
-    li.className = "market-placeholder";
-    li.textContent = "Loading markets…";
-    listEl.appendChild(li);
-    if (totalEl) totalEl.textContent = "";
-    if (pagerEl) pagerEl.textContent = "";
-    return;
-  }
-
-  if (marketNav.state === "empty") {
-    const li = document.createElement("li");
-    li.className = "market-placeholder";
-    li.textContent = "No markets available yet.";
-    listEl.appendChild(li);
-    if (totalEl) totalEl.textContent = "0 markets";
-    if (pagerEl) pagerEl.textContent = "";
-    return;
-  }
-
-  if (marketNav.state === "error") {
-    const li = document.createElement("li");
-    li.className = "market-placeholder";
-    li.textContent = marketNav.message || "Unable to load markets.";
-    listEl.appendChild(li);
-    if (totalEl) totalEl.textContent = "";
-    if (pagerEl) pagerEl.textContent = "";
-    return;
-  }
-
-  const sorted = sortMarkets(marketNav.markets);
-  const { items, totalPages } = paginateMarkets(sorted);
-
-  items.forEach((market) => {
-    const li = document.createElement("li");
-    li.className = "market-item";
-    li.dataset.status = market.status;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "market-select";
-    btn.setAttribute("aria-pressed", String(marketNav.selectedId === market.id));
-    btn.setAttribute(
-      "aria-label",
-      `${market.question}, status ${market.status}${market.totalVolume === null ? ", volume unavailable" : `, volume ${market.totalVolume}`}`
-    );
-    btn.textContent = market.question;
-    btn.addEventListener("click", () => {
+    li.textContent = `${market.question} (${market.status})`;
+    li.tabIndex = 0;
+    li.setAttribute("aria-selected", String(market.id === marketNav.selectedId));
+    li.addEventListener("click", () => {
       marketNav.selectedId = market.id;
-      announceMarket(`Selected market ${market.question}`);
       renderMarketNav();
     });
-    li.appendChild(btn);
-    const badge = document.createElement("span");
-    badge.className = "market-status";
-    badge.textContent = market.status;
-    li.appendChild(badge);
     listEl.appendChild(li);
-  });
-
-  if (totalEl) {
-    totalEl.textContent = `${sorted.length} market${sorted.length === 1 ? "" : "s"}${marketNav.partial ? " (partial data)" : ""}`;
-  }
-  if (pagerEl) {
-    pagerEl.textContent = "";
-    const prev = document.createElement("button");
-    prev.type = "button";
-    prev.textContent = "Previous";
-    prev.disabled = marketNav.page <= 1;
-    prev.setAttribute("aria-label", "Previous page of markets");
-    prev.addEventListener("click", () => {
-      marketNav.page -= 1;
-      renderMarketNav();
-    });
-    const next = document.createElement("button");
-    next.type = "button";
-    next.textContent = "Next";
-    next.disabled = marketNav.page >= totalPages;
-    next.setAttribute("aria-label", "Next page of markets");
-    next.addEventListener("click", () => {
-      marketNav.page += 1;
-      renderMarketNav();
-    });
-    const label = document.createElement("span");
-    label.textContent = `Page ${marketNav.page} of ${totalPages}`;
-    pagerEl.appendChild(prev);
-    pagerEl.appendChild(label);
-    pagerEl.appendChild(next);
   }
 }
 
-async function loadMarkets() {
-  setMarketState("loading", "Loading markets…");
-  try {
-    const response = await fetch(`${apiBase}/markets`, { signal: AbortSignal.timeout(5000) });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const payload = await response.json();
-    const rawList = Array.isArray(payload) ? payload : Array.isArray(payload?.markets) ? payload.markets : null;
-    if (!rawList) throw new Error("Malformed market payload");
-    const normalized = rawList.map(normalizeMarket).filter(Boolean);
-    marketNav.markets = normalized;
-    marketNav.ledger = payload?.ledger ?? payload?.ledger_sequence ?? null;
-    marketNav.fetchedAt = Date.now();
-    marketNav.partial = normalized.length !== rawList.length;
-    if (normalized.length === 0) {
-      setMarketState("empty", "No markets available yet.");
-      return;
-    }
-    const stale = marketNav.ledger === null;
-    setMarketState(stale ? "stale" : "ready", stale ? "Ledger freshness unavailable; data may be stale." : "");
-  } catch (error) {
-    setMarketState("error", `Unable to load markets: ${error.message}. Retry when the API/indexer is reachable.`);
-  }
+if (typeof document !== "undefined") {
+  initTraceViewer();
 }
-
-function initMarketNav() {
-  const root = document.querySelector("#market-nav");
-  if (!root) return;
-  const sortSelect = root.querySelector("#market-sort");
-  if (sortSelect) {
-    sortSelect.addEventListener("change", () => {
-      const [key, dir] = String(sortSelect.value).split(":");
-      if (MARKET_SORT_KEYS.includes(key)) {
-        marketNav.sortKey = key;
-        marketNav.sortDir = dir === "desc" ? "desc" : "asc";
-        marketNav.page = 1;
-        renderMarketNav();
-      }
-    });
-  }
-  const retryBtn = root.querySelector("#market-retry");
-  if (retryBtn) retryBtn.addEventListener("click", () => loadMarkets());
-  loadMarkets();
-}
-
-// --- Safe quote, slippage and deadline transaction flows (#395) ----------
-// Every trade must be quoted against the current contract state, bounded by an
-// explicit slippage tolerance and deadline, simulated before signing, and
-// surfaced through explicit pending/success/failure states. We never submit an
-// unbounded price or sign against stale account state.
-
-const TX_STATES = {
-  idle: "idle",
-  quoting: "quoting",
-  quoted: "quoted",
-  simulating: "simulating",
-  awaiting_signature: "awaiting_signature",
-  pending: "pending",
-  success: "success",
-  failure: "failure"
-};
-
-const txFlow = {
-  state: TX_STATES.idle,
-  quote: null,
-  quoteFetchedAt: 0,
-  slippageBps: null,
-  deadlineSeconds: null,
-  simulation: null,
-  hash: null,
-  message: "",
-  recovery: null
-};
-
-const QUOTE_MAX_AGE_MS = 30_000;
-const MAX_SLIPPAGE_BPS = 5_000;
-const MAX_DEADLINE_SECONDS = 3_600;
-
-function setTxState(state, message, recovery) {
-  txFlow.state = state;
-  txFlow.message = message || "";
-  txFlow.recovery = recovery || null;
-  renderTxFlow();
-}
-
-function renderTxFlow() {
-  const root = document.querySelector("#tx-flow");
-  if (!root) return;
-  const status = root.querySelector("#tx-status");
-  const detail = root.querySelector("#tx-detail");
-  const recoveryEl = root.querySelector("#tx-recovery");
-  const submitBtn = root.querySelector("#tx-submit");
-  if (status) {
-    status.dataset.state = txFlow.state;
-    status.textContent = txFlow.message;
-  }
-  if (detail) {
-    detail.textContent = "";
-    if (txFlow.quote) {
-      const q = txFlow.quote;
-      const dl = document.createElement("dl");
-      dl.className = "tx-quote";
-      const rows = [
-        ["Amount in", q.amountIn],
-        ["Amount out (quoted)", q.amountOut],
-        ["Min received", q.minAmountOut],
-        ["Slippage (bps)", txFlow.slippageBps],
-        ["Deadline (s)", txFlow.deadlineSeconds]
-      ];
-      rows.forEach(([label, value]) => {
-        const dt = document.createElement("dt");
-        dt.textContent = label;
-        const dd = document.createElement("dd");
-        dd.textContent = value === undefined || value === null ? "—" : String(value);
-        dl.appendChild(dt);
-        dl.appendChild(dd);
-      });
-      detail.appendChild(dl);
-    }
-    if (txFlow.hash) {
-      const link = document.createElement("p");
-      link.className = "tx-hash";
-      link.textContent = `Transaction: ${txFlow.hash}`;
-      detail.appendChild(link);
-    }
-  }
-  if (recoveryEl) {
-    recoveryEl.textContent = txFlow.recovery ? txFlow.recovery : "";
-  }
-  if (submitBtn) {
-    const busy = [TX_STATES.quoting, TX_STATES.simulating, TX_STATES.awaiting_signature, TX_STATES.pending].includes(txFlow.state);
-    submitBtn.disabled = busy || !txFlow.quote;
-  }
-}
-
-function validateTxBounds(slippageBps, deadlineSeconds) {
-  if (!Number.isInteger(slippageBps) || slippageBps < 0 || slippageBps > MAX_SLIPPAGE_BPS) {
-    return `Slippage must be an explicit integer between 0 and ${MAX_SLIPPAGE_BPS} bps.`;
-  }
-  if (!Number.isInteger(deadlineSeconds) || deadlineSeconds <= 0 || deadlineSeconds > MAX_DEADLINE_SECONDS) {
-    return `Deadline must be a

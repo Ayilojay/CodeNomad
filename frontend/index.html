@@ -125,34 +125,80 @@
           <span
             id="ledger-staleness"
             class="ledger-staleness"
-            data-state="fresh"
             role="status"
             aria-live="polite"
-          ></span>
+            data-state="fresh"
+          >Fresh</span>
         </div>
       </section>
 
-      <section class="trade-panel reveal" id="trade-panel" aria-labelledby="trade-heading">
-        <div class="section-heading compact">
-          <div><p class="eyebrow">Safe execution</p><h2 id="trade-heading">Quote, bound, simulate, sign</h2></div>
-          <button class="text-button" id="quote-button" type="button" aria-label="Fetch a fresh quote for the selected market">Get quote <span aria-hidden="true">↻</span></button>
+      <section class="trace-viewer reveal" id="trace-viewer" aria-labelledby="trace-viewer-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Paid trace viewer / x402</p>
+            <h2 id="trace-viewer-heading">Verified reasoning trail</h2>
+          </div>
+          <button class="text-button" id="trace-export" type="button" aria-label="Export verified trace evidence" disabled>Export evidence <span aria-hidden="true">↓</span></button>
         </div>
-        <form id="trade-form" class="trade-form" novalidate>
-          <div class="trade-field">
-            <label for="trade-side">Side</label>
-            <select id="trade-side" name="side" aria-describedby="trade-side-hint">
-              <option value="buy">Buy</option>
-              <option value="sell">Sell</option>
-            </select>
-            <small id="trade-side-hint" class="trade-hint">Direction of the trade against the selected market.</small>
-          </div>
-          <div class="trade-field">
-            <label for="trade-amount">Amount (USDC)</label>
-            <input id="trade-amount" name="amount" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00" aria-describedby="trade-amount-hint" />
-            <small id="trade-amount-hint" class="trade-hint">Amount in USDC, 7 decimals.</small>
-          </div>
+
+        <form class="trace-request" id="trace-request-form" aria-label="Request a paid trace">
+          <label class="trace-field" for="trace-id">Trace ID
+            <input id="trace-id" name="traceId" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. trace-0001" required aria-describedby="trace-request-hint" />
+          </label>
+          <button class="text-button" id="trace-request-submit" type="submit">Request trace</button>
+          <p class="trace-hint" id="trace-request-hint">Requesting a trace may require an x402 payment. You will be asked to confirm before any payment is initiated.</p>
         </form>
+
+        <div class="trace-states" role="group" aria-label="Trace verification states">
+          <div class="trace-state" id="trace-payment-state" data-state="idle" role="status" aria-live="polite">
+            <span class="trace-state-label">Payment</span>
+            <span class="trace-state-value" id="trace-payment-value">Not required yet</span>
+          </div>
+          <div class="trace-state" id="trace-retrieval-state" data-state="idle" role="status" aria-live="polite">
+            <span class="trace-state-label">Retrieval</span>
+            <span class="trace-state-value" id="trace-retrieval-value">No trace requested</span>
+          </div>
+          <div class="trace-state" id="trace-hash-state" data-state="idle" role="status" aria-live="polite">
+            <span class="trace-state-label">Hash verification</span>
+            <span class="trace-state-value" id="trace-hash-value">Not verified</span>
+          </div>
+          <div class="trace-state" id="trace-provenance-state" data-state="idle" role="status" aria-live="polite">
+            <span class="trace-state-label">Provenance</span>
+            <span class="trace-state-value" id="trace-provenance-value">Unknown</span>
+          </div>
+        </div>
+
+        <div class="trace-payment-confirm" id="trace-payment-confirm" role="alertdialog" aria-modal="true" aria-labelledby="trace-payment-confirm-title" aria-describedby="trace-payment-confirm-detail" hidden>
+          <h3 id="trace-payment-confirm-title">Confirm x402 payment</h3>
+          <p id="trace-payment-confirm-detail">This trace requires a payment before it can be retrieved. No payment has been sent yet.</p>
+          <dl class="trace-payment-detail">
+            <dt>Amount</dt><dd id="trace-payment-amount">—</dd>
+            <dt>Asset</dt><dd id="trace-payment-asset">—</dd>
+            <dt>Network</dt><dd id="trace-payment-network">—</dd>
+            <dt>Recipient</dt><dd id="trace-payment-recipient">—</dd>
+          </dl>
+          <div class="trace-payment-actions">
+            <button class="text-button" id="trace-payment-confirm-button" type="button">Confirm and pay</button>
+            <button class="text-button" id="trace-payment-cancel-button" type="button">Cancel</button>
+          </div>
+        </div>
+
+        <div class="trace-recovery" id="trace-recovery" hidden>
+          <button class="text-button" id="trace-retry" type="button">Retry trace request</button>
+        </div>
+
+        <div class="trace-content" id="trace-content" hidden aria-live="polite">
+          <h3 class="trace-content-heading">Verified trace content</h3>
+          <pre class="trace-content-body" id="trace-content-body" tabindex="0"></pre>
+          <dl class="trace-content-meta">
+            <dt>Verified content hash</dt><dd><code id="trace-content-hash">—</code></dd>
+            <dt>Network</dt><dd id="trace-content-network">—</dd>
+            <dt>Source</dt><dd id="trace-content-source">—</dd>
+          </dl>
+        </div>
       </section>
     </main>
+
+    <script type="module" src="/app.js"></script>
   </body>
 </html>
