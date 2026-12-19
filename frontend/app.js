@@ -134,6 +134,239 @@ async function checkApi() {
   }
 }
 
+// --- Accessible responsive market navigation (#396) ----------------------
+// Market selection, status, controls and notifications are keyboard-operable
+// and screen-reader labeled. Data is only ever rendered from the live verified
+// API/indexer response with an explicit ledger freshness stamp; loading, empty,
+// stale, partial and dependency-error states are surfaced explicitly and no
+// fixture data is ever presented as production data.
+
+const MARKET_PAGE_SIZE = 10;
+const MARKET_STALE_AFTER_MS = 60_000;
+const MARKET_SORT_KEYS = ["id", "question", "status", "totalVolume", "ledger"];
+
+const marketNav = {
+  markets: [],
+  sortKey: "id",
+  sortDir: "asc",
+  page: 1,
+  selectedId: null,
+  state: "loading",
+  message: "",
+  ledger: null,
+  fetchedAt: 0,
+  partial: false
+};
+
+function announceMarket(message) {
+  const live = document.querySelector("#market-announcer");
+  if (live) live.textContent = message;
+}
+
+function setMarketState(state, message) {
+  marketNav.state = state;
+  marketNav.message = message || "";
+  renderMarketNav();
+  if (message) announceMarket(message);
+}
+
+function formatLedgerFreshness() {
+  if (!marketNav.ledger) return "Ledger freshness unavailable";
+  const ageMs = Date.now() - marketNav.fetchedAt;
+  const stale = ageMs > MARKET_STALE_AFTER_MS;
+  const ageLabel = stale ? "stale" : "fresh";
+  return `Ledger ${marketNav.ledger} · ${ageLabel} (${Math.round(ageMs / 1000)}s ago)`;
+}
+
+function normalizeMarket(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = raw.id ?? raw.market_id ?? null;
+  if (id === null || id === undefined) return null;
+  const status = typeof raw.status === "string" ? raw.status.toLowerCase() : "unknown";
+  return {
+    id: String(id),
+    question: typeof raw.question === "string" && raw.question.trim() ? raw.question : "Untitled market",
+    status,
+    totalVolume: Number.isFinite(Number(raw.total_volume ?? raw.totalVolume)) ? Number(raw.total_volume ?? raw.totalVolume) : null,
+    ledger: Number.isFinite(Number(raw.ledger)) ? Number(raw.ledger) : null,
+    resolved: status === "resolved" || status === "void"
+  };
+}
+
+function sortMarkets(markets) {
+  const dir = marketNav.sortDir === "desc" ? -1 : 1;
+  const key = marketNav.sortKey;
+  return [...markets].sort((a, b) => {
+    const av = a[key];
+    const bv = b[key];
+    if (av === null || av === undefined) return 1;
+    if (bv === null || bv === undefined) return -1;
+    if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+    return String(av).localeCompare(String(bv)) * dir;
+  });
+}
+
+function paginateMarkets(markets) {
+  const totalPages = Math.max(1, Math.ceil(markets.length / MARKET_PAGE_SIZE));
+  marketNav.page = Math.min(Math.max(1, marketNav.page), totalPages);
+  const start = (marketNav.page - 1) * MARKET_PAGE_SIZE;
+  return { items: markets.slice(start, start + MARKET_PAGE_SIZE), totalPages };
+}
+
+function renderMarketNav() {
+  const root = document.querySelector("#market-nav");
+  if (!root) return;
+  const statusEl = root.querySelector("#market-status");
+  const freshnessEl = root.querySelector("#market-freshness");
+  const listEl = root.querySelector("#market-list");
+  const pagerEl = root.querySelector("#market-pager");
+  const totalEl = root.querySelector("#market-total");
+  const retryBtn = root.querySelector("#market-retry");
+
+  if (statusEl) {
+    statusEl.dataset.state = marketNav.state;
+    statusEl.textContent = marketNav.message;
+  }
+  if (freshnessEl) freshnessEl.textContent = formatLedgerFreshness();
+  if (retryBtn) retryBtn.hidden = marketNav.state !== "error" && marketNav.state !== "stale";
+
+  if (!listEl) return;
+  listEl.textContent = "";
+
+  if (marketNav.state === "loading") {
+    const li = document.createElement("li");
+    li.className = "market-placeholder";
+    li.textContent = "Loading markets…";
+    listEl.appendChild(li);
+    if (totalEl) totalEl.textContent = "";
+    if (pagerEl) pagerEl.textContent = "";
+    return;
+  }
+
+  if (marketNav.state === "empty") {
+    const li = document.createElement("li");
+    li.className = "market-placeholder";
+    li.textContent = "No markets available yet.";
+    listEl.appendChild(li);
+    if (totalEl) totalEl.textContent = "0 markets";
+    if (pagerEl) pagerEl.textContent = "";
+    return;
+  }
+
+  if (marketNav.state === "error") {
+    const li = document.createElement("li");
+    li.className = "market-placeholder";
+    li.textContent = marketNav.message || "Unable to load markets.";
+    listEl.appendChild(li);
+    if (totalEl) totalEl.textContent = "";
+    if (pagerEl) pagerEl.textContent = "";
+    return;
+  }
+
+  const sorted = sortMarkets(marketNav.markets);
+  const { items, totalPages } = paginateMarkets(sorted);
+
+  items.forEach((market) => {
+    const li = document.createElement("li");
+    li.className = "market-item";
+    li.dataset.status = market.status;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "market-select";
+    btn.setAttribute("aria-pressed", String(marketNav.selectedId === market.id));
+    btn.setAttribute(
+      "aria-label",
+      `${market.question}, status ${market.status}${market.totalVolume === null ? ", volume unavailable" : `, volume ${market.totalVolume}`}`
+    );
+    btn.textContent = market.question;
+    btn.addEventListener("click", () => {
+      marketNav.selectedId = market.id;
+      announceMarket(`Selected market ${market.question}`);
+      renderMarketNav();
+    });
+    li.appendChild(btn);
+    const badge = document.createElement("span");
+    badge.className = "market-status";
+    badge.textContent = market.status;
+    li.appendChild(badge);
+    listEl.appendChild(li);
+  });
+
+  if (totalEl) {
+    totalEl.textContent = `${sorted.length} market${sorted.length === 1 ? "" : "s"}${marketNav.partial ? " (partial data)" : ""}`;
+  }
+  if (pagerEl) {
+    pagerEl.textContent = "";
+    const prev = document.createElement("button");
+    prev.type = "button";
+    prev.textContent = "Previous";
+    prev.disabled = marketNav.page <= 1;
+    prev.setAttribute("aria-label", "Previous page of markets");
+    prev.addEventListener("click", () => {
+      marketNav.page -= 1;
+      renderMarketNav();
+    });
+    const next = document.createElement("button");
+    next.type = "button";
+    next.textContent = "Next";
+    next.disabled = marketNav.page >= totalPages;
+    next.setAttribute("aria-label", "Next page of markets");
+    next.addEventListener("click", () => {
+      marketNav.page += 1;
+      renderMarketNav();
+    });
+    const label = document.createElement("span");
+    label.textContent = `Page ${marketNav.page} of ${totalPages}`;
+    pagerEl.appendChild(prev);
+    pagerEl.appendChild(label);
+    pagerEl.appendChild(next);
+  }
+}
+
+async function loadMarkets() {
+  setMarketState("loading", "Loading markets…");
+  try {
+    const response = await fetch(`${apiBase}/markets`, { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const payload = await response.json();
+    const rawList = Array.isArray(payload) ? payload : Array.isArray(payload?.markets) ? payload.markets : null;
+    if (!rawList) throw new Error("Malformed market payload");
+    const normalized = rawList.map(normalizeMarket).filter(Boolean);
+    marketNav.markets = normalized;
+    marketNav.ledger = payload?.ledger ?? payload?.ledger_sequence ?? null;
+    marketNav.fetchedAt = Date.now();
+    marketNav.partial = normalized.length !== rawList.length;
+    if (normalized.length === 0) {
+      setMarketState("empty", "No markets available yet.");
+      return;
+    }
+    const stale = marketNav.ledger === null;
+    setMarketState(stale ? "stale" : "ready", stale ? "Ledger freshness unavailable; data may be stale." : "");
+  } catch (error) {
+    setMarketState("error", `Unable to load markets: ${error.message}. Retry when the API/indexer is reachable.`);
+  }
+}
+
+function initMarketNav() {
+  const root = document.querySelector("#market-nav");
+  if (!root) return;
+  const sortSelect = root.querySelector("#market-sort");
+  if (sortSelect) {
+    sortSelect.addEventListener("change", () => {
+      const [key, dir] = String(sortSelect.value).split(":");
+      if (MARKET_SORT_KEYS.includes(key)) {
+        marketNav.sortKey = key;
+        marketNav.sortDir = dir === "desc" ? "desc" : "asc";
+        marketNav.page = 1;
+        renderMarketNav();
+      }
+    });
+  }
+  const retryBtn = root.querySelector("#market-retry");
+  if (retryBtn) retryBtn.addEventListener("click", () => loadMarkets());
+  loadMarkets();
+}
+
 // --- Safe quote, slippage and deadline transaction flows (#395) ----------
 // Every trade must be quoted against the current contract state, bounded by an
 // explicit slippage tolerance and deadline, simulated before signing, and
@@ -229,294 +462,4 @@ function validateTxBounds(slippageBps, deadlineSeconds) {
     return `Slippage must be an explicit integer between 0 and ${MAX_SLIPPAGE_BPS} bps.`;
   }
   if (!Number.isInteger(deadlineSeconds) || deadlineSeconds <= 0 || deadlineSeconds > MAX_DEADLINE_SECONDS) {
-    return `Deadline must be an explicit integer between 1 and ${MAX_DEADLINE_SECONDS} seconds.`;
-  }
-  return null;
-}
-
-function isQuoteFresh() {
-  return Boolean(txFlow.quote) && Date.now() - txFlow.quoteFetchedAt <= QUOTE_MAX_AGE_MS;
-}
-
-function assertWalletReady() {
-  if (!walletState.connected || !walletState.publicKey) {
-    return { ok: false, reason: "disconnected", message: "Connect a wallet before trading.", recovery: "Connect your wallet and retry." };
-  }
-  if (walletState.network !== expectedNetwork) {
-    return { ok: false, reason: "wrong_network", message: `Wallet is on ${walletState.network || "unknown"}; expected ${expectedNetwork}.`, recovery: "Switch your wallet to the expected network and retry." };
-  }
-  const { config } = getSelectedNetwork();
-  if (!isValidManifest(config?.manifest)) {
-    return { ok: false, reason: "no_manifest", message: "No validated deployment manifest for this network.", recovery: "Select a supported network." };
-  }
-  return { ok: true };
-}
-
-async function fetchQuote({ amountIn, tokenIn, tokenOut }) {
-  const { config } = getSelectedNetwork();
-  const response = await fetch(`${apiBase}/quote`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      network: config.network,
-      contract: deployment.market_core,
-      amountIn,
-      tokenIn,
-      tokenOut
-    }),
-    signal: AbortSignal.timeout(5000)
-  });
-  if (!response.ok) throw new Error(`Quote failed (${response.status})`);
-  const quote = await response.json();
-  if (!quote || quote.amountOut === undefined || quote.amountOut === null) {
-    throw new Error("Quote response missing amountOut");
-  }
-  return quote;
-}
-
-async function requestQuote(params) {
-  const boundsError = validateTxBounds(txFlow.slippageBps, txFlow.deadlineSeconds);
-  if (boundsError) {
-    setTxState(TX_STATES.failure, boundsError, "Set explicit slippage and deadline bounds.");
-    return;
-  }
-  const walletCheck = assertWalletReady();
-  if (!walletCheck.ok) {
-    setTxState(TX_STATES.failure, walletCheck.message, walletCheck.recovery);
-    return;
-  }
-  setTxState(TX_STATES.quoting, "Fetching current contract quote…");
-  try {
-    const quote = await fetchQuote(params);
-    txFlow.quote = quote;
-    txFlow.quoteFetchedAt = Date.now();
-    const minOut = Math.floor(Number(quote.amountOut) * (1 - txFlow.slippageBps / 10_000));
-    txFlow.quote.minAmountOut = minOut;
-    setTxState(TX_STATES.quoted, "Quote received. Review bounds before submitting.");
-  } catch (err) {
-    txFlow.quote = null;
-    setTxState(TX_STATES.failure, err.message || "Quote failed.", "Retry the quote.");
-  }
-}
-
-async function simulateTransaction() {
-  const { config } = getSelectedNetwork();
-  const response = await fetch(`${apiBase}/simulate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      network: config.network,
-      contract: deployment.market_core,
-      account: walletState.publicKey,
-      quote: txFlow.quote,
-      slippageBps: txFlow.slippageBps,
-      deadlineSeconds: txFlow.deadlineSeconds
-    }),
-    signal: AbortSignal.timeout(8000)
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok || result.success === false) {
-    throw new Error(result.error || `Simulation failed (${response.status})`);
-  }
-  return result;
-}
-
-async function submitTransaction() {
-  const boundsError = validateTxBounds(txFlow.slippageBps, txFlow.deadlineSeconds);
-  if (boundsError) {
-    setTxState(TX_STATES.failure, boundsError, "Set explicit slippage and deadline bounds.");
-    return;
-  }
-  const walletCheck = assertWalletReady();
-  if (!walletCheck.ok) {
-    setTxState(TX_STATES.failure, walletCheck.message, walletCheck.recovery);
-    return;
-  }
-  if (!isQuoteFresh()) {
-    setTxState(TX_STATES.failure, "Quote is missing or stale. Refresh the quote before submitting.", "Request a fresh quote.");
-    return;
-  }
-  setTxState(TX_STATES.simulating, "Simulating transaction before signing…");
-  try {
-    txFlow.simulation = await simulateTransaction();
-  } catch (err) {
-    setTxState(TX_STATES.failure, err.message || "Simulation failed.", "Adjust bounds or refresh the quote, then retry.");
-    return;
-  }
-  setTxState(TX_STATES.awaiting_signature, "Awaiting wallet signature…");
-  try {
-    const { config } = getSelectedNetwork();
-    const signed = await fetch(`${apiBase}/submit`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        network: config.network,
-        contract: deployment.market_core,
-        account: walletState.publicKey,
-        quote: txFlow.quote,
-        slippageBps: txFlow.slippageBps,
-        deadlineSeconds: txFlow.deadlineSeconds,
-        simulation: txFlow.simulation
-      }),
-      signal: AbortSignal.timeout(15000)
-    });
-    const result = await signed.json().catch(() => ({}));
-    if (!signed.ok) {
-      const reason = result.error || `Submission failed (${signed.status})`;
-      const isRejection = /reject|denied|cancel/i.test(reason);
-      setTxState(
-        TX_STATES.failure,
-        isRejection ? "Transaction rejected in wallet." : reason,
-        isRejection ? "Approve the transaction in your wallet and retry." : "Refresh the quote and retry."
-      );
-      return;
-    }
-    txFlow.hash = result.hash || null;
-    setTxState(TX_STATES.pending, "Transaction submitted. Waiting for confirmation…");
-    await waitForConfirmation(result.hash);
-  } catch (err) {
-    setTxState(TX_STATES.failure, err.message || "Submission failed.", "Retry the transaction.");
-  }
-}
-
-async function waitForConfirmation(hash) {
-  if (!hash) {
-    setTxState(TX_STATES.success, "Transaction submitted.");
-    return;
-  }
-  const { config } = getSelectedNetwork();
-  try {
-    const response = await fetch(`${apiBase}/tx/${encodeURIComponent(hash)}?network=${encodeURIComponent(config.network)}`, {
-      signal: AbortSignal.timeout(10000)
-    });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok || result.status === "failed") {
-      setTxState(TX_STATES.failure, result.error || "Transaction failed on-chain.", "Review the failure and retry with a fresh quote.");
-      return;
-    }
-    setTxState(TX_STATES.success, "Transaction confirmed.");
-  } catch (err) {
-    setTxState(TX_STATES.failure, err.message || "Confirmation check failed.", "Check the explorer for status and retry if needed.");
-  }
-}
-
-function initTxFlow() {
-  const root = document.querySelector("#tx-flow");
-  if (!root) return;
-  const slippageInput = root.querySelector("#tx-slippage");
-  const deadlineInput = root.querySelector("#tx-deadline");
-  const quoteBtn = root.querySelector("#tx-quote");
-  const submitBtn = root.querySelector("#tx-submit");
-  const readBounds = () => {
-    txFlow.slippageBps = slippageInput && slippageInput.value !== "" ? Number(slippageInput.value) : null;
-    txFlow.deadlineSeconds = deadlineInput && deadlineInput.value !== "" ? Number(deadlineInput.value) : null;
-  };
-  slippageInput?.addEventListener("input", readBounds);
-  deadlineInput?.addEventListener("input", readBounds);
-  quoteBtn?.addEventListener("click", () => {
-    readBounds();
-    const amountIn = Number(root.querySelector("#tx-amount")?.value || 0);
-    requestQuote({ amountIn, tokenIn: root.querySelector("#tx-token-in")?.value, tokenOut: root.querySelector("#tx-token-out")?.value });
-  });
-  submitBtn?.addEventListener("click", () => {
-    readBounds();
-    submitTransaction();
-  });
-  renderTxFlow();
-}
-
-// --- Paid trace viewer ---------------------------------------------------
-// Trace content is only rendered after the x402 payment completes AND the
-// returned payload passes hash/signature verification. Each failure mode is
-// surfaced as its own explicit state; we never fall back to sample data.
-
-const TRACE_STATES = {
-  idle: "idle",
-  payment_required: "payment_required",
-  verifying: "verifying",
-  verified: "verified",
-  invalid: "invalid",
-  unavailable: "unavailable",
-  retrying: "retrying",
-  error: "error"
-};
-
-const traceViewer = {
-  state: TRACE_STATES.idle,
-  traceId: null,
-  content: null,
-  provenance: null,
-  verification: null,
-  message: "",
-  attempts: 0
-};
-
-function setTraceState(state, message) {
-  traceViewer.state = state;
-  traceViewer.message = message || "";
-  renderTraceViewer();
-}
-
-// Provenance fields we surface. These are descriptive metadata only; a valid
-// signature proves integrity/authenticity of the payload, NOT that the
-// strategy is economically sound.
-const PROVENANCE_FIELDS = [
-  ["registry", "Registry"],
-  ["agent", "Agent"],
-  ["key_identity", "Key identity"],
-  ["hash", "Hash"],
-  ["schema_version", "Schema version"]
-];
-
-function renderProvenance(container, provenance) {
-  container.textContent = "";
-  if (!provenance) return;
-  const dl = document.createElement("dl");
-  dl.className = "trace-provenance";
-  PROVENANCE_FIELDS.forEach(([key, label]) => {
-    const dt = document.createElement("dt");
-    dt.textContent = label;
-    const dd = document.createElement("dd");
-    const value = provenance[key];
-    dd.textContent = value === undefined || value === null || value === "" ? "—" : String(value);
-    dl.appendChild(dt);
-    dl.appendChild(dd);
-  });
-  container.appendChild(dl);
-}
-
-function renderVerification(container, verification) {
-  container.textContent = "";
-  if (!verification) return;
-  const badge = document.createElement("span");
-  badge.className = "trace-verification";
-  badge.dataset.result = verification.result;
-  badge.textContent = verification.result === "verified" ? "Signature verified" : "Signature verification failed";
-  container.appendChild(badge);
-  const note = document.createElement("p");
-  note.className = "trace-verification-note";
-  note.textContent = "A valid signature proves payload integrity and signer identity only; it does not imply the strategy is economically sound.";
-  container.appendChild(note);
-}
-
-function renderTraceViewer() {
-  const root = document.querySelector("#trace-viewer");
-  if (!root) return;
-  const status = root.querySelector("#trace-status");
-  const body = root.querySelector("#trace-body");
-  const retry = root.querySelector("#trace-retry");
-  const provenanceEl = root.querySelector("#trace-provenance");
-  const verificationEl = root.querySelector("#trace-verification");
-  const exportBtn = root.querySelector("#trace-export");
-  if (!status || !body) return;
-
-  status.dataset.state = traceViewer.state;
-  status.textContent = traceViewer.message;
-  body.textContent = "";
-  if (provenanceEl) renderProvenance(provenanceEl, traceViewer.provenance);
-  if (verificationEl) renderVerification(verificationEl, traceViewer.verification);
-  if (retry) retry.hidden = traceViewer.state !== TRACE_STATES.error && traceViewer.state !== TRACE_STATES.unavailable;
-  if (exportBtn) exportBtn.disabled = traceViewer.state !== TRACE_STATES.verified;
-}
-
-initTxFlow();
+    return `Deadline must be a

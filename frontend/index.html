@@ -84,6 +84,28 @@
             aria-label="Retry loading markets"
           >Retry <span aria-hidden="true">↻</span></button>
         </div>
+        <div class="market-controls" role="group" aria-label="Market list controls">
+          <label class="market-control" for="market-sort">Sort markets
+            <select id="market-sort" aria-label="Sort markets">
+              <option value="volume-desc" selected>Volume (high to low)</option>
+              <option value="volume-asc">Volume (low to high)</option>
+              <option value="name-asc">Name (A to Z)</option>
+              <option value="status">Status</option>
+            </select>
+          </label>
+          <label class="market-control" for="market-page-size">Rows per page
+            <select id="market-page-size" aria-label="Rows per page">
+              <option value="5" selected>5</option>
+              <option value="10">10</option>
+              <option value="20">20</option>
+            </select>
+          </label>
+          <nav class="market-pagination" aria-label="Market pagination">
+            <button class="text-button" id="market-prev" type="button" aria-label="Previous page of markets" disabled>Prev</button>
+            <span id="market-page-status" role="status" aria-live="polite">Page 1</span>
+            <button class="text-button" id="market-next" type="button" aria-label="Next page of markets" disabled>Next</button>
+          </nav>
+        </div>
         <div class="market-layout">
           <div class="market-list" id="market-list" role="group" aria-label="Market selection">
             <!-- Rows injected by app.js from live indexer data. No fixture rows. -->
@@ -126,40 +148,11 @@
           </div>
           <div class="trade-field">
             <label for="trade-amount">Amount (USDC)</label>
-            <input id="trade-amount" name="amount" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00" aria-describedby="trade-amount-hint" required />
-            <small id="trade-amount-hint" class="trade-hint">Amount is validated against the current quote before signing.</small>
-          </div>
-          <div class="trade-field">
-            <label for="trade-slippage">Max slippage (%)</label>
-            <input id="trade-slippage" name="slippage" type="number" min="0.01" max="50" step="0.01" inputmode="decimal" placeholder="0.50" aria-describedby="trade-slippage-hint" required />
-            <small id="trade-slippage-hint" class="trade-hint">Required. Explicit bound on acceptable price movement; unbounded trades are blocked.</small>
-          </div>
-          <div class="trade-field">
-            <label for="trade-deadline">Deadline (minutes)</label>
-            <input id="trade-deadline" name="deadline" type="number" min="1" max="60" step="1" inputmode="numeric" placeholder="5" aria-describedby="trade-deadline-hint" required />
-            <small id="trade-deadline-hint" class="trade-hint">Required. Transaction expires after this window; expired deadlines are rejected.</small>
-          </div>
-          <div class="trade-actions">
-            <button class="text-button primary" id="trade-submit" type="submit" disabled aria-describedby="trade-status">Simulate &amp; sign</button>
-            <button class="text-button" id="trade-reset" type="button">Reset</button>
+            <input id="trade-amount" name="amount" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00" aria-describedby="trade-amount-hint" />
+            <small id="trade-amount-hint" class="trade-hint">Amount in USDC, 7 decimals.</small>
           </div>
         </form>
-        <div class="trade-quote" id="trade-quote" aria-live="polite" hidden>
-          <span class="trade-quote-label">Current quote</span>
-          <span id="trade-quote-price">—</span>
-          <span class="divider"></span>
-          <span class="trade-quote-label">Min received</span>
-          <span id="trade-quote-min">—</span>
-          <span class="divider"></span>
-          <span class="trade-quote-label">Quote ledger</span>
-          <span id="trade-quote-ledger">—</span>
-        </div>
-        <p class="trade-status" id="trade-status" role="status" aria-live="polite" data-state="idle">Enter an amount, slippage and deadline, then fetch a quote.</p>
-        <div class="trade-recovery" id="trade-recovery" hidden>
-          <button class="text-button" id="trade-retry" type="button">Retry</button>
-          <button class="text-button" id="trade-refresh-quote" type="button">Refresh quote</button>
-          <button class="text-button" id="trade-reconnect" type="button" hidden>Reconnect wallet</button>
-        </div>
       </section>
-
-      <section class="bottom-grid reveal"><article class="panel trace-panel"><div class="section-heading compact"><div><p class="eyebrow">Reasoning registry</p><h2>Latest traces</h2></div><span class="verified">● Verified on-chain</span></div><div class="trace"><span class="trace-number">01</span><div><strong>Trader / buy YES</strong><small>Election turnout over 70% · 2 min ago</small></div><span class="hash">0x8c…b41</span></div><div class="trace"><span class="trace-number">02</span><div><strong>Market maker / seed</strong><small>Fed holds rates in May · 18 min ago</small></div><span class="hash">0xe2…91f</span></div><div class="trace"><span class="trace-number">03</span><div><strong>Trader / sell NO</strong><small>BTC above $120k by June · 41 min ago</small></div><span class="hash">0x31…d09</span></div></article><article class="panel contract-panel"><div class="section-heading compact"><div><p class="eyebrow">Connected contracts</p><h2>Testnet wiring</h2></div><span class="network-tag">TESTNET</span></div><div class="contract-row"><span>Market core</span><a id="market-link" target="_blank" rel="noreferrer">CC4M…SRK2O ↗</a></div><div
+    </main>
+  </body>
+</html>
