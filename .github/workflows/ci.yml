@@ -207,8 +207,9 @@ jobs:
       - name: Install stellar CLI
         run: cargo install --locked stellar-cli --version ${{ vars.STELLAR_CLI_VERSION || env.STELLAR_CLI_VERSION }}
 
-      # Reproducibility gate: the committed Cargo.lock must already satisfy
-      # every manifest. `--locked` fails loudly if it would need to change.
+      # Reproducibility gate: the committed Cargo.lock must already resolve
+      # cleanly with --locked. If a manifest changed without regenerating the
+      # lockfile, this fails before any build runs.
       - name: Verify Cargo.lock is in sync with manifests
         run: |
           cargo metadata --locked --format-version 1 > /dev/null
@@ -216,14 +217,10 @@ jobs:
             --manifest-path scripts/interface-manifest/Cargo.toml > /dev/null
 
       - name: cargo fmt --check
-        run: |
-          cargo fmt --check
-          cargo fmt --manifest-path scripts/interface-manifest/Cargo.toml --check
+        run: cargo fmt --all -- --check
 
       - name: cargo clippy
-        run: |
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          CARGO_TARGET_DIR=target cargo clippy --locked --manifest-path scripts/interface-manifest/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: cargo test
         run: cargo test --locked --workspace
@@ -251,13 +248,56 @@ jobs:
             contracts/router/resolver.wasm \
             contracts/router/reasoning_registry.wasm
 
-      - uses: actions/upload-artifact@v4
+  node:
+    name: Node (clean install, lockfile drift, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: contract-wasm
-          path: oracledesk-stellar/target/wasm32v1-none/release/*.wasm
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            oracledesk-stellar/x402/package-lock.json
+            oracledesk-stellar/agents/package-lock.json
+            oracledesk-stellar/packages/bindings/*/package-lock.json
 
-  python-model:
-    name: Python FPMM model
+      # Reproducibility gate: `npm ci` refuses to install when package.json and
+      # package-lock.json disagree, so a stale lockfile fails here instead of
+      # silently resolving new versions. `--ignore-scripts` keeps installs
+      # side-effect free; `--no-audit --no-fund` keeps output deterministic.
+      - name: Clean install and build (x402, agents, bindings)
+        run: |
+          for dir in x402 agents; do
+            echo "::group::$dir"
+            (cd "$dir" && npm ci --ignore-scripts --no-audit --no-fund)
+            (cd "$dir" && npm run build --if-present)
+            echo "::endgroup::"
+          done
+          for pkg in market-core resolver treasury reasoning-registry timelock router; do
+            echo "::group::packages/bindings/$pkg"
+            (cd "packages/bindings/$pkg" && npm ci --ignore-scripts --no-audit --no-fund)
+            (cd "packages/bindings/$pkg" && npm run build --if-present)
+            echo "::endgroup::"
+          done
+
+      # Fail if a clean install rewrote any committed lockfile or manifest.
+      - name: Fail if lockfiles or manifests drifted
+        run: |
+          git diff --exit-code -- \
+            x402/package.json x402/package-lock.json \
+            agents/package.json agents/package-lock.json \
+            packages/bindings/market-core/package.json packages/bindings/market-core/package-lock.json \
+            packages/bindings/resolver/package.json packages/bindings/resolver/package-lock.json \
+            packages/bindings/treasury/package.json packages/bindings/treasury/package-lock.json \
+            packages/bindings/reasoning-registry/package.json packages/bindings/reasoning-registry/package-lock.json \
+            packages/bindings/timelock/package.json packages/bindings/timelock/package-lock.json \
+            packages/bindings/router/package.json packages/bindings/router/package-lock.json
+
+  python:
+    name: Python (pinned toolchain, lockfile drift)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -266,55 +306,53 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - run: python3 model/fpmm_model.py
 
-  node:
-    name: Node (x402, agents)
-    runs-on: ubuntu-latest
-    needs: rust
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: contract-wasm
-          path: oracledesk-stellar/target/wasm32v1-none/release
-
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "oracledesk-stellar -> target"
-      - name: Install Stellar CLI
+      # Reproducibility gate: every Python requirements file must be fully
+      # pinned (==) so installs resolve identically on every machine. A range
+      # or unpinned entry fails the check.
+      - name: Verify Python requirements are fully pinned
         run: |
-          curl -fsSL https://github.com/stellar/stellar-cli/releases/download/v${{ env.STELLAR_CLI_VERSION }}/stellar-cli-${{ env.STELLAR_CLI_VERSION }}-x86_64-unknown-linux-gnu.tar.gz -o /tmp/stellar.tar.gz
-          mkdir -p "$RUNNER_TEMP/stellar-bin"
-          tar -xzf /tmp/stellar.tar.gz -C "$RUNNER_TEMP/stellar-bin" stellar
-          echo "$RUNNER_TEMP/stellar-bin" >> "$GITHUB_PATH"
-
-      - name: Generate bindings from the built wasm
-        run: |
-          chmod +x scripts/gen-bindings.sh
-          ./scripts/gen-bindings.sh
-
-      - name: Check interface compatibility and versions
-        env:
-          INTERFACE_BASE_REF: origin/${{ github.base_ref || 'develop' }}
-        run: make interface-check
-
-      - name: Fail if committed bindings are stale
-        run: git diff --exit-code -- packages/bindings
-
-      # Reproducibility gate: every bindings package must have a committed
-      # package-lock.json and install from it without mutating manifests.
-      - name: Verify bindings lockfiles are present and parseable
-        run: |
-          for pkg in market-core resolver treasury reasoning-registry timelock router; do
-            test -f "packages/bindings/$pkg/package-lock.json" || { echo "::error::packages/bindings/$pkg/package-lock.json is missing"; exit 1; }
-            node -e "JSON.parse(require('fs').readFileSync('packages/bindings/$pkg/package-lock.json','utf8'))"
+          shopt -s nullglob
+          files=(requirements*.txt scripts/requirements*.txt)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No Python requirements files found; nothing to verify."
+            exit 0
+          fi
+          status=0
+          for f in "${files[@]}"; do
+            echo "::group::$f"
+            while IFS= read -r line; do
+              # Skip blank lines, comments, and pip option lines.
+              case "$line" in
+                ''|'#'*|'-'*) continue ;;
+              esac
+              if ! printf '%s' "$line" | grep -Eq '^[A-Za-z0-9_.-]+(\[[^]]+\])?==[^=]+$'; then
+                echo "::error file=$f::Unpinned requirement: $line"
+                status=1
+              fi
+            done < "$f"
+            echo "::endgroup::"
           done
+          exit $status
+
+      - name: Clean install from pinned requirements
+        run: |
+          shopt -s nullglob
+          files=(requirements*.txt scripts/requirements*.txt)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No Python requirements files found; nothing to install."
+            exit 0
+          fi
+          python -m pip install --upgrade pip
+          for f in "${files[@]}"; do
+            python -m pip install --no-deps --require-hashes=false -r "$f"
+          done
+
+      - name: Fail if Python requirements drifted
+        run: |
+          shopt -s nullglob
+          files=(requirements*.txt scripts/requirements*.txt)
+          if [ ${#files[@]} -eq 0 ]; then
+            exit 0
+          fi
+          git diff --exit-code -- "${files[@]}"

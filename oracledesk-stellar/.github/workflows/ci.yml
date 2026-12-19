@@ -16,13 +16,15 @@ env:
   RUST_PINNED: "1.79.0"
   NODE_MIN: "18"
   NODE_PINNED: "20"
+  PYTHON_MIN: "3.10"
+  PYTHON_PINNED: "3.12"
   STELLAR_CLI_MIN: "21.0.0"
   STELLAR_CLI_PINNED: "21.1.0"
 
 jobs:
   toolchain-matrix:
-    # Verifies the documented minimum and pinned Rust, Node and Stellar CLI
-    # versions. Unsupported combinations fail fast with a clear report.
+    # Verifies the documented minimum and pinned Rust, Node, Python and Stellar
+    # CLI versions. Unsupported combinations fail fast with a clear report.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -31,10 +33,12 @@ jobs:
           - name: minimum
             rust: ${{ env.RUST_MIN }}
             node: ${{ env.NODE_MIN }}
+            python: ${{ env.PYTHON_MIN }}
             stellar_cli: ${{ env.STELLAR_CLI_MIN }}
           - name: pinned
             rust: ${{ env.RUST_PINNED }}
             node: ${{ env.NODE_PINNED }}
+            python: ${{ env.PYTHON_PINNED }}
             stellar_cli: ${{ env.STELLAR_CLI_PINNED }}
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +54,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
+      - name: Install Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
       - name: Install Stellar CLI ${{ matrix.stellar_cli }}
         run: |
           set -euo pipefail
@@ -63,13 +72,14 @@ jobs:
       - name: Report toolchain versions
         run: |
           set -euo pipefail
-          echo "::notice::Toolchain (${{ matrix.name }}): rust=$(rustc --version) node=$(node --version) stellar=$(stellar --version)"
+          echo "::notice::Toolchain (${{ matrix.name }}): rust=$(rustc --version) node=$(node --version) python=$(python --version) stellar=$(stellar --version)"
 
       - name: Verify toolchain compatibility
         run: |
           set -euo pipefail
           rust_ver=$(rustc --version | awk '{print $2}')
           node_major=$(node --version | sed 's/^v//' | cut -d. -f1)
+          python_ver=$(python --version | awk '{print $2}')
           stellar_ver=$(stellar --version | awk '{print $2}' | sed 's/^v//')
 
           fail=0
@@ -81,6 +91,10 @@ jobs:
             echo "::error::Node $node_major is below the documented minimum $NODE_MIN."
             fail=1
           fi
+          if [ "$(printf '%s\n%s\n' "$PYTHON_MIN" "$python_ver" | sort -V | head -n1)" != "$PYTHON_MIN" ]; then
+            echo "::error::Python $python_ver is below the documented minimum $PYTHON_MIN."
+            fail=1
+          fi
           if [ "$(printf '%s\n%s\n' "$STELLAR_CLI_MIN" "$stellar_ver" | sort -V | head -n1)" != "$STELLAR_CLI_MIN" ]; then
             echo "::error::Stellar CLI $stellar_ver is below the documented minimum $STELLAR_CLI_MIN."
             fail=1
@@ -90,6 +104,33 @@ jobs:
             exit 1
           fi
           echo "Toolchain combination '${{ matrix.name }}' is supported."
+
+      - name: Verify lockfiles are present and consistent
+        run: |
+          set -euo pipefail
+          # Every dependency ecosystem must ship a committed lockfile so clean
+          # installs resolve to the exact reviewed dependency graph.
+          missing=0
+          for lock in Cargo.lock package-lock.json pnpm-lock.yaml yarn.lock requirements.lock poetry.lock; do
+            if [ -f "$lock" ]; then
+              echo "Found lockfile: $lock"
+            fi
+          done
+          if [ ! -f Cargo.lock ]; then
+            echo "::error::Cargo.lock is missing; Rust builds are not reproducible."
+            missing=1
+          fi
+          if [ ! -f package-lock.json ] && [ ! -f pnpm-lock.yaml ] && [ ! -f yarn.lock ]; then
+            echo "::error::No Node lockfile found; Node installs are not reproducible."
+            missing=1
+          fi
+          if [ ! -f requirements.lock ] && [ ! -f poetry.lock ]; then
+            echo "::error::No Python lockfile found; Python installs are not reproducible."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -105,6 +146,19 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+      - name: Verify clean install does not mutate manifests or lockfiles
+        run: |
+          set -euo pipefail
+          # A clean, locked install must leave dependency manifests and
+          # lockfiles byte-for-byte unchanged. Any drift fails the build.
+          before=$(git status --porcelain -- '**/Cargo.lock' 'Cargo.lock' '**/package-lock.json' 'package-lock.json' '**/pnpm-lock.yaml' 'pnpm-lock.yaml' '**/yarn.lock' 'yarn.lock' '**/requirements.lock' 'requirements.lock' '**/poetry.lock' 'poetry.lock' '**/Cargo.toml' 'Cargo.toml' '**/package.json' 'package.json' '**/pyproject.toml' 'pyproject.toml' '**/requirements.txt' 'requirements.txt')
+          if [ -n "$before" ]; then
+            echo "::error::Dependency manifests or lockfiles were modified by the build:"
+            echo "$before"
+            exit 1
+          fi
+          echo "Dependency manifests and lockfiles are unchanged."
 
       - name: Build WASM artifacts
         run: cargo build --workspace --locked --target wasm32-unknown-unknown --release
