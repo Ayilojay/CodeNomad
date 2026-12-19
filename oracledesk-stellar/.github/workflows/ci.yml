@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -33,6 +36,71 @@ jobs:
 
       - name: Build WASM artifacts
         run: cargo build --workspace --locked --target wasm32-unknown-unknown --release
+
+      - name: Generate release bundle metadata
+        run: |
+          set -euo pipefail
+          bundle="release-bundle"
+          rm -rf "$bundle"
+          mkdir -p "$bundle/wasm" "$bundle/bindings"
+
+          # Copy reproducible WASM build output.
+          shopt -s nullglob
+          wasm_files=(target/wasm32-unknown-unknown/release/*.wasm)
+          if [ "${#wasm_files[@]}" -eq 0 ]; then
+            echo "::error::No WASM artifacts produced; cannot build release bundle."
+            exit 1
+          fi
+          cp "${wasm_files[@]}" "$bundle/wasm/"
+
+          # Copy generated bindings if present (deterministic sorted copy).
+          if [ -d bindings ]; then
+            find bindings -type f -print0 | sort -z | xargs -0 -r -I{} cp --parents {} "$bundle/bindings/"
+          fi
+
+          # Checksums for every artifact in the bundle.
+          (cd "$bundle" && find . -type f ! -name 'SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+
+          # Interface manifest: artifact name, size, and checksum.
+          {
+            echo "{"
+            echo "  \"schemaVersion\": 1,"
+            echo "  \"artifacts\": ["
+            first=1
+            while IFS= read -r line; do
+              hash="${line%%  *}"
+              path="${line#*  }"
+              path="${path#./}"
+              size=$(wc -c < "$bundle/$path" | tr -d ' ')
+              if [ "$first" -eq 0 ]; then echo ","; fi
+              first=0
+              printf '    {"path": "%s", "sha256": "%s", "size": %s}' "$path" "$hash" "$size"
+            done < "$bundle/SHA256SUMS"
+            echo ""
+            echo "  ]"
+            echo "}"
+          } > "$bundle/interface-manifest.json"
+
+          # Build metadata: source revision and toolchain info.
+          {
+            echo "{"
+            echo "  \"sourceRevision\": \"${GITHUB_SHA}\","
+            echo "  \"ref\": \"${GITHUB_REF}\","
+            echo "  \"rustc\": \"$(rustc --version)\","
+            echo "  \"cargo\": \"$(cargo --version)\","
+            echo "  \"target\": \"wasm32-unknown-unknown\""
+            echo "}"
+          } > "$bundle/build-metadata.json"
+
+          # Self-verify the bundle before publishing.
+          (cd "$bundle" && sha256sum -c SHA256SUMS)
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-bundle/
+          if-no-files-found: error
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -88,6 +156,50 @@ jobs:
         with:
           name: contract-wasm
           path: artifacts/contract-wasm
+
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: artifacts/release-bundle
+
+      - name: Verify release bundle integrity
+        run: |
+          set -euo pipefail
+          bundle="artifacts/release-bundle"
+          if [ ! -f "$bundle/SHA256SUMS" ]; then
+            echo "::error::Missing SHA256SUMS in release bundle."
+            exit 1
+          fi
+          if [ ! -f "$bundle/interface-manifest.json" ]; then
+            echo "::error::Missing interface-manifest.json in release bundle."
+            exit 1
+          fi
+          if [ ! -f "$bundle/build-metadata.json" ]; then
+            echo "::error::Missing build-metadata.json in release bundle."
+            exit 1
+          fi
+
+          # Checksums must match the published artifacts.
+          (cd "$bundle" && sha256sum -c SHA256SUMS)
+
+          # Source revision must match the checked-out commit.
+          recorded_rev=$(grep -o '"sourceRevision": "[^"]*"' "$bundle/build-metadata.json" | sed 's/.*"sourceRevision": "\([^"]*\)"/\1/')
+          if [ "$recorded_rev" != "${GITHUB_SHA}" ]; then
+            echo "::error::Bundle sourceRevision ($recorded_rev) does not match checked-out commit (${GITHUB_SHA})."
+            exit 1
+          fi
+
+          # Every WASM artifact must be covered by the interface manifest.
+          for wasm in artifacts/contract-wasm/*.wasm; do
+            name=$(basename "$wasm")
+            if ! grep -q "wasm/$name" "$bundle/interface-manifest.json"; then
+              echo "::error::WASM artifact $name is not listed in interface-manifest.json."
+              exit 1
+            fi
+          done
+
+          echo "Release bundle verified."
 
       - name: Verify release checklist evidence
         run: |

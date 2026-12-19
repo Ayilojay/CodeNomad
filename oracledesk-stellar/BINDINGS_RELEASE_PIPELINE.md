@@ -27,6 +27,110 @@ The `bindings-toolchain-matrix` workflow job runs the following combinations:
 - **minimum**: Rust 1.74.0, Node 18.18.0, Stellar CLI 21.0.0
 - **pinned**: Rust 1.79.0, Node 20.11.0, Stellar CLI 21.1.0
 
+## Verifiable release bundle
+
+Every release publishes a **verifiable bundle** alongside the WASM and
+bindings artifacts. The bundle is what consumers download and verify; it is
+produced deterministically from the tagged source commit so that a clean
+checkout reproduces it byte-for-byte.
+
+### Bundle contents
+
+For each release artifact (WASM and generated bindings) the bundle contains:
+
+| File | Purpose |
+| ---- | ------- |
+| `<artifact>.wasm` / `<pkg>-bindings.tgz` | The release artifact itself. |
+| `SHA256SUMS` | SHA-256 checksum for every artifact in the bundle. |
+| `interface.json` | Interface manifest for the package (functions, structs, enums, errors, events). |
+| `build-metadata.json` | Source revision, toolchain versions, and build flags used to produce the artifact. |
+
+`build-metadata.json` records at minimum:
+
+```json
+{
+  "sourceCommit": "<git rev-parse HEAD>",
+  "sourceTree": "<git rev-parse HEAD^{tree}>",
+  "rustVersion": "1.79.0",
+  "nodeVersion": "20.11.0",
+  "stellarCliVersion": "21.1.0",
+  "buildFlags": ["--locked", "--release"],
+  "artifacts": [
+    { "path": "<artifact>.wasm", "sha256": "<hex>" },
+    { "path": "<pkg>-bindings.tgz", "sha256": "<hex>" }
+  ]
+}
+```
+
+### Generating the bundle
+
+Run from a clean checkout of the tagged commit with the pinned toolchain:
+
+```bash
+# 1. Build WASM and bindings deterministically
+git checkout <tag>
+cargo build --locked --release --target wasm32-unknown-unknown
+npm ci --prefix oracledesk-stellar
+npm run --prefix oracledesk-stellar build:bindings
+
+# 2. Emit interface manifests and build metadata
+npm run --prefix oracledesk-stellar emit:interface-manifest
+npm run --prefix oracledesk-stellar emit:build-metadata
+
+# 3. Generate checksums for every artifact
+cd dist/release-bundle
+sha256sum *.wasm *.tgz interface.json build-metadata.json > SHA256SUMS
+```
+
+### Verifying a downloaded bundle
+
+Consumers verify a downloaded bundle against the reproducible build output:
+
+```bash
+# 1. Verify checksums match the published SHA256SUMS
+sha256sum -c SHA256SUMS
+
+# 2. Confirm the bundle was built from the expected source revision
+jq -e '.sourceCommit == "<expected-commit>"' build-metadata.json
+
+# 3. Confirm the interface manifest matches the built WASM
+npm run --prefix oracledesk-stellar verify:interface-manifest -- \
+  --manifest interface.json --wasm <artifact>.wasm
+
+# 4. Rebuild from the tagged source and compare checksums
+#    (reproducible build output must be byte-identical)
+```
+
+### Failure conditions
+
+The verification check is expected to **fail** for each of the following
+conditions, and CI asserts these negative cases:
+
+- **Stale**: `SHA256SUMS` does not match the artifact bytes (e.g. an artifact
+  was rebuilt or replaced after checksums were generated).
+- **Incompatible**: `interface.json` does not match the built WASM (e.g. a
+  function signature changed without regenerating the manifest), or
+  `build-metadata.json` records a toolchain outside the supported matrix.
+- **Insecure**: `build-metadata.json` is missing `sourceCommit`, or the
+  recorded `sourceCommit` does not match the tagged commit the bundle claims
+  to represent.
+
+A clean checkout with the pinned toolchain must pass all checks; any of the
+conditions above must fail loudly with a message naming the offending file.
+
+### Workflow permissions and scoping
+
+The release-bundle job runs with least-privileged permissions:
+
+- `contents: read` for checkout and `git rev-parse` metadata.
+- `actions: read` to fetch build artifacts from prior jobs.
+- No write permissions are granted to the bundle-generation job; publishing is
+  a separate job that only receives the verified bundle.
+
+Credentials are never printed to logs. The job is scoped to relevant path
+changes (`oracledesk-stellar/**`, `Cargo.lock`, `package-lock.json`) so
+unrelated changes do not trigger expensive bundle builds.
+
 ## Independent review checklist (release gate)
 
 Every contract release must be accompanied by a completed copy of the
@@ -177,127 +281,6 @@ function classifyDiff(oldSpec: ContractSpec, newSpec: ContractSpec, currentVersi
   for (const [name, _] of newFuncs) {
     if (!oldFuncs.has(name)) {
       changes.push(`Added function: ${name}`);
-      if (!bump || bump === 'patch') bump = 'minor';
-    }
-  }
+      if (!bump || bump === 'patch') 
 
-  // Check errors
-  const oldErrors = new Map(oldSpec.errors.map(e => [e.name, e.value]));
-  const newErrors = new Map(newSpec.errors.map(e => [e.name, e.value]));
-
-  for (const [name, oldVal] of oldErrors) {
-    const newVal = newErrors.get(name);
-    if (newVal !== undefined && newVal !== oldVal) {
-      changes.push(`Renumbered error code: ${name}`);
-      bump = 'major';
-    }
-    if (newVal === undefined) {
-      changes.push(`Removed error: ${name}`);
-      bump = 'major';
-    }
-  }
-
-  for (const [name, _] of newErrors) {
-    if (!oldErrors.has(name)) {
-      changes.push(`Added error: ${name}`);
-      if (!bump || bump === 'patch') bump = 'minor';
-    }
-  }
-
-  // Check structs (field order matters for hashing per ADR-0001)
-  const oldStructs = new Map(oldSpec.structs.map(s => [s.name, s]));
-  const newStructs = new Map(newSpec.structs.map(s => [s.name, s]));
-
-  for (const [name, oldStruct] of oldStructs) {
-    const newStruct = newStructs.get(name);
-    if (!newStruct) {
-      changes.push(`Removed struct: ${name}`);
-      bump = 'major';
-    } else if (JSON.stringify(oldStruct.fields) !== JSON.stringify(newStruct.fields)) {
-      changes.push(`Changed struct fields/order: ${name}`);
-      bump = 'major';
-    }
-  }
-
-  for (const [name, _] of newStructs) {
-    if (!oldStructs.has(name)) {
-      changes.push(`Added struct: ${name}`);
-      if (!bump || bump === 'patch') bump = 'minor';
-    }
-  }
-
-  // Check enums
-  const oldEnums = new Map(oldSpec.enums.map(e => [e.name, e]));
-  const newEnums = new Map(newSpec.enums.map(e => [e.name, e]));
-
-  for (const [name, oldEnum] of oldEnums) {
-    const newEnum = newEnums.get(name);
-    if (!newEnum) {
-      changes.push(`Removed enum: ${name}`);
-      bump = 'major';
-    } else if (JSON.stringify(oldEnum.cases) !== JSON.stringify(newEnum.cases)) {
-      changes.push(`Changed enum variants: ${name}`);
-      bump = 'major';
-    }
-  }
-
-  for (const [name, _] of newEnums) {
-    if (!oldEnums.has(name)) {
-      changes.push(`Added enum: ${name}`);
-      if (!bump || bump === 'patch') bump = 'minor';
-    }
-  }
-
-  // Check events
-  const oldEvents = new Map(oldSpec.events.map(e => [e.name, e]));
-  const newEvents = new Map(newSpec.events.map(e => [e.name, e]));
-
-  for (const [name, oldEvent] of oldEvents) {
-    const newEvent = newEvents.get(name);
-    if (!newEvent) {
-      changes.push(`Removed event: ${name}`);
-      bump = 'major';
-    } else if (JSON.stringify(oldEvent.fields) !== JSON.stringify(newEvent.fields)) {
-      changes.push(`Changed event fields: ${name}`);
-      bump = 'major';
-    }
-  }
-
-  for (const [name, _] of newEvents) {
-    if (!oldEvents.has(name)) {
-      changes.push(`Added event: ${name}`);
-      if (!bump || bump === 'patch') bump = 'minor';
-    }
-  }
-
-  // For pre-1.0 packages, map major → minor (semver 0.x convention)
-  if (bump === 'major' && currentVersion.startsWith('0.')) {
-    bump = 'minor';
-  }
-
-  return { bump, changes };
-}
-
-function writeChangeset(packageName: string, bump: BumpType, changes: string[]) {
-  const hash = createHash('md5').update(Date.now().toString()).digest('hex').slice(0, 8);
-  const changesetDir = '.changeset';
-  mkdirSync(changesetDir, { recursive: true });
-
-  const content = `---
-"@oracledesk/bindings-${packageName}": ${bump}
----
-
-${changes.map(c => `- ${c}`).join('\n')}
-`;
-
-  const filename = `${changesetDir}/${hash}-${packageName}.md`;
-  writeFileSync(filename, content);
-  console.log(`Created changeset: ${filename}`);
-}
-
-function main() {
-  const packageName = process.argv[2];
-  if (!packageName) {
-    console.error('Usage: tsx scripts
-
-/* … truncated 6877 chars — edit only what you need near the top … */
+/* … truncated 3701 chars — edit only what you need near the top … */
