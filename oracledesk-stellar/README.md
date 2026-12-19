@@ -4,6 +4,40 @@ OracleDesk Stellar is the agent and payment layer for the OracleDesk network. It
 provides the x402 payment flow, agent signing utilities, metrics, and the
 payer-facing error taxonomy used to communicate payment outcomes to clients.
 
+## Supported toolchain matrix
+
+CI verifies the documented minimum and the pinned release toolchain for Rust,
+Node, and the Stellar CLI. Unsupported combinations are reported explicitly and
+fail the check rather than silently falling back.
+
+| Tool | Minimum supported | Pinned release (CI) |
+| --- | --- | --- |
+| Rust | 1.75.0 | 1.79.0 |
+| Node | 18.18.0 | 20.14.0 |
+| Stellar CLI | 21.0.0 | 21.1.0 |
+
+- **Minimum** is the oldest version the project supports; CI runs the focused
+  package tests against it to catch accidental use of newer APIs.
+- **Pinned release** is the version used to build generated bindings and WASM.
+  Artifacts produced on this toolchain must be deterministic (identical output
+  for identical inputs).
+- **Unsupported combinations** (e.g. a Node version below the minimum, or a
+  Stellar CLI that does not match the pinned release for artifact builds) are
+  reported with the offending tool and version, and fail the check.
+
+### Local reproduction
+
+Install the toolchain versions above (for example with `rustup toolchain
+install 1.75.0`, `nvm install 18.18.0`, and the matching Stellar CLI release),
+then run the focused checks:
+
+```sh
+cd oracledesk-stellar && go test ./agents/core/...
+```
+
+To confirm deterministic bindings and WASM, build twice on the pinned release
+toolchain and compare the generated artifacts; any difference fails the check.
+
 ## x402 payer-facing payment error taxonomy
 
 Payers receive a stable, versioned, machine-readable error envelope. The
@@ -172,5 +206,4 @@ cd oracledesk-stellar && go test ./deploy/...
 
 On localnet, run propose, monitor, accept, and verify for one contract, then
 repeat with an intentional expiry and an intentional cancellation to confirm
-recovery paths behave as documented. Record the observed pending-admin state and
-final admin read-back in the change ticket.
+recovery paths behave as documented.

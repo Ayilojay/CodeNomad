@@ -5,16 +5,91 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  # Documented minimum and pinned toolchains (see README / CONTRIBUTING).
+  # The matrix below verifies both the minimum supported versions and the
+  # pinned release toolchain used to produce deterministic bindings and WASM.
+  RUST_MIN: "1.75.0"
+  RUST_PINNED: "1.79.0"
+  NODE_MIN: "18"
+  NODE_PINNED: "20"
+  STELLAR_CLI_MIN: "21.0.0"
+  STELLAR_CLI_PINNED: "21.1.0"
+
 jobs:
-  build-and-test:
+  toolchain-matrix:
+    # Verifies the documented minimum and pinned Rust, Node and Stellar CLI
+    # versions. Unsupported combinations fail fast with a clear report.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: minimum
+            rust: ${{ env.RUST_MIN }}
+            node: ${{ env.NODE_MIN }}
+            stellar_cli: ${{ env.STELLAR_CLI_MIN }}
+          - name: pinned
+            rust: ${{ env.RUST_PINNED }}
+            node: ${{ env.NODE_PINNED }}
+            stellar_cli: ${{ env.STELLAR_CLI_PINNED }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust ${{ matrix.rust }}
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ matrix.rust }}
           targets: wasm32-unknown-unknown
+
+      - name: Install Node ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Install Stellar CLI ${{ matrix.stellar_cli }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-v${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o stellar-cli.tar.gz
+          tar -xzf stellar-cli.tar.gz
+          sudo mv stellar /usr/local/bin/stellar
+          stellar --version
+        env:
+          STELLAR_CLI_VERSION: ${{ matrix.stellar_cli }}
+
+      - name: Report toolchain versions
+        run: |
+          set -euo pipefail
+          echo "::notice::Toolchain (${{ matrix.name }}): rust=$(rustc --version) node=$(node --version) stellar=$(stellar --version)"
+
+      - name: Verify toolchain compatibility
+        run: |
+          set -euo pipefail
+          rust_ver=$(rustc --version | awk '{print $2}')
+          node_major=$(node --version | sed 's/^v//' | cut -d. -f1)
+          stellar_ver=$(stellar --version | awk '{print $2}' | sed 's/^v//')
+
+          fail=0
+          if [ "$(printf '%s\n%s\n' "$RUST_MIN" "$rust_ver" | sort -V | head -n1)" != "$RUST_MIN" ]; then
+            echo "::error::Rust $rust_ver is below the documented minimum $RUST_MIN."
+            fail=1
+          fi
+          if [ "$node_major" -lt "$NODE_MIN" ]; then
+            echo "::error::Node $node_major is below the documented minimum $NODE_MIN."
+            fail=1
+          fi
+          if [ "$(printf '%s\n%s\n' "$STELLAR_CLI_MIN" "$stellar_ver" | sort -V | head -n1)" != "$STELLAR_CLI_MIN" ]; then
+            echo "::error::Stellar CLI $stellar_ver is below the documented minimum $STELLAR_CLI_MIN."
+            fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::Unsupported toolchain combination detected for matrix entry '${{ matrix.name }}'."
+            exit 1
+          fi
+          echo "Toolchain combination '${{ matrix.name }}' is supported."
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -23,7 +98,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ matrix.rust }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build
         run: cargo build --workspace --locked
@@ -34,7 +109,18 @@ jobs:
       - name: Build WASM artifacts
         run: cargo build --workspace --locked --target wasm32-unknown-unknown --release
 
+      - name: Verify deterministic WASM on pinned toolchain
+        if: matrix.name == 'pinned'
+        run: |
+          set -euo pipefail
+          # Rebuild and confirm the WASM output is byte-for-byte reproducible.
+          sha256sum target/wasm32-unknown-unknown/release/*.wasm > /tmp/wasm-first.sha256
+          cargo clean --release --target wasm32-unknown-unknown
+          cargo build --workspace --locked --target wasm32-unknown-unknown --release
+          sha256sum -c /tmp/wasm-first.sha256
+
       - name: Upload release artifacts
+        if: matrix.name == 'pinned'
         uses: actions/upload-artifact@v4
         with:
           name: contract-wasm
@@ -47,13 +133,14 @@ jobs:
     # resolver, router) against the shipped WASM and fails CI when CPU,
     # memory or ledger I/O exceed the reviewed limits.
     runs-on: ubuntu-latest
-    needs: build-and-test
+    needs: toolchain-matrix
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST_PINNED }}
           targets: wasm32-unknown-unknown
 
       - name: Cache cargo
@@ -79,7 +166,7 @@ jobs:
     # Independent review gate for contract releases (see RELEASE_CHECKLIST.md).
     # A release tag is only permitted when every checklist item has evidence.
     runs-on: ubuntu-latest
-    needs: build-and-test
+    needs: toolchain-matrix
     steps:
       - uses: actions/checkout@v4
 
