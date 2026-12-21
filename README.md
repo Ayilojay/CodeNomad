@@ -211,3 +211,6 @@ breaking change and requires a version bump. The `/health/live` and
 
 <!-- handsoff-issue-369 -->
 - #369: [x402] Separate liveness, readiness and dependency health checks
+
+<!-- handsoff-issue-372 -->
+- #372: [x402] Add proxy-safe client and payer rate limits
