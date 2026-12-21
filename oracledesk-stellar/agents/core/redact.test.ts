@@ -109,3 +109,37 @@ test("redacts sensitive internals from payer-facing payment error payloads", () 
   assert.ok(serialized.includes("uncertain_settlement"), "error code should remain");
   assert.ok(serialized.includes("Do not resubmit"), "recovery guidance should remain");
 });
+
+// Distributed payment coordination under Redis failure (#373): payer-facing
+// errors for coordination failures must follow the stable taxonomy and redact
+// credentials, payment payloads, and raw upstream responses.
+test("redacts credentials, payment payloads, and raw upstream responses from coordination errors", () => {
+  const secretSeed = `S${"F".repeat(55)}`;
+  const coordinationError = {
+    schemaVersion: "x402.payment-error.v1",
+    code: "coordination_unavailable",
+    retryable: false,
+    recovery: "Fail closed: settlement could not be coordinated; do not resubmit blindly.",
+    paymentPayload: {
+      x402Version: 1,
+      scheme: "exact",
+      network: "stellar:testnet",
+      payload: { signature: "signed-payment-payload", authorization: "Bearer payer-token" },
+    },
+    upstream: {
+      status: 503,
+      body: "raw upstream response body with internal details",
+      headers: { authorization: "Bearer upstream-token" },
+    },
+    internal: { signer: secretSeed, lockKey: "x402:lock:payment-123" },
+  };
+  const serialized = JSON.stringify(redact(coordinationError));
+  assert.ok(!serialized.includes("signed-payment-payload"), "payment payload leaked");
+  assert.ok(!serialized.includes("payer-token"), "payer token leaked");
+  assert.ok(!serialized.includes("raw upstream response body"), "raw upstream response leaked");
+  assert.ok(!serialized.includes("upstream-token"), "upstream token leaked");
+  assert.ok(!serialized.includes(secretSeed), "secret seed leaked");
+  assert.ok(serialized.includes("x402.payment-error.v1"), "schema version should remain");
+  assert.ok(serialized.includes("coordination_unavailable"), "error code should remain");
+  assert.ok(serialized.includes("Fail closed"), "recovery guidance should remain");
+});

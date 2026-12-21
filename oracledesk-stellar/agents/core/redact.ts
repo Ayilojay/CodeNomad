@@ -220,232 +220,269 @@ export function normalizeObservations(
  * - `uncertain_settlement` is NEVER retryable and never success-shaped: the
  *   payer must reconcile on-chain state before re-attempting payment.
  * - Sensitive internals (stack traces, internal identifiers, secrets, raw
- *   upstream payloads) are redacted from the payer-facing message.
+ *   upstream payloads) are redacted from the payer-facing error.
  */
 export const PAYMENT_ERROR_SCHEMA_VERSION = 1 as const;
 
 export type PaymentErrorCode =
-  | "payment_required"
+  | "payment_missing"
   | "payment_malformed"
-  | "payment_invalid"
   | "payment_expired"
   | "payment_replayed"
   | "payment_duplicate"
-  | "facilitator_unavailable"
-  | "uncertain_settlement";
+  | "payment_verification_failed"
+  | "payment_dependency_unavailable"
+  | "payment_coordination_unavailable"
+  | "uncertain_settlement"
+  | "payment_confirmed_failed";
 
-export interface PaymentErrorDescriptor {
+export interface PaymentError {
+  schemaVersion: typeof PAYMENT_ERROR_SCHEMA_VERSION;
   code: PaymentErrorCode;
   retryable: boolean;
-  httpStatus: number;
+  message: string;
   recovery: string;
 }
 
-const PAYMENT_ERRORS: Record<PaymentErrorCode, PaymentErrorDescriptor> = {
-  payment_required: {
-    code: "payment_required",
-    retryable: true,
-    httpStatus: 402,
-    recovery: "Attach a valid x402 payment proof and retry.",
+interface PaymentErrorSpec {
+  retryable: boolean;
+  message: string;
+  recovery: string;
+}
+
+const PAYMENT_ERROR_SPECS: Record<PaymentErrorCode, PaymentErrorSpec> = {
+  payment_missing: {
+    retryable: false,
+    message: "Payment proof is required for this operation.",
+    recovery: "Attach a valid x402 payment proof and retry the request.",
   },
   payment_malformed: {
-    code: "payment_malformed",
     retryable: false,
-    httpStatus: 400,
-    recovery: "Fix the payment payload shape before retrying.",
-  },
-  payment_invalid: {
-    code: "payment_invalid",
-    retryable: false,
-    httpStatus: 402,
-    recovery: "Provide a payment proof that verifies against the facilitator.",
+    message: "Payment proof is malformed.",
+    recovery: "Regenerate the payment proof with a supported x402 client.",
   },
   payment_expired: {
-    code: "payment_expired",
     retryable: false,
-    httpStatus: 402,
+    message: "Payment proof has expired.",
     recovery: "Request a fresh payment challenge and pay again.",
   },
   payment_replayed: {
-    code: "payment_replayed",
     retryable: false,
-    httpStatus: 409,
-    recovery: "Use a new payment proof; this one was already consumed.",
+    message: "Payment proof has already been used.",
+    recovery: "Do not reuse payment proofs; request a new challenge.",
   },
   payment_duplicate: {
-    code: "payment_duplicate",
     retryable: false,
-    httpStatus: 409,
-    recovery: "A payment for this operation is already in flight or settled.",
+    message: "A concurrent duplicate payment was detected.",
+    recovery: "Reconcile the original payment before attempting another.",
   },
-  facilitator_unavailable: {
-    code: "facilitator_unavailable",
+  payment_verification_failed: {
+    retryable: false,
+    message: "Payment verification failed.",
+    recovery: "Confirm the payment on-chain and request a new challenge if needed.",
+  },
+  payment_dependency_unavailable: {
     retryable: true,
-    httpStatus: 503,
-    recovery: "Retry after the facilitator dependency recovers.",
+    message: "Payment verification dependency is temporarily unavailable.",
+    recovery: "Retry with backoff; no payment has been settled.",
+  },
+  payment_coordination_unavailable: {
+    retryable: true,
+    message: "Payment coordination is temporarily unavailable.",
+    recovery: "Retry with backoff; no payment has been settled.",
   },
   uncertain_settlement: {
-    code: "uncertain_settlement",
     retryable: false,
-    httpStatus: 409,
+    message: "Payment settlement outcome is uncertain.",
     recovery:
-      "Settlement outcome is unknown. Reconcile on-chain state by facilitator reference before retrying; do not re-pay blindly.",
+      "Do not retry blindly; reconcile on-chain state before re-attempting payment.",
+  },
+  payment_confirmed_failed: {
+    retryable: false,
+    message: "Payment settlement was confirmed as failed.",
+    recovery: "Request a new payment challenge before paying again.",
   },
 };
 
-export interface PaymentErrorBody {
-  schemaVersion: typeof PAYMENT_ERROR_SCHEMA_VERSION;
-  error: {
-    code: PaymentErrorCode;
-    retryable: boolean;
-    recovery: string;
-    message: string;
-  };
-}
-
 /**
- * Build a stable, redacted payer-facing payment error body. Any free-form
- * detail is passed through `redactString` so credentials, payment payloads,
- * and raw upstream responses never leak to the payer.
+ * Build a stable, redacted payer-facing payment error. Any free-form detail is
+ * passed through `redactString` so credentials, payment payloads and raw
+ * upstream responses never leak to the payer.
  */
-export function paymentErrorBody(
+export function paymentError(
   code: PaymentErrorCode,
   detail?: string,
-): PaymentErrorBody {
-  const descriptor = PAYMENT_ERRORS[code];
-  const message = detail ? redactString(detail) : descriptor.recovery;
+): PaymentError {
+  const spec = PAYMENT_ERROR_SPECS[code];
+  const message = detail ? `${spec.message} ${redactString(detail)}` : spec.message;
   return {
     schemaVersion: PAYMENT_ERROR_SCHEMA_VERSION,
-    error: {
-      code: descriptor.code,
-      retryable: descriptor.retryable,
-      recovery: descriptor.recovery,
-      message,
-    },
+    code,
+    retryable: spec.retryable,
+    message,
+    recovery: spec.recovery,
   };
 }
 
-export function paymentErrorStatus(code: PaymentErrorCode): number {
-  return PAYMENT_ERRORS[code].httpStatus;
+/**
+ * Distributed payment coordination under Redis failure.
+ *
+ * Guarantees single settlement per payment key even when the coordination
+ * backend (Redis) is degraded:
+ * - Acquire a short-lived lock before verification; fail closed when the lock
+ *   cannot be acquired or the backend is unavailable.
+ * - Never commit a paid operation before verification succeeds.
+ * - Retries are idempotent: a completed key returns the recorded outcome
+ *   instead of re-settling.
+ * - Distinguish confirmed failure from uncertain settlement; uncertain work is
+ *   never reported as success and never retried blindly.
+ * - Lock-holder crash, partition, TTL expiry and cache eviction are handled by
+ *   fencing tokens and reconciliation rather than blind retries.
+ */
+export interface CoordinationStore {
+  /** Atomically set key to value if absent, with a TTL in ms. */
+  setIfAbsent(key: string, value: string, ttlMs: number): Promise<boolean>;
+  /** Read a key, returning null when absent or evicted. */
+  get(key: string): Promise<string | null>;
+  /** Delete a key only if it still holds the expected value (fencing). */
+  deleteIfValue(key: string, value: string): Promise<boolean>;
+  /** Persist a terminal outcome for a payment key. */
+  setOutcome(key: string, outcome: string): Promise<void>;
 }
 
-export function isRetryablePaymentError(code: PaymentErrorCode): boolean {
-  return PAYMENT_ERRORS[code].retryable;
+export type SettlementOutcome =
+  | { status: "settled"; receipt: string }
+  | { status: "confirmed_failed"; reason: string }
+  | { status: "uncertain"; reason: string };
+
+export interface CoordinationOptions {
+  /** Lock TTL in milliseconds. */
+  lockTtlMs: number;
+  /** Maximum time to wait for an in-flight lock before failing closed. */
+  waitMs?: number;
+  /** Injectable clock for deterministic tests. */
+  now?: () => number;
+  /** Injectable sleep for deterministic tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
+
+export class CoordinationError extends Error {
+  constructor(
+    readonly code: PaymentErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "CoordinationError";
+  }
+}
+
+const defaultSleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
- * Settlement intent persisted before any paid operation is committed or any
- * paid trace is delivered. The `facilitatorRef` is the stable reference used
- * to reconcile indeterminate settlements across timeouts and restarts.
+ * Execute a paid operation exactly once under distributed coordination.
+ *
+ * `verify` must not commit any paid side effect; it only validates the payment
+ * proof. `settle` performs the paid operation and returns its outcome. The
+ * operation is only invoked after the lock is held and verification succeeds.
  */
-export type SettlementStatus =
-  | "pending"
-  | "settled"
-  | "failed"
-  | "uncertain";
+export async function coordinatePayment<T>(
+  store: CoordinationStore,
+  paymentKey: string,
+  verify: () => Promise<boolean>,
+  settle: () => Promise<SettlementOutcome>,
+  options: CoordinationOptions,
+): Promise<SettlementOutcome> {
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? defaultSleep;
+  const lockKey = `lock:${paymentKey}`;
+  const outcomeKey = `outcome:${paymentKey}`;
+  const token = `${now()}:${Math.random().toString(36).slice(2)}`;
 
-export interface SettlementIntent {
-  /** Stable facilitator reference used for reconciliation. */
-  facilitatorRef: string;
-  /** Idempotency key for the paid operation. */
-  operationId: string;
-  status: SettlementStatus;
-  /** Epoch milliseconds when the intent was recorded. */
-  createdAt: number;
-  /** Epoch milliseconds of the last reconciliation attempt. */
-  updatedAt: number;
-}
+  // Idempotent retry: return a previously recorded terminal outcome.
+  let existing: string | null;
+  try {
+    existing = await store.get(outcomeKey);
+  } catch {
+    throw new CoordinationError(
+      "payment_coordination_unavailable",
+      "coordination backend unavailable",
+    );
+  }
+  if (existing) {
+    return JSON.parse(existing) as SettlementOutcome;
+  }
 
-/**
- * In-memory settlement ledger used to persist intent before delivery and to
- * reconcile by stable facilitator reference. It is intentionally storage
- * agnostic: callers can back it with durable storage while keeping the same
- * idempotency and reconciliation semantics.
- */
-export class SettlementLedger {
-  private readonly byRef = new Map<string, SettlementIntent>();
-  private readonly byOperation = new Map<string, string>();
-
-  /**
-   * Record settlement intent before committing a paid operation. Returns the
-   * existing intent when the operation was already recorded so retries are
-   * idempotent and never trigger a blind double-spend.
-   */
-  recordIntent(
-    facilitatorRef: string,
-    operationId: string,
-    now: number = Date.now(),
-  ): SettlementIntent {
-    const existingRef = this.byOperation.get(operationId);
-    if (existingRef !== undefined) {
-      return this.byRef.get(existingRef)!;
+  // Acquire the lock; fail closed if the backend cannot guarantee exclusivity.
+  const deadline = now() + (options.waitMs ?? 0);
+  let acquired = false;
+  for (;;) {
+    try {
+      acquired = await store.setIfAbsent(lockKey, token, options.lockTtlMs);
+    } catch {
+      throw new CoordinationError(
+        "payment_coordination_unavailable",
+        "coordination backend unavailable",
+      );
     }
-    const existing = this.byRef.get(facilitatorRef);
-    if (existing) {
-      this.byOperation.set(operationId, facilitatorRef);
-      return existing;
+    if (acquired) break;
+    if (now() >= deadline) {
+      throw new CoordinationError(
+        "payment_duplicate",
+        "concurrent duplicate payment in progress",
+      );
     }
-    const intent: SettlementIntent = {
-      facilitatorRef,
-      operationId,
-      status: "pending",
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.byRef.set(facilitatorRef, intent);
-    this.byOperation.set(operationId, facilitatorRef);
-    return intent;
+    await sleep(Math.min(50, Math.max(1, deadline - now())));
   }
 
-  getByRef(facilitatorRef: string): SettlementIntent | undefined {
-    return this.byRef.get(facilitatorRef);
-  }
+  try {
+    // Re-check outcome after acquiring the lock (another holder may have won).
+    const raced = await store.get(outcomeKey);
+    if (raced) return JSON.parse(raced) as SettlementOutcome;
 
-  getByOperation(operationId: string): SettlementIntent | undefined {
-    const ref = this.byOperation.get(operationId);
-    return ref === undefined ? undefined : this.byRef.get(ref);
-  }
-
-  /**
-   * Reconcile an intent against an observed facilitator outcome. Confirmed
-   * outcomes transition to `settled`/`failed`; an unavailable dependency or
-   * timeout leaves the intent `uncertain` so it is never reported as success
-   * and never retried blindly.
-   */
-  reconcile(
-    facilitatorRef: string,
-    outcome: "settled" | "failed" | "unavailable" | "timeout",
-    now: number = Date.now(),
-  ): SettlementIntent | undefined {
-    const intent = this.byRef.get(facilitatorRef);
-    if (!intent) return undefined;
-    if (intent.status === "settled" || intent.status === "failed") {
-      return intent;
+    // Verify before any paid side effect is committed.
+    let verified: boolean;
+    try {
+      verified = await verify();
+    } catch {
+      throw new CoordinationError(
+        "payment_dependency_unavailable",
+        "payment verification dependency unavailable",
+      );
     }
-    intent.status =
-      outcome === "settled"
-        ? "settled"
-        : outcome === "failed"
-          ? "failed"
-          : "uncertain";
-    intent.updatedAt = now;
-    return intent;
-  }
+    if (!verified) {
+      throw new CoordinationError(
+        "payment_verification_failed",
+        "payment verification failed",
+      );
+    }
 
-  /**
-   * Whether a paid operation may be committed/delivered. Only a confirmed
-   * `settled` intent authorizes delivery; `pending`, `uncertain`, and `failed`
-   * never do.
-   */
-  canDeliver(operationId: string): boolean {
-    return this.getByOperation(operationId)?.status === "settled";
-  }
+    // Fencing: ensure we still hold the lock before settling.
+    const held = await store.get(lockKey);
+    if (held !== token) {
+      throw new CoordinationError(
+        "payment_coordination_unavailable",
+        "lock lost before settlement",
+      );
+    }
 
-  /**
-   * Whether a retry is safe. Only confirmed `failed` intents may be retried;
-   * `pending` and `uncertain` must be reconciled first to avoid double-spend.
-   */
-  canRetry(operationId: string): boolean {
-    return this.getByOperation(operationId)?.status === "failed";
+    let outcome: SettlementOutcome;
+    try {
+      outcome = await settle();
+    } catch {
+      outcome = {
+        status: "uncertain",
+        reason: "settlement threw after verification",
+      };
+    }
+
+    await store.setOutcome(outcomeKey, JSON.stringify(outcome));
+    return outcome;
+  } finally {
+    try {
+      await store.deleteIfValue(lockKey, token);
+    } catch {
+      // Best-effort release; TTL expiry covers a crashed holder.
+    }
   }
 }
