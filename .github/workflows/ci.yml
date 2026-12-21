@@ -207,14 +207,11 @@ jobs:
             node -e "JSON.parse(require('fs').readFileSync('packages/bindings/$pkg/package-lock.json','utf8'))"
           done
 
-      # x402 OpenAPI contract gate: validates the published schema against the
-      # live route table, error envelopes, constraints and pagination, and runs
-      # deterministic contract/compatibility + client smoke tests. No network
-      # access is required — fixtures are committed alongside the schema.
-      - name: x402 OpenAPI contract validation
+      # x402 API contract + versioning/deprecation validation. Runs fully
+      # offline against deterministic fixtures (no network, no localnet) so
+      # the published OpenAPI schema, error envelopes, pagination, and
+      # old-client compatibility behavior are verified in CI.
+      - name: x402 API contract and versioning tests
         run: |
-          cd x402
-          npm ci
-          npm run contract:validate
-          npm run contract:compat
-          npm run contract:smoke
+          (cd x402 && npm ci --no-audit --no-fund)
+          (cd x402 && npm run test:contract)

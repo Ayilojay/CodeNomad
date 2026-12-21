@@ -25,6 +25,15 @@ ENV X402_MAX_BODY_BYTES=1048576 \
     X402_TRUSTED_PROXIES="" \
     X402_SECURE_HEADERS=true
 
+# API versioning and deprecation policy defaults (issue #381). The server
+# negotiates the API version from the request (header/query) and advertises
+# the supported and deprecated versions via response headers so old clients
+# can be staged through a deprecation window without breaking.
+ENV X402_API_VERSION=1 \
+    X402_SUPPORTED_API_VERSIONS="1" \
+    X402_DEPRECATED_API_VERSIONS="" \
+    X402_DEPRECATION_SUNSET=""
+
 # Liveness check: dependency-free, only verifies the process is serving.
 # Uses the dedicated /healthz endpoint so a degraded dependency does not
 # cause the orchestrator to restart a healthy process.
