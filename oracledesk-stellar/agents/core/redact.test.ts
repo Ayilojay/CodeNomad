@@ -109,3 +109,36 @@ test("redacts sensitive internals from payer-facing payment error payloads", () 
   assert.ok(serialized.includes("uncertain_settlement"), "error code should remain");
   assert.ok(serialized.includes("Do not resubmit"), "recovery guidance should remain");
 });
+
+// Payment-ledger backup, migration and recovery (#371): payer-facing errors
+// must follow the stable taxonomy and redact payment payloads and raw upstream
+// responses so recovery guidance is safe to surface to payers.
+test("redacts payment payloads and raw upstream responses from payer-facing errors", () => {
+  const secretSeed = `S${"F".repeat(55)}`;
+  const payerError = {
+    schemaVersion: "x402.payment-error.v1",
+    code: "dependency_unavailable",
+    retryable: true,
+    recovery: "Retry after the payment dependency recovers; the intent is preserved.",
+    paymentPayload: {
+      x402Version: 1,
+      scheme: "exact",
+      network: "stellar:testnet",
+      payload: { signature: "signed-payment-blob", authorization: "Bearer payer-token" },
+    },
+    upstreamResponse: {
+      status: 502,
+      body: `{"error":"upstream down","signer":"${secretSeed}"}`,
+      headers: { authorization: "Bearer upstream-token" },
+    },
+  };
+  const serialized = JSON.stringify(redact(payerError));
+  assert.ok(!serialized.includes("signed-payment-blob"), "payment payload leaked");
+  assert.ok(!serialized.includes("payer-token"), "payer credential leaked");
+  assert.ok(!serialized.includes("upstream down"), "raw upstream response leaked");
+  assert.ok(!serialized.includes("upstream-token"), "upstream credential leaked");
+  assert.ok(!serialized.includes(secretSeed), "secret seed leaked");
+  assert.ok(serialized.includes("x402.payment-error.v1"), "schema version should remain");
+  assert.ok(serialized.includes("dependency_unavailable"), "error code should remain");
+  assert.ok(serialized.includes("Retry after"), "recovery guidance should remain");
+});
