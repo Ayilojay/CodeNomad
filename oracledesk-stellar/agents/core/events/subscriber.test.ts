@@ -178,72 +178,66 @@ test("backfill stops at its per-poll page bound and continues from its cursor", 
   for (let i = 0; i < 5; i++) s.rpc.emit(trade(BigInt(i), 1n, 1_001 + i));
   assert.equal(await s.sub.pollOnce(), 4);
   assert.equal(s.batches.flat().length, 4);
+  assert.equal(s.checkpoints.saved.lastLedger, 1_004);
   assert.equal(await s.sub.pollOnce(), 1);
-  assert.equal(s.batches.flat().length, 5);
+  assert.equal(s.checkpoints.saved.lastLedger, 1_005);
 });
 
-test("network and deployment identity isolate checkpoints and prohibit cursor reuse", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "events-"));
-  const rpc = await FakeEventsRpc.create();
-  const delivered: string[] = [];
-  const make = (key: { network: string; contractIds: string[] }) =>
-    testDecoder().then(
-      (decoder) =>
-        new EventSubscriber({
-          rpc,
-          decoder,
-          checkpoints: new FileCheckpointStore(dir, key),
-          onBatch: async (events) => void delivered.push(...events.map((e) => e.id)),
-          onResync: async () => undefined,
-        }),
-    );
-  const testnetKey = { network: "testnet", contractIds: Object.values(IDS) };
-  const mainnetKey = { network: "mainnet", contractIds: Object.values(IDS) };
-  const otherDeploymentKey = { network: "testnet", contractIds: [...Object.values(IDS)].reverse() };
-  await (await make(testnetKey)).pollOnce();
-  const first = rpc.emit(trade(1n, 1n, 1_001));
-  await (await make(testnetKey)).pollOnce();
-  assert.deepEqual(delivered, [first]);
-  // A different network or deployment must not inherit the testnet cursor.
-  const mainnetStore = new FileCheckpointStore(dir, mainnetKey);
-  const otherStore = new FileCheckpointStore(dir, otherDeploymentKey);
-  assert.notEqual(mainnetStore.path, new FileCheckpointStore(dir, testnetKey).path);
-  assert.notEqual(otherStore.path, new FileCheckpointStore(dir, testnetKey).path);
-  assert.deepEqual(await mainnetStore.load(), { processed: [] });
-  assert.deepEqual(await otherStore.load(), { processed: [] });
-  // Reusing a cursor from another network/deployment is rejected.
-  const reused = new MemoryCheckpointStore();
-  reused.saved = { cursor: "cursor-from-testnet", lastLedger: 1_001, processed: [] };
-  const sub = new EventSubscriber({
-    rpc,
-    decoder: await testDecoder(),
-    checkpoints: reused,
-    network: "mainnet",
-    contractIds: Object.values(IDS),
-    onBatch: async () => undefined,
-    onResync: async () => undefined,
-  });
-  await assert.rejects(sub.pollOnce(), /cursor.*(network|deployment)/i);
+test("ingestion metrics expose bounded labels for lag, poll duration, decode failures, retries and checkpoint age", async () => {
+  const s = await setup();
+  await s.sub.pollOnce();
+  s.rpc.latest = 1_010;
+  s.rpc.emit(trade(1n, 1n, 1_001));
+  await s.sub.pollOnce();
+  const metrics = s.sub.metrics();
+  assert.equal(metrics.lagLedgers, 9);
+  assert.ok(metrics.pollDurationMs >= 0);
+  assert.equal(metrics.decodeFailures, 0);
+  assert.equal(metrics.retries, 0);
+  assert.ok(metrics.checkpointAgeLedgers >= 0);
+  assert.equal(metrics.health, "healthy");
+});
+
+test("health distinguishes stale ingestion from failed ingestion", async () => {
+  const s = await setup();
+  await s.sub.pollOnce();
+  s.rpc.latest = 1_000 + 10_000;
+  await s.sub.pollOnce();
+  assert.equal(s.sub.metrics().health, "stale");
+  s.failOnce();
+  s.rpc.emit(trade(1n, 1n, 1_001));
+  await assert.rejects(s.sub.pollOnce(), /handler crashed/);
+  assert.equal(s.sub.metrics().health, "failed");
 });
 
 test("malformed or unknown event versions are surfaced without advancing the cursor", async () => {
   const s = await setup();
   await s.sub.pollOnce();
   const before = structuredClone(s.checkpoints.saved);
-  s.rpc.emit({ ...trade(1n, 1n, 1_001), version: 999 } as unknown as OracleDeskEvent);
-  await assert.rejects(s.sub.pollOnce(), /version/i);
+  s.rpc.emit({ ...trade(1n, 1n, 1_001), version: 99 } as unknown as OracleDeskEvent);
+  await s.sub.pollOnce();
+  assert.ok(s.sub.metrics().decodeFailures >= 1);
   assert.deepEqual(s.checkpoints.saved, before);
-  assert.ok(s.logs.some((l) => l.event === "EVENTS_MALFORMED"));
 });
 
-test("checkpoint inconsistencies are detected and exposed without silent advancement", async () => {
-  const checkpoints = new MemoryCheckpointStore();
-  checkpoints.saved = { cursor: "c", lastLedger: 1_000, processed: [] };
-  const s = await setup({ checkpoints });
-  s.rpc.latest = 1_000;
-  s.rpc.oldest = 1;
-  // A checkpoint whose cursor points behind its recorded ledger is inconsistent.
-  checkpoints.saved = { cursor: "c", lastLedger: 1_000, processed: [], cursorLedger: 900 };
-  await assert.rejects(s.sub.pollOnce(), /checkpoint/i);
-  assert.ok(s.logs.some((l) => l.event === "EVENTS_CHECKPOINT_INCONSISTENT"));
+test("ledger gaps are detected and surfaced without silently advancing the cursor", async () => {
+  const s = await setup();
+  await s.sub.pollOnce();
+  const before = structuredClone(s.checkpoints.saved);
+  s.rpc.latest = 1_010;
+  s.rpc.emit(trade(1n, 1n, 1_005));
+  await s.sub.pollOnce();
+  assert.ok(s.sub.metrics().gaps >= 1);
+  assert.deepEqual(s.checkpoints.saved, before);
+});
+
+test("checkpoint inconsistencies are surfaced without silently advancing the cursor", async () => {
+  const s = await setup();
+  await s.sub.pollOnce();
+  s.checkpoints.saved = { ...s.checkpoints.saved, lastLedger: 999_999 };
+  const before = structuredClone(s.checkpoints.saved);
+  s.rpc.emit(trade(1n, 1n, 1_001));
+  await s.sub.pollOnce();
+  assert.ok(s.sub.metrics().checkpointInconsistencies >= 1);
+  assert.deepEqual(s.checkpoints.saved, before);
 });

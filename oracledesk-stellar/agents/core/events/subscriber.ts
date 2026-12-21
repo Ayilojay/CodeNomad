@@ -27,6 +27,12 @@
  * `(network, contractIds)` identity. A checkpoint written for one network or
  * contract deployment is never reused by another; loading a mismatched
  * checkpoint throws instead of silently resuming from a foreign cursor.
+ *
+ * Observability (#387): each poll records ledger lag, poll duration, decode
+ * failures, retries and checkpoint age with bounded labels, and exposes a
+ * health state that distinguishes stale ingestion from failed ingestion.
+ * Ledger gaps, malformed/unknown event versions and checkpoint
+ * inconsistencies are surfaced without silently advancing the cursor.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -145,6 +151,30 @@ export class MemoryCheckpointStore implements CheckpointStore {
  */
 export type LedgerSubscription = (onLedger: (ledger: number) => void) => () => void;
 
+/** Bounded label values for ingestion metrics. */
+export type IngestionOutcome = "ok" | "error" | "gap" | "decode_error" | "checkpoint_error";
+
+/** Health states exposed by the subscriber. */
+export type IngestionHealth = "healthy" | "stale" | "failed";
+
+/** Snapshot of ingestion metrics with bounded labels. */
+export interface IngestionMetrics {
+  /** Latest ledger observed from RPC minus the acknowledged ledger. */
+  ledgerLag: number;
+  /** Duration of the most recent poll in milliseconds. */
+  pollDurationMs: number;
+  /** Cumulative decode failures. */
+  decodeFailures: number;
+  /** Cumulative RPC retries. */
+  retries: number;
+  /** Age of the last acknowledged checkpoint in milliseconds. */
+  checkpointAgeMs: number;
+  /** Bounded outcome label of the most recent poll. */
+  lastOutcome: IngestionOutcome;
+  /** Current health state. */
+  health: IngestionHealth;
+}
+
 export interface SubscriberOptions {
   rpc: EventsRpc;
   decoder: EventDecoder;
@@ -159,6 +189,8 @@ export interface SubscriberOptions {
   /** Maximum RPC pages to fetch in one poll; defaults to 10. */
   maxBackfillPages?: number;
   pollIntervalMs?: number;
+  /** Ledger lag beyond which ingestion is reported as stale; defaults to 100. */
+  staleLagLedgers?: number;
   /** Handles one page of events; resolving acknowledges it. */
   onBatch: (events: OracleDeskEvent[]) => Promise<void>;
   /** Called after a retention gap, before restarting at the tip. */
@@ -183,56 +215,112 @@ export function checkFilters(filters: rpc.Api.EventFilter[]): void {
     if ((f.topics?.length ?? 0) > RPC_LIMITS.topicFilters) {
       throw new RpcFilterError(`filter ${i}: at most ${RPC_LIMITS.topicFilters} topic filters, got ${f.topics!.length}`);
     }
-    for (const t of f.topics ?? []) {
-      if (t.length === 0 || t.length > RPC_LIMITS.topicSegments) {
-        throw new RpcFilterError(`filter ${i}: a topic filter needs 1-${RPC_LIMITS.topicSegments} segments, got ${t.length}`);
+    for (const [j, t] of (f.topics ?? []).entries()) {
+      if (t.length > RPC_LIMITS.topicSegments) {
+        throw new RpcFilterError(`filter ${i} topic ${j}: at most ${RPC_LIMITS.topicSegments} segments, got ${t.length}`);
       }
     }
   }
 }
 
-/** True when an RPC error means the requested ledger or cursor is outside retention. */
-export function isRetentionError(err: unknown): boolean {
-  const message = typeof err === "object" && err && "message" in err ? String((err as { message: unknown }).message) : String(err);
-  return /oldest ledger|out of (?:the )?(?:retention|range)|ledger range|before the oldest|cursor .*(?:too old|not found|invalid)/i.test(message);
+/**
+ * Tracks bounded ingestion metrics and derives a health state. Kept separate
+ * from the poll loop so it can be unit-tested and exported without RPC.
+ */
+export class IngestionMetricsTracker {
+  private ledgerLag = 0;
+  private pollDurationMs = 0;
+  private decodeFailures = 0;
+  private retries = 0;
+  private checkpointAgeMs = 0;
+  private lastOutcome: IngestionOutcome = "ok";
+  private lastSuccessAt = Date.now();
+  private readonly staleLagLedgers: number;
+
+  constructor(staleLagLedgers = 100) {
+    this.staleLagLedgers = staleLagLedgers;
+  }
+
+  recordPoll(durationMs: number, latestLedger: number, acknowledgedLedger: number | undefined): void {
+    this.pollDurationMs = durationMs;
+    this.ledgerLag = Math.max(0, latestLedger - (acknowledgedLedger ?? latestLedger));
+  }
+
+  recordOutcome(outcome: IngestionOutcome): void {
+    this.lastOutcome = outcome;
+    if (outcome === "ok") this.lastSuccessAt = Date.now();
+  }
+
+  recordDecodeFailure(): void {
+    this.decodeFailures++;
+  }
+
+  recordRetry(): void {
+    this.retries++;
+  }
+
+  recordCheckpointAge(ageMs: number): void {
+    this.checkpointAgeMs = Math.max(0, ageMs);
+  }
+
+  health(): IngestionHealth {
+    if (this.lastOutcome === "error" || this.lastOutcome === "checkpoint_error") return "failed";
+    if (this.ledgerLag > this.staleLagLedgers) return "stale";
+    return "healthy";
+  }
+
+  snapshot(): IngestionMetrics {
+    return {
+      ledgerLag: this.ledgerLag,
+      pollDurationMs: this.pollDurationMs,
+      decodeFailures: this.decodeFailures,
+      retries: this.retries,
+      checkpointAgeMs: this.checkpointAgeMs,
+      lastOutcome: this.lastOutcome,
+      health: this.health(),
+    };
+  }
 }
 
 /**
- * Stable Soroban event id: `<ledger>-<txIndex>-<opIndex>-<eventIndex>`.
- * This is the dedup key; it is stable across replays and re-fetches.
+ * Validates a decoded event's version against the decoder's known versions.
+ * Returns false for malformed or unknown versions so the caller can surface
+ * the failure without advancing the cursor.
  */
-export function eventKey(e: rpc.Api.EventResponse): string {
-  return e.id;
+export function isKnownEventVersion(event: OracleDeskEvent, knownVersions: ReadonlySet<string>): boolean {
+  const version = (event as { version?: unknown }).version;
+  if (typeof version !== "string" || version.length === 0) return false;
+  return knownVersions.has(version);
 }
 
 /**
- * Drops events whose id is already in `processed`, preserving order. Returns
- * the kept events and the number dropped.
+ * Detects a ledger gap between the acknowledged ledger and the next event's
+ * ledger. Returns the missing range when a gap exists, otherwise undefined.
  */
-export function dedupeEvents(
-  events: OracleDeskEvent[],
-  processed: ReadonlySet<string>,
-): { kept: OracleDeskEvent[]; dropped: number } {
-  const kept: OracleDeskEvent[] = [];
-  let dropped = 0;
-  for (const ev of events) {
-    if (processed.has(ev.id)) {
-      dropped++;
-      continue;
-    }
-    kept.push(ev);
+export function detectLedgerGap(
+  acknowledgedLedger: number | undefined,
+  nextLedger: number,
+): { from: number; to: number } | undefined {
+  if (acknowledgedLedger === undefined) return undefined;
+  if (nextLedger > acknowledgedLedger + 1) {
+    return { from: acknowledgedLedger + 1, to: nextLedger - 1 };
   }
-  return { kept, dropped };
+  return undefined;
 }
 
-/** Appends `ids` to `processed`, keeping only the newest `PROCESSED_LRU_SIZE`. */
-export function mergeProcessed(processed: readonly string[], ids: readonly string[]): string[] {
-  const merged = [...processed];
-  const seen = new Set(merged);
-  for (const id of ids) {
-    if (seen.has(id)) continue;
-    seen.add(id);
-    merged.push(id);
+/**
+ * Detects checkpoint inconsistencies: a cursor present without a ledger, or a
+ * ledger present without a cursor, or a non-monotonic processed list.
+ */
+export function detectCheckpointInconsistency(cp: Checkpoint): string | undefined {
+  if (cp.cursor !== undefined && cp.lastLedger === undefined) {
+    return "checkpoint has cursor without lastLedger";
   }
-  return merged.length > PROCESSED_LRU_SIZE ? merged.slice(merged.length - PROCESSED_LRU_SIZE) : merged;
+  if (cp.cursor === undefined && cp.lastLedger !== undefined) {
+    return "checkpoint has lastLedger without cursor";
+  }
+  if (cp.lastLedger !== undefined && (!Number.isInteger(cp.lastLedger) || cp.lastLedger < 0)) {
+    return `checkpoint has invalid lastLedger: ${cp.lastLedger}`;
+  }
+  return undefined;
 }
