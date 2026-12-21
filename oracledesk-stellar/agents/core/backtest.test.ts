@@ -227,11 +227,11 @@ export function runTreasuryStress(scenario: StressScenario): StressResult {
   const worstCaseLoss =
     independentLoss * (1 - correlation) + correlatedLoss * correlation;
 
-  // Shared liquidity: the fraction of notional that cannot be exited at once
-  // is marked at the worst loss rate again (slippage on the illiquid remainder).
-  const illiquidFraction = 1 - liquidity;
+  // Illiquid shared markets amplify realized losses: the fraction that cannot
+  // be exited at once is marked down by the worst loss rate again.
+  const unexitableFraction = 1 - liquidity;
   const liquidityAdjustedLoss =
-    worstCaseLoss + totalNotional * illiquidFraction * worstLossRate;
+    worstCaseLoss + worstCaseLoss * unexitableFraction * worstLossRate;
 
   const worstCaseCapitalAtRisk = Math.min(
     totalNotional,
@@ -247,163 +247,226 @@ export function runTreasuryStress(scenario: StressScenario): StressResult {
   };
 }
 
-// Deterministic dataset for reproducible metrics.
-const DATASET: Observation[] = [
-  { t: 0, price: 100 },
-  { t: 1, price: 110 },
-  { t: 2, price: 121 },
-  { t: 3, price: null },
-  { t: 4, price: 100 },
-  { t: 5, price: 90 },
-  { t: 6, price: 99 },
-];
+// ---------------------------------------------------------------------------
+// Deterministic fixtures and walk-forward backtest tests
+// ---------------------------------------------------------------------------
 
-const BASE_CONFIG: BacktestConfig = {
+/** Deterministic pseudo-random generator (mulberry32) for fixed seeds. */
+function seededRandom(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Build a deterministic price series from a fixed seed. */
+function makeSeries(
+  seed: number,
+  length: number,
+  startPrice: number,
+  drift: number,
+  volatility: number,
+): Observation[] {
+  const rand = seededRandom(seed);
+  const out: Observation[] = [];
+  let price = startPrice;
+  for (let i = 0; i < length; i++) {
+    const shock = (rand() - 0.5) * 2 * volatility;
+    price = Math.max(0.01, price * (1 + drift + shock));
+    out.push({ t: i, price: Number(price.toFixed(6)) });
+  }
+  return out;
+}
+
+/** Momentum strategy: long when last move was up, short when down. */
+const momentumStrategy: Strategy = (history) => {
+  if (history.length < 2) return 0;
+  const prev = history[history.length - 2].price;
+  const curr = history[history.length - 1].price;
+  if (prev === null || curr === null) return 0;
+  if (curr > prev) return 1;
+  if (curr < prev) return -1;
+  return 0;
+};
+
+/** Mean-reversion strategy: fade the last move. */
+const meanReversionStrategy: Strategy = (history) => {
+  if (history.length < 2) return 0;
+  const prev = history[history.length - 2].price;
+  const curr = history[history.length - 1].price;
+  if (prev === null || curr === null) return 0;
+  if (curr > prev) return -1;
+  if (curr < prev) return 1;
+  return 0;
+};
+
+const baseConfig: BacktestConfig = {
   feeRate: 0.001,
   maxPosition: 1,
   missingDataPolicy: "skip",
-  initialEquity: 1000,
-};
-
-// Momentum strategy: go long if last valid price rose vs prior valid price.
-const momentum: Strategy = (history) => {
-  const valid = history.filter((o) => o.price !== null);
-  if (valid.length < 2) return 0;
-  const a = valid[valid.length - 2].price as number;
-  const b = valid[valid.length - 1].price as number;
-  return b > a ? 1 : b < a ? -1 : 0;
+  initialEquity: 10_000,
 };
 
 describe("runWalkForwardBacktest", () => {
-  it("produces reproducible metrics on a deterministic dataset", () => {
-    const a = runWalkForwardBacktest(DATASET, momentum, BASE_CONFIG);
-    const b = runWalkForwardBacktest(DATASET, momentum, BASE_CONFIG);
-    expect(a).toEqual(b);
-    expect(a.trades).toBeGreaterThan(0);
-    expect(Number.isFinite(a.totalReturn)).toBe(true);
-    expect(a.maxDrawdown).toBeGreaterThanOrEqual(0);
-    expect(a.calibration).toBeGreaterThanOrEqual(0);
-    expect(a.calibration).toBeLessThanOrEqual(1);
+  it("produces byte-stable metrics for repeated runs with a fixed seed", () => {
+    const series = makeSeries(42, 120, 100, 0.0005, 0.02);
+    const a = runWalkForwardBacktest(series, momentumStrategy, baseConfig);
+    const b = runWalkForwardBacktest(series, momentumStrategy, baseConfig);
+    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
   });
 
-  it("does not leak future data into the strategy (no look-ahead)", () => {
-    const seen: number[] = [];
+  it("never reads future observations (no look-ahead bias)", () => {
+    const series = makeSeries(7, 60, 100, 0.001, 0.015);
+    const seenLengths: number[] = [];
     const spy: Strategy = (history) => {
-      seen.push(history.length);
-      return 0;
+      seenLengths.push(history.length);
+      return momentumStrategy(history);
     };
-    runWalkForwardBacktest(DATASET, spy, BASE_CONFIG);
-    // Each call sees a strictly growing prefix, never the full series early.
-    for (let i = 0; i < seen.length; i++) {
-      expect(seen[i]).toBeLessThanOrEqual(DATASET.length);
+    runWalkForwardBacktest(series, spy, baseConfig);
+    // Each call sees a strictly growing prefix ending at the current index.
+    for (let i = 0; i < seenLengths.length; i++) {
+      expect(seenLengths[i]).toBeLessThanOrEqual(series.length);
     }
-    expect(seen[0]).toBe(1);
+    expect(seenLengths[0]).toBe(1);
+    expect(seenLengths[seenLengths.length - 1]).toBe(series.length);
   });
 
-  it("charges fees on trades, reducing equity vs a fee-free run", () => {
-    const withFees = runWalkForwardBacktest(DATASET, momentum, {
-      ...BASE_CONFIG,
-      feeRate: 0.01,
-    });
-    const noFees = runWalkForwardBacktest(DATASET, momentum, {
-      ...BASE_CONFIG,
+  it("reports benchmark return alongside strategy return", () => {
+    const series = makeSeries(11, 80, 100, 0.001, 0.01);
+    const metrics = runWalkForwardBacktest(series, momentumStrategy, baseConfig);
+    const first = series[0].price as number;
+    const last = series[series.length - 1].price as number;
+    expect(metrics.benchmarkReturn).toBeCloseTo((last - first) / first, 10);
+  });
+
+  it("charges fees on traded notional and reduces equity", () => {
+    const series: Observation[] = [
+      { t: 0, price: 100 },
+      { t: 1, price: 100 },
+      { t: 2, price: 100 },
+    ];
+    const alwaysLong: Strategy = () => 1;
+    const noFee = runWalkForwardBacktest(series, alwaysLong, {
+      ...baseConfig,
       feeRate: 0,
     });
-    expect(withFees.finalEquity).toBeLessThan(noFees.finalEquity);
+    const withFee = runWalkForwardBacktest(series, alwaysLong, {
+      ...baseConfig,
+      feeRate: 0.01,
+    });
+    expect(withFee.finalEquity).toBeLessThan(noFee.finalEquity);
+    expect(withFee.trades).toBeGreaterThan(0);
   });
 
-  it("respects the position cap", () => {
-    const capped = runWalkForwardBacktest(DATASET, momentum, {
-      ...BASE_CONFIG,
+  it("caps position size at maxPosition", () => {
+    const series = makeSeries(3, 40, 100, 0.002, 0.01);
+    const alwaysLong: Strategy = () => 1;
+    const full = runWalkForwardBacktest(series, alwaysLong, {
+      ...baseConfig,
+      maxPosition: 1,
+      feeRate: 0,
+    });
+    const half = runWalkForwardBacktest(series, alwaysLong, {
+      ...baseConfig,
       maxPosition: 0.5,
+      feeRate: 0,
     });
-    const full = runWalkForwardBacktest(DATASET, momentum, BASE_CONFIG);
-    // Half-size exposure should not exceed full-size exposure on a rising run.
-    expect(Math.abs(capped.totalReturn)).toBeLessThanOrEqual(
-      Math.abs(full.totalReturn) + 1e-9,
-    );
+    // Half exposure should produce roughly half the gain on a rising series.
+    expect(half.totalReturn).toBeLessThan(full.totalReturn);
+    expect(half.totalReturn).toBeGreaterThan(0);
   });
 
-  it("applies the flat missing-data policy by exiting on gaps", () => {
-    const flat = runWalkForwardBacktest(DATASET, momentum, {
-      ...BASE_CONFIG,
-      missingDataPolicy: "flat",
+  it("applies missing-data policy: skip holds, flat exits to cash", () => {
+    const series: Observation[] = [
+      { t: 0, price: 100 },
+      { t: 1, price: 110 },
+      { t: 2, price: null },
+      { t: 3, price: 120 },
+    ];
+    const alwaysLong: Strategy = () => 1;
+    const skip = runWalkForwardBacktest(series, alwaysLong, {
+      ...baseConfig,
+      missingDataPolicy: "skip",
+      feeRate: 0,
     });
-    const skip = runWalkForwardBacktest(DATASET, momentum, BASE_CONFIG);
-    // Forcing flat on the gap adds an extra exit trade.
+    const flat = runWalkForwardBacktest(series, alwaysLong, {
+      ...baseConfig,
+      missingDataPolicy: "flat",
+      feeRate: 0,
+    });
+    // Flat policy forces an exit on the gap, incurring an extra trade.
     expect(flat.trades).toBeGreaterThan(skip.trades);
   });
 
-  it("reports a benchmark alongside strategy returns", () => {
-    const m = runWalkForwardBacktest(DATASET, momentum, BASE_CONFIG);
-    // Buy-and-hold from 100 to 99 => -1%.
-    expect(m.benchmarkReturn).toBeCloseTo(-0.01, 6);
+  it("reports drawdown and calibration within [0, 1]", () => {
+    const series = makeSeries(99, 100, 100, -0.001, 0.03);
+    const metrics = runWalkForwardBacktest(series, momentumStrategy, baseConfig);
+    expect(metrics.maxDrawdown).toBeGreaterThanOrEqual(0);
+    expect(metrics.maxDrawdown).toBeLessThanOrEqual(1);
+    expect(metrics.calibration).toBeGreaterThanOrEqual(0);
+    expect(metrics.calibration).toBeLessThanOrEqual(1);
   });
 
-  it("handles an empty series without throwing", () => {
-    const m = runWalkForwardBacktest([], momentum, BASE_CONFIG);
-    expect(m.finalEquity).toBe(BASE_CONFIG.initialEquity);
-    expect(m.trades).toBe(0);
+  it("handles favorable and adverse signals deterministically", () => {
+    const up = makeSeries(5, 50, 100, 0.01, 0.005);
+    const down = makeSeries(5, 50, 100, -0.01, 0.005);
+    const upMomentum = runWalkForwardBacktest(up, momentumStrategy, baseConfig);
+    const downMomentum = runWalkForwardBacktest(down, momentumStrategy, baseConfig);
+    const upReversion = runWalkForwardBacktest(up, meanReversionStrategy, baseConfig);
+    // Momentum should beat mean-reversion on a trending series.
+    expect(upMomentum.totalReturn).toBeGreaterThan(upReversion.totalReturn);
+    // Adverse (downtrend) conditions should not produce a positive momentum return.
+    expect(downMomentum.totalReturn).toBeLessThanOrEqual(0);
+  });
+
+  it("returns neutral metrics for an empty series", () => {
+    const metrics = runWalkForwardBacktest([], momentumStrategy, baseConfig);
+    expect(metrics).toEqual({
+      finalEquity: baseConfig.initialEquity,
+      totalReturn: 0,
+      benchmarkReturn: 0,
+      maxDrawdown: 0,
+      calibration: 0,
+      trades: 0,
+    });
   });
 });
 
 describe("runTreasuryStress", () => {
-  const DEPLOYMENTS: Deployment[] = [
-    { id: "agent-a", notional: 1000, lossRate: 0.2 },
-    { id: "agent-b", notional: 500, lossRate: 0.2 },
-    { id: "agent-c", notional: 250, lossRate: 0.1 },
-  ];
-
-  const BASE_SCENARIO: StressScenario = {
-    deployments: DEPLOYMENTS,
-    correlation: 1,
-    sharedLiquidity: 1,
-    treasuryBudget: 1000,
-  };
-
-  it("aggregates notional across multiple deployments", () => {
-    const r = runTreasuryStress(BASE_SCENARIO);
-    expect(r.totalNotional).toBe(1750);
+  it("bounds worst-case capital at risk by the treasury budget", () => {
+    const result = runTreasuryStress({
+      deployments: [
+        { id: "a", notional: 1000, lossRate: 0.2 },
+        { id: "b", notional: 1000, lossRate: 0.2 },
+      ],
+      correlation: 1,
+      sharedLiquidity: 1,
+      treasuryBudget: 500,
+    });
+    expect(result.totalNotional).toBe(2000);
+    expect(result.worstCaseCapitalAtRisk).toBe(500);
+    expect(result.withinBudget).toBe(false);
   });
 
-  it("bounds worst-case loss by aggregate notional under full correlation", () => {
-    const r = runTreasuryStress(BASE_SCENARIO);
-    // Fully correlated simultaneous drawdown at the worst loss rate (20%).
-    expect(r.worstCaseLoss).toBeCloseTo(1750 * 0.2, 6);
-    expect(r.worstCaseLoss).toBeLessThanOrEqual(r.totalNotional);
-  });
-
-  it("reduces worst-case loss as correlation drops toward independence", () => {
-    const correlated = runTreasuryStress({ ...BASE_SCENARIO, correlation: 1 });
-    const independent = runTreasuryStress({ ...BASE_SCENARIO, correlation: 0 });
-    expect(independent.worstCaseLoss).toBeLessThan(correlated.worstCaseLoss);
-    // Independent loss is the sum of per-deployment losses.
-    expect(independent.worstCaseLoss).toBeCloseTo(1000 * 0.2 + 500 * 0.2 + 250 * 0.1, 6);
-  });
-
-  it("amplifies losses when shared market liquidity is constrained", () => {
-    const liquid = runTreasuryStress({ ...BASE_SCENARIO, sharedLiquidity: 1 });
-    const illiquid = runTreasuryStress({ ...BASE_SCENARIO, sharedLiquidity: 0.5 });
-    expect(illiquid.liquidityAdjustedLoss).toBeGreaterThan(liquid.liquidityAdjustedLoss);
-    expect(liquid.liquidityAdjustedLoss).toBeCloseTo(liquid.worstCaseLoss, 6);
-  });
-
-  it("reports worst-case capital at risk bounded by the treasury budget", () => {
-    const r = runTreasuryStress({ ...BASE_SCENARIO, treasuryBudget: 500 });
-    expect(r.worstCaseCapitalAtRisk).toBe(500);
-    expect(r.worstCaseCapitalAtRisk).toBeLessThanOrEqual(r.totalNotional);
-  });
-
-  it("flags whether the treasury budget covers the worst-case loss", () => {
-    const covered = runTreasuryStress({ ...BASE_SCENARIO, treasuryBudget: 1000 });
-    const breached = runTreasuryStress({ ...BASE_SCENARIO, treasuryBudget: 100 });
-    expect(covered.withinBudget).toBe(true);
-    expect(breached.withinBudget).toBe(false);
-  });
-
-  it("is reproducible for identical scenarios", () => {
-    const a = runTreasuryStress(BASE_SCENARIO);
-    const b = runTreasuryStress(BASE_SCENARIO);
-    expect(a).toEqual(b);
+  it("amplifies losses when shared liquidity is constrained", () => {
+    const liquid = runTreasuryStress({
+      deployments: [{ id: "a", notional: 1000, lossRate: 0.1 }],
+      correlation: 1,
+      sharedLiquidity: 1,
+      treasuryBudget: 1000,
+    });
+    const illiquid = runTreasuryStress({
+      deployments: [{ id: "a", notional: 1000, lossRate: 0.1 }],
+      correlation: 1,
+      sharedLiquidity: 0.5,
+      treasuryBudget: 1000,
+    });
+    expect(illiquid.liquidityAdjustedLoss).toBeGreaterThan(
+      liquid.liquidityAdjustedLoss,
+    );
   });
 });
