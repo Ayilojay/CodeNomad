@@ -215,22 +215,47 @@ export class TraceAvailabilityChecker {
     this.fetchImpl = o.fetchImpl ?? fetch;
   }
 
-  private async probe(gateway: string, ref: { cid: string; traceHash: string }): Promise<GatewayProbeResult> {
+  /**
+   * Probes every configured gateway for `cid` and verifies the served bytes
+   * against `traceHash`. Each gateway fetch is bounded by `timeoutMs`; a
+   * gateway that times out or errors is reported as `missing`, while bytes
+   * that do not hash to `traceHash` are reported as `tampered`.
+   */
+  async check(cid: string, traceHash: string): Promise<TraceAvailabilityEvidence> {
+    const expected = traceHash.toLowerCase();
+    const probes = await Promise.all(
+      this.gateways.map((gateway) => this.probeGateway(gateway, cid, expected)),
+    );
+    const available = probes.some((p) => p.status === "available");
+    const tampered = probes.some((p) => p.status === "tampered");
+    return { cid, traceHash, available, tampered, probes, checkedAt: new Date().toISOString() };
+  }
+
+  private async probeGateway(
+    gateway: string,
+    cid: string,
+    expectedHash: string,
+  ): Promise<GatewayProbeResult> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      const res = await this.fetchImpl(gatewayUrl(gateway, ref.cid), { signal: controller.signal });
+      const res = await this.fetchImpl(gatewayUrl(gateway, cid), { signal: controller.signal });
       if (!res.ok) {
-        return { gateway, status: "missing", httpStatus: res.status, reason: `HTTP ${res.status}` };
+        return {
+          gateway,
+          status: "missing",
+          httpStatus: res.status,
+          reason: `gateway responded ${res.status}`,
+        };
       }
       const bytes = new Uint8Array(await res.arrayBuffer());
       const digestHex = createHash("sha256").update(bytes).digest("hex");
-      if (digestHex !== ref.traceHash.toLowerCase()) {
+      if (digestHex !== expectedHash) {
         return {
           gateway,
           status: "tampered",
           httpStatus: res.status,
-          reason: `served bytes hash to ${digestHex}, expected ${ref.traceHash}`,
+          reason: `served bytes hash to ${digestHex}, expected ${expectedHash}`,
         };
       }
       return { gateway, status: "available", httpStatus: res.status };
@@ -240,133 +265,122 @@ export class TraceAvailabilityChecker {
       clearTimeout(timer);
     }
   }
-
-  /**
-   * Probes every configured gateway for one trace reference and returns the
-   * aggregated availability evidence. Never throws on gateway failures.
-   */
-  async check(ref: { cid: string; traceHash: string }): Promise<TraceAvailabilityEvidence> {
-    const probes = await Promise.all(this.gateways.map((g) => this.probe(g, ref)));
-    return {
-      cid: ref.cid,
-      traceHash: ref.traceHash,
-      available: probes.some((p) => p.status === "available"),
-      tampered: probes.some((p) => p.status === "tampered"),
-      probes,
-      checkedAt: new Date().toISOString(),
-    };
-  }
-
-  /**
-   * Samples a batch of trace references, returning evidence for each. Failures
-   * are reported in the evidence, never thrown, so a scheduled run completes.
-   */
-  async sample(refs: Array<{ cid: string; traceHash: string }>): Promise<TraceAvailabilityEvidence[]> {
-    return Promise.all(refs.map((ref) => this.check(ref)));
-  }
 }
 
-export interface PinResult {
-  cid: string;
-  traceHash: string;
-  providers: string[];
-}
-
-export interface TraceStoreOptions {
-  /** Pinning provider base URLs, e.g. `https://api.pinata.cloud/pinning/pinFileToIPFS`. */
-  providers: string[];
-  /** Minimum providers that must confirm the pin before `put` resolves. */
-  minConfirmations?: number;
-  /** Gateway base URLs used to verify the pinned bytes are retrievable. */
+/**
+ * Resilient multi-gateway trace retrieval. Tries each configured gateway in
+ * order under a bounded per-attempt timeout, retrying transient failures, and
+ * verifies the exact served bytes against the committed `trace_hash` before
+ * returning them. A gateway that serves bytes not matching the hash is never
+ * treated as verified; it is recorded as `tampered` and retrieval continues to
+ * the next gateway. When no gateway yields verified bytes, the result
+ * distinguishes `unavailable` (nothing served) from `hash-mismatch` (only
+ * invalid bytes were served).
+ */
+export interface TraceRetrievalOptions {
+  /** Gateway base URLs, tried in order. */
   gateways: string[];
-  /** Per-request timeout in milliseconds. */
+  /** Per-attempt fetch timeout in milliseconds. */
   timeoutMs?: number;
+  /** Number of attempts per gateway before moving on. */
+  maxAttempts?: number;
   /** Injectable fetch for deterministic tests. */
   fetchImpl?: typeof fetch;
+  /** Optional cache keyed by CID; only verified bytes are ever cached. */
+  cache?: TraceContentCache;
+}
+
+export interface TraceContentCache {
+  get(cid: string): Uint8Array | undefined;
+  set(cid: string, bytes: Uint8Array): void;
+}
+
+export interface TraceRetrievalResult extends TraceContentResult {
+  /** Per-gateway probe outcomes observed during retrieval. */
+  probes: GatewayProbeResult[];
+}
+
+/**
+ * Retrieves trace content across configured gateways with bounded timeouts,
+ * retries, and exact hash verification. Verified bytes may be served from the
+ * optional cache; unverified bytes are never cached or returned.
+ */
+export async function retrieveVerifiedTraceContent(
+  ref: { cid: string; traceHash: string },
+  options: TraceRetrievalOptions,
+): Promise<TraceRetrievalResult> {
+  if (!options.gateways.length) throw new TraceGatewayError("at least one gateway is required");
+  const expected = ref.traceHash.toLowerCase();
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 2);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const probes: GatewayProbeResult[] = [];
+
+  const cached = options.cache?.get(ref.cid);
+  if (cached) {
+    const digestHex = createHash("sha256").update(cached).digest("hex");
+    if (digestHex === expected) {
+      return { status: "verified", cid: ref.cid, traceHash: ref.traceHash, bytes: cached, probes };
+    }
+  }
+
+  let sawTampered = false;
+  for (const gateway of options.gateways) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetchImpl(gatewayUrl(gateway, ref.cid), { signal: controller.signal });
+        if (!res.ok) {
+          probes.push({
+            gateway,
+            status: "missing",
+            httpStatus: res.status,
+            reason: `gateway responded ${res.status}`,
+          });
+          break;
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const digestHex = createHash("sha256").update(bytes).digest("hex");
+        if (digestHex !== expected) {
+          sawTampered = true;
+          probes.push({
+            gateway,
+            status: "tampered",
+            httpStatus: res.status,
+            reason: `served bytes hash to ${digestHex}, expected ${expected}`,
+          });
+          break;
+        }
+        probes.push({ gateway, status: "available", httpStatus: res.status });
+        options.cache?.set(ref.cid, bytes);
+        return { status: "verified", cid: ref.cid, traceHash: ref.traceHash, bytes, probes };
+      } catch (err) {
+        probes.push({ gateway, status: "missing", reason: errorText(err) });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  if (sawTampered) {
+    return {
+      status: "hash-mismatch",
+      cid: ref.cid,
+      traceHash: ref.traceHash,
+      reason: `no gateway served bytes matching ${ref.traceHash}`,
+      probes,
+    };
+  }
+  return {
+    status: "unavailable",
+    cid: ref.cid,
+    traceHash: ref.traceHash,
+    reason: "no gateway could serve the requested content",
+    probes,
+  };
 }
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-/**
- * Pins trace bytes to IPFS and returns the self-computed CID. Refuses to pin
- * bytes that exceed {@link MAX_TRACE_BYTES} or that contain recognizable
- * secrets (see {@link assertNoSecrets}); both are permanent, unrecoverable
- * outcomes once published.
- */
-export class IpfsTraceStore implements TraceStore {
-  private readonly providers: string[];
-  private readonly minConfirmations: number;
-  private readonly gateways: string[];
-  private readonly timeoutMs: number;
-  private readonly fetchImpl: typeof fetch;
-
-  constructor(o: TraceStoreOptions) {
-    if (!o.providers.length) throw new TracePinError("at least one pinning provider is required", []);
-    if (!o.gateways.length) throw new TraceGatewayError("at least one gateway is required");
-    this.providers = o.providers;
-    this.minConfirmations = o.minConfirmations ?? 1;
-    this.gateways = o.gateways;
-    this.timeoutMs = o.timeoutMs ?? 30_000;
-    this.fetchImpl = o.fetchImpl ?? fetch;
-  }
-
-  async put(bytes: Uint8Array): Promise<PinResult> {
-    if (bytes.byteLength > MAX_TRACE_BYTES) {
-      throw new TraceStoreIntegrityError(
-        `trace is ${bytes.byteLength} bytes, exceeds MAX_TRACE_BYTES (${MAX_TRACE_BYTES})`,
-      );
-    }
-    assertNoSecrets(bytes);
-    const { cid, digestHex } = await rawCidForBytes(bytes);
-    const attempts: PinAttempt[] = [];
-    const confirmed: string[] = [];
-    for (const provider of this.providers) {
-      const attempt = await this.pin(provider, bytes, cid, attempts.length + 1);
-      attempts.push(attempt);
-      if (attempt.ok) confirmed.push(provider);
-    }
-    if (confirmed.length < this.minConfirmations) {
-      throw new TracePinError(
-        `only ${confirmed.length}/${this.minConfirmations} providers confirmed pin for ${cid}`,
-        attempts,
-      );
-    }
-    const checker = new TraceAvailabilityChecker({
-      gateways: this.gateways,
-      timeoutMs: this.timeoutMs,
-      fetchImpl: this.fetchImpl,
-    });
-    const evidence = await checker.check({ cid, traceHash: digestHex });
-    if (!evidence.available) {
-      throw new TraceGatewayError(`pinned ${cid} but no gateway served matching bytes`);
-    }
-    return { cid, traceHash: digestHex, providers: confirmed };
-  }
-
-  private async pin(provider: string, bytes: Uint8Array, cid: string, attempt: number): Promise<PinAttempt> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    try {
-      const res = await this.fetchImpl(provider, {
-        method: "POST",
-        body: bytes,
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        return { provider, attempt, ok: false, error: `HTTP ${res.status}` };
-      }
-      const body = (await res.json().catch(() => ({}))) as { cid?: string; Hash?: string };
-      const reported = body.cid ?? body.Hash;
-      if (reported && !sameCid(reported, cid)) {
-        return { provider, attempt, ok: false, error: `provider reported CID ${reported}, expected ${cid}` };
-      }
-      return { provider, attempt, ok: true };
-    } catch (err) {
-      return { provider, attempt, ok: false, error: errorText(err) };
-    } finally {
-      clearTimeout(timer);
-    }
-  }
 }
