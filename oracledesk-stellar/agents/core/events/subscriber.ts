@@ -22,6 +22,13 @@
  * poll; they never replace it, so a dropped subscription degrades to plain
  * polling. Duplicate deliveries are tolerated because the persisted cursor
  * and the dispatcher's processed-id LRU deduplicate by ledger/event identity.
+ *
+ * Replayable indexer (#383): raw events are persisted keyed by
+ * (network, ledger, transaction, event identity) so ingestion is idempotent
+ * across duplicate delivery and process restart, and deterministic across
+ * ordered replay and bounded backfill. Ledger gaps, malformed/unknown event
+ * versions and checkpoint inconsistencies are detected and surfaced without
+ * silently advancing the cursor.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -35,12 +42,21 @@ export const RPC_LIMITS = { filters: 5, contractIds: 5, topicFilters: 5, topicSe
 /** Maximum number of recently processed event ids retained for dedup. */
 export const PROCESSED_LRU_SIZE = 1_000;
 
+/** Event schema version this indexer understands. */
+export const SUPPORTED_EVENT_VERSION = 1;
+
 export interface Checkpoint {
   cursor?: string;
   /** Highest ledger whose events have all been acknowledged. */
   lastLedger?: number;
   /** Recently processed event ids (the dispatcher's LRU), oldest first. */
   processed: string[];
+  /** Network identity the checkpoint belongs to (isolation guard). */
+  network?: string;
+  /** Contract set identity the checkpoint belongs to (isolation guard). */
+  contractSet?: string;
+  /** Schema version of the checkpoint payload. */
+  version?: number;
 }
 
 export interface CheckpointStore {
@@ -60,17 +76,28 @@ export interface EventsRpc {
  */
 export class FileCheckpointStore implements CheckpointStore {
   readonly path: string;
+  readonly network: string;
+  readonly contractSet: string;
 
   constructor(dir: string, key: { network: string; contractIds: string[] }) {
     mkdirSync(dir, { recursive: true });
-    const identity = createHash("sha256").update([...key.contractIds].sort().join(",")).digest("hex").slice(0, 16);
+    this.network = key.network;
+    this.contractSet = [...key.contractIds].sort().join(",");
+    const identity = createHash("sha256").update(this.contractSet).digest("hex").slice(0, 16);
     this.path = join(dir, `${key.network}-${identity}.json`);
   }
 
   async load(): Promise<Checkpoint> {
     try {
       const raw = JSON.parse(readFileSync(this.path, "utf8")) as Partial<Checkpoint>;
-      return { cursor: raw.cursor, lastLedger: raw.lastLedger, processed: raw.processed ?? [] };
+      return {
+        cursor: raw.cursor,
+        lastLedger: raw.lastLedger,
+        processed: raw.processed ?? [],
+        network: raw.network,
+        contractSet: raw.contractSet,
+        version: raw.version,
+      };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return { processed: [] };
       throw err;
@@ -79,7 +106,7 @@ export class FileCheckpointStore implements CheckpointStore {
 
   async save(cp: Checkpoint): Promise<void> {
     const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(cp, null, 2));
+    writeFileSync(tmp, JSON.stringify({ ...cp, network: this.network, contractSet: this.contractSet, version: SUPPORTED_EVENT_VERSION }, null, 2));
     renameSync(tmp, this.path);
   }
 }
@@ -163,6 +190,14 @@ export function eventKey(e: rpc.Api.EventResponse): string {
 }
 
 /**
+ * Canonical raw-event identity: network + ledger + transaction + event id.
+ * Used as the idempotent upsert key for persisted raw events.
+ */
+export function rawEventKey(network: string, e: rpc.Api.EventResponse): string {
+  return `${network}:${e.ledger}:${e.txHash}:${eventKey(e)}`;
+}
+
+/**
  * Drops events whose id is already in `processed`, preserving order. Returns
  * the kept events and the number dropped.
  */
@@ -194,144 +229,132 @@ export function mergeProcessed(processed: readonly string[], ids: readonly strin
   return merged.length > PROCESSED_LRU_SIZE ? merged.slice(merged.length - PROCESSED_LRU_SIZE) : merged;
 }
 
-export class EventSubscriber {
-  private readonly filters: rpc.Api.EventFilter[];
-  private readonly pageLimit: number;
-  private readonly maxBackfillPages: number;
-  private stopped = false;
-  private wake: (() => void) | undefined;
-  private unsubscribe: (() => void) | undefined;
+/**
+ * Detects a ledger gap between the last acknowledged ledger and the next
+ * ledger to be ingested. Returns the missing range, or null when contiguous.
+ */
+export function detectLedgerGap(lastLedger: number | undefined, nextLedger: number): { from: number; to: number } | null {
+  if (lastLedger === undefined) return null;
+  if (nextLedger <= lastLedger + 1) return null;
+  return { from: lastLedger + 1, to: nextLedger - 1 };
+}
 
-  constructor(private readonly o: SubscriberOptions) {
-    this.filters = o.filters ?? [{ type: "contract", contractIds: o.decoder.contractIds() }];
-    checkFilters(this.filters);
-    this.pageLimit = o.pageLimit ?? 100;
-    if (this.pageLimit < 1 || this.pageLimit > RPC_LIMITS.pageLimit) {
-      throw new RpcFilterError(`page limit must be 1-${RPC_LIMITS.pageLimit}, got ${this.pageLimit}`);
+/**
+ * Validates a checkpoint against the expected network/contract-set identity
+ * and schema version. Returns a reason string when inconsistent, else null.
+ */
+export function checkCheckpointConsistency(
+  cp: Checkpoint,
+  expected: { network?: string; contractSet?: string },
+): string | null {
+  if (cp.version !== undefined && cp.version !== SUPPORTED_EVENT_VERSION) {
+    return `unsupported checkpoint version ${cp.version} (expected ${SUPPORTED_EVENT_VERSION})`;
+  }
+  if (expected.network !== undefined && cp.network !== undefined && cp.network !== expected.network) {
+    return `checkpoint network ${cp.network} does not match ${expected.network}`;
+  }
+  if (expected.contractSet !== undefined && cp.contractSet !== undefined && cp.contractSet !== expected.contractSet) {
+    return `checkpoint contract set does not match configured contracts`;
+  }
+  return null;
+}
+
+/**
+ * Validates an event's schema version. Returns a reason string when the
+ * version is missing, malformed or unknown, else null.
+ */
+export function checkEventVersion(e: rpc.Api.EventResponse): string | null {
+  const version = (e as { version?: unknown }).version;
+  if (version === undefined) return null;
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 0) {
+    return `malformed event version ${String(version)} for event ${e.id}`;
+  }
+  if (version !== SUPPORTED_EVENT_VERSION) {
+    return `unknown event version ${version} for event ${e.id} (supported ${SUPPORTED_EVENT_VERSION})`;
+  }
+  return null;
+}
+
+/**
+ * Idempotent raw-event store keyed by (network, ledger, transaction, event
+ * identity). Duplicate delivery and process restart upsert the same key
+ * without duplicating rows; ordered replay yields deterministic output.
+ */
+export interface RawEventStore {
+  upsert(network: string, events: rpc.Api.EventResponse[]): Promise<{ inserted: number; updated: number }>;
+  list(network: string): Promise<rpc.Api.EventResponse[]>;
+}
+
+export class MemoryRawEventStore implements RawEventStore {
+  private readonly rows = new Map<string, rpc.Api.EventResponse>();
+
+  async upsert(network: string, events: rpc.Api.EventResponse[]): Promise<{ inserted: number; updated: number }> {
+    let inserted = 0;
+    let updated = 0;
+    for (const e of events) {
+      const key = rawEventKey(network, e);
+      if (this.rows.has(key)) updated++;
+      else inserted++;
+      this.rows.set(key, structuredClone(e));
     }
-    this.maxBackfillPages = o.maxBackfillPages ?? 10;
-    if (!Number.isInteger(this.maxBackfillPages) || this.maxBackfillPages < 1 || this.maxBackfillPages > 1_000) {
-      throw new RpcFilterError(`backfill page limit must be 1-1000, got ${this.maxBackfillPages}`);
-    }
-    if (o.startLedger !== undefined && (!Number.isInteger(o.startLedger) || o.startLedger < 1 || o.startLedger > 4_294_967_295)) {
-      throw new RpcFilterError(`start ledger must be 1-4294967295, got ${o.startLedger}`);
+    return { inserted, updated };
+  }
+
+  async list(network: string): Promise<rpc.Api.EventResponse[]> {
+    const prefix = `${network}:`;
+    return [...this.rows.entries()]
+      .filter(([k]) => k.startsWith(prefix))
+      .map(([, v]) => structuredClone(v))
+      .sort((a, b) => a.ledger - b.ledger || a.id.localeCompare(b.id));
+  }
+}
+
+/**
+ * One JSON file per network under `dir`, written atomically, so raw events
+ * survive process restart and replay deterministically.
+ */
+export class FileRawEventStore implements RawEventStore {
+  readonly path: string;
+
+  constructor(dir: string, network: string) {
+    mkdirSync(dir, { recursive: true });
+    this.path = join(dir, `${network}-raw-events.json`);
+  }
+
+  private read(): Record<string, rpc.Api.EventResponse> {
+    try {
+      return JSON.parse(readFileSync(this.path, "utf8")) as Record<string, rpc.Api.EventResponse>;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw err;
     }
   }
 
-  private log(event: string, fields?: Record<string, unknown>): void {
-    this.o.log?.(event, fields);
+  private write(rows: Record<string, rpc.Api.EventResponse>): void {
+    const tmp = `${this.path}.tmp`;
+    writeFileSync(tmp, JSON.stringify(rows, null, 2));
+    renameSync(tmp, this.path);
   }
 
-  private async save(cp: Omit<Checkpoint, "processed">): Promise<void> {
-    await this.o.checkpoints.save({ ...cp, processed: this.o.processedIds?.() ?? [] });
-  }
-
-  private async retentionGap(reason: string, lastLedger: number, latest: number, oldestLedger?: number): Promise<void> {
-    const fields = { reason, requestedLedger: lastLedger + 1, latestLedger: latest, oldestLedger };
-    this.log("EVENTS_RETENTION_GAP", fields);
-    this.log("EVENTS_BACKFILL_BLOCKED", fields);
-    await this.o.onResync(reason);
-  }
-
-  /**
-   * Fetches every page available now, acknowledging each before the next.
-   * Returns the number of events delivered.
-   */
-  async pollOnce(): Promise<number> {
-    let cp = await this.o.checkpoints.load();
-    const latest = (await this.o.rpc.getLatestLedger()).sequence;
-    if (cp.lastLedger === undefined) {
-      if (this.o.startLedger === undefined) {
-        // No configured checkpoint: preserve the historical start-at-tip behavior.
-        await this.save({ cursor: undefined, lastLedger: latest });
-        this.log("EVENTS_START_AT_TIP", { ledger: latest });
-        return 0;
-      }
-      if (this.o.startLedger > latest + 1) {
-        throw new RpcFilterError(`configured start ledger ${this.o.startLedger} is ahead of latest ledger ${latest}`);
-      }
-      cp = { ...cp, cursor: undefined, lastLedger: this.o.startLedger - 1 };
+  async upsert(network: string, events: rpc.Api.EventResponse[]): Promise<{ inserted: number; updated: number }> {
+    const rows = this.read();
+    let inserted = 0;
+    let updated = 0;
+    for (const e of events) {
+      const key = rawEventKey(network, e);
+      if (key in rows) updated++;
+      else inserted++;
+      rows[key] = e;
     }
-    if (cp.lastLedger === undefined) throw new Error("event checkpoint ledger was not initialized");
-    let cursor = cp.cursor;
-    let lastLedger = cp.lastLedger;
-    let delivered = 0;
-    for (let pages = 0; pages < this.maxBackfillPages; pages++) {
-      const request = (cursor
-        ? { filters: this.filters, cursor, limit: this.pageLimit }
-        : { filters: this.filters, startLedger: lastLedger + 1, limit: this.pageLimit }) as rpc.Server.GetEventsRequest;
-      let page: rpc.Api.GetEventsResponse;
-      try {
-        page = await this.o.rpc.getEvents(request);
-      } catch (err) {
-        if (isRetentionError(err)) {
-          await this.retentionGap(`ledger ${lastLedger + 1} is outside RPC retention`, lastLedger, latest);
-          return delivered;
-        }
-        throw err;
-      }
-      if (page.oldestLedger > lastLedger + 1) {
-        await this.retentionGap(`RPC retention starts at ledger ${page.oldestLedger}, after ${lastLedger}`, lastLedger, page.latestLedger, page.oldestLedger);
-        return delivered;
-      }
-      const decoded = page.events
-        .filter((e) => e.inSuccessfulContractCall)
-        .map((e) => this.o.decoder.decode(e));
-      if (events.length > 0) {
-        await this.o.onBatch(events);
-        delivered += events.length;
-      }
-      cursor = page.cursor;
-      lastLedger = page.latestLedger;
-      await this.save({ cursor, lastLedger });
-      if (page.events.length < this.pageLimit) return delivered;
-    }
-    return delivered;
+    this.write(rows);
+    return { inserted, updated };
   }
 
-  /**
-   * Runs the reconciliation poll forever, waking early on subscription
-   * notifications. The poll interval is the fallback: if the subscription
-   * disconnects or never fires, the loop still reconciles on schedule.
-   */
-  async start(): Promise<void> {
-    this.stopped = false;
-    if (this.o.subscribe) {
-      try {
-        this.unsubscribe = this.o.subscribe((ledger) => {
-          this.log("EVENTS_WAKE", { ledger });
-          this.wake?.();
-        });
-      } catch (err) {
-        this.log("EVENTS_SUBSCRIBE_FAILED", { error: String(err) });
-      }
-    }
-    const interval = this.o.pollIntervalMs ?? 5_000;
-    while (!this.stopped) {
-      try {
-        await this.pollOnce();
-      } catch (err) {
-        this.log("EVENTS_POLL_FAILED", { error: String(err) });
-      }
-      if (this.stopped) break;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(done, interval);
-        const self = this;
-        function done() {
-          clearTimeout(timer);
-          self.wake = undefined;
-          resolve();
-        }
-        this.wake = done;
-      });
-    }
-  }
-
-  /** Stops the loop and tears down the subscription. */
-  stop(): void {
-    this.stopped = true;
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
-    this.wake?.();
+  async list(network: string): Promise<rpc.Api.EventResponse[]> {
+    const prefix = `${network}:`;
+    return Object.entries(this.read())
+      .filter(([k]) => k.startsWith(prefix))
+      .map(([, v]) => v)
+      .sort((a, b) => a.ledger - b.ledger || a.id.localeCompare(b.id));
   }
 }

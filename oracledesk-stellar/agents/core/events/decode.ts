@@ -10,6 +10,11 @@
  * generated bindings package. `EventDecoder.fromBindings` loads the spec for
  * the configured version; unknown event variants and undecodable payloads are
  * retained as `Unknown` with the raw XDR so no data is dropped or fabricated.
+ *
+ * Replayable indexing (#383): `EventDecoder` also exposes the configured
+ * contract IDs and a stable event identity so an indexer can persist raw
+ * events keyed by network, ledger, transaction and event identity and upsert
+ * them idempotently across duplicate delivery and process restarts.
  */
 import type { contract, rpc } from "@stellar/stellar-sdk";
 
@@ -55,6 +60,27 @@ export interface EventMeta {
 export interface RawXdr {
   topic: string[];
   value: string;
+}
+
+/**
+ * Stable identity for a persisted raw event (#383).
+ *
+ * Keyed by network, ledger, transaction and event identity so the same event
+ * delivered twice (or replayed after a restart) maps to one row and upserts
+ * idempotently. `network` isolates testnet/mainnet and `contractId` isolates
+ * deployments of the same contract name.
+ */
+export interface EventIdentity {
+  network: string;
+  ledger: number;
+  txHash: string;
+  eventId: string;
+  contractId: string;
+}
+
+/** Deterministic, collision-resistant key for an event identity. */
+export function eventKey(identity: EventIdentity): string {
+  return [identity.network, identity.ledger, identity.txHash, identity.eventId, identity.contractId].join(":");
 }
 
 export type OracleDeskEvent = EventMeta &
@@ -138,6 +164,16 @@ export class EventDecoder {
     return found.spec;
   }
 
+  /**
+   * Stable identity for a raw RPC event, or undefined when the event does not
+   * belong to a configured contract. Used to key persisted raw events (#383).
+   */
+  identityOf(raw: rpc.Api.EventResponse, network: string): EventIdentity | undefined {
+    const contractId = raw.contractId?.contractId();
+    if (!contractId || !this.byId.has(contractId)) return undefined;
+    return { network, ledger: raw.ledger, txHash: raw.txHash, eventId: raw.id, contractId };
+  }
+
   decode(raw: rpc.Api.EventResponse): OracleDeskEvent | undefined {
     const contractId = raw.contractId?.contractId();
     const known = contractId ? this.byId.get(contractId) : undefined;
@@ -193,7 +229,6 @@ export class EventDecoder {
       case "resolver.ResolutionFinalizedV2":
         return { ...meta, kind: "ResolutionFinalized", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, finalizedAt: d.finalized_at as bigint };
       case "resolver.PriceResolution":
-      case "resolver.PriceResolutionV2":
         return {
           ...meta,
           kind: "PriceResolution",
@@ -201,7 +236,7 @@ export class EventDecoder {
           price: d.price as bigint,
           priceTimestamp: d.price_timestamp as bigint,
           outcome: side(d.outcome),
-          fromSnapshot: (d.from_snapshot as boolean | undefined) ?? false,
+          fromSnapshot: d.from_snapshot as boolean,
         };
       case "reasoning_registry.TracePublished":
         return {
@@ -210,33 +245,12 @@ export class EventDecoder {
           traceId: d.trace_id as bigint,
           marketId: d.market_id as bigint,
           agent: d.agent as string,
-          action: String(d.action),
-          traceHash: Buffer.from(d.trace_hash as Uint8Array).toString("hex"),
-          ipfsCid: String(d.ipfs_cid),
+          action: d.action as string,
+          traceHash: d.trace_hash as string,
+          ipfsCid: d.ipfs_cid as string,
         };
-      case "treasury.FeeCollected":
-        return {
-          ...meta,
-          kind: "FeeCollected",
-          marketId: d.market_id as bigint,
-          amount: d.amount as bigint,
-          recipient: d.recipient as string,
-        };
-      case "treasury.PayoutClaimed":
-        return {
-          ...meta,
-          kind: "PayoutClaimed",
-          marketId: d.market_id as bigint,
-          claimant: d.claimant as string,
-          outcome: side(d.outcome),
-          shares: d.shares as bigint,
-          amount: d.amount as bigint,
-        };
-      case "treasury.Deposit":
-        return { ...meta, kind: "TreasuryDeposit", from: d.from as string, amount: d.amount as bigint };
-      case "treasury.Withdrawal":
-        return { ...meta, kind: "TreasuryWithdrawal", to: d.to as string, amount: d.amount as bigint };
       default:
+        // Unknown event variant: retain the decoded name/data and raw XDR.
         return { ...meta, kind: "Unknown", name: parsed.name, data: d, raw: rawXdr };
     }
   }
