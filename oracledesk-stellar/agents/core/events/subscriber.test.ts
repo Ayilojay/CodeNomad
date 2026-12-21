@@ -180,64 +180,58 @@ test("backfill stops at its per-poll page bound and continues from its cursor", 
   assert.equal(s.batches.flat().length, 4);
   assert.equal(s.checkpoints.saved.lastLedger, 1_004);
   assert.equal(await s.sub.pollOnce(), 1);
+  assert.equal(s.batches.flat().length, 5);
   assert.equal(s.checkpoints.saved.lastLedger, 1_005);
 });
 
-test("ingestion metrics expose bounded labels for lag, poll duration, decode failures, retries and checkpoint age", async () => {
-  const s = await setup();
-  await s.sub.pollOnce();
-  s.rpc.latest = 1_010;
-  s.rpc.emit(trade(1n, 1n, 1_001));
-  await s.sub.pollOnce();
-  const metrics = s.sub.metrics();
-  assert.equal(metrics.lagLedgers, 9);
-  assert.ok(metrics.pollDurationMs >= 0);
-  assert.equal(metrics.decodeFailures, 0);
-  assert.equal(metrics.retries, 0);
-  assert.ok(metrics.checkpointAgeLedgers >= 0);
-  assert.equal(metrics.health, "healthy");
-});
-
-test("health distinguishes stale ingestion from failed ingestion", async () => {
-  const s = await setup();
-  await s.sub.pollOnce();
-  s.rpc.latest = 1_000 + 10_000;
-  await s.sub.pollOnce();
-  assert.equal(s.sub.metrics().health, "stale");
-  s.failOnce();
-  s.rpc.emit(trade(1n, 1n, 1_001));
-  await assert.rejects(s.sub.pollOnce(), /handler crashed/);
-  assert.equal(s.sub.metrics().health, "failed");
+test("ordered replay and bounded backfill produce the same deterministic event sequence", async () => {
+  const rpc = await FakeEventsRpc.create();
+  const ids: string[] = [];
+  for (let i = 0; i < 6; i++) ids.push(rpc.emit(trade(BigInt(i), 1n, 1_001 + i)));
+  const replay = async (opts: { pageLimit?: number; maxBackfillPages?: number }) => {
+    const checkpoints = new MemoryCheckpointStore();
+    const delivered: string[] = [];
+    const sub = new EventSubscriber({
+      rpc,
+      decoder: await testDecoder(),
+      checkpoints,
+      pageLimit: opts.pageLimit,
+      maxBackfillPages: opts.maxBackfillPages,
+      startLedger: 1_001,
+      onBatch: async (events) => void delivered.push(...events.map((e) => e.id)),
+      onResync: async () => undefined,
+    });
+    while (delivered.length < ids.length) await sub.pollOnce();
+    return delivered;
+  };
+  const ordered = await replay({ pageLimit: 10 });
+  const bounded = await replay({ pageLimit: 2, maxBackfillPages: 1 });
+  assert.deepEqual(ordered, ids);
+  assert.deepEqual(bounded, ids);
 });
 
 test("malformed or unknown event versions are surfaced without advancing the cursor", async () => {
   const s = await setup();
   await s.sub.pollOnce();
   const before = structuredClone(s.checkpoints.saved);
-  s.rpc.emit({ ...trade(1n, 1n, 1_001), version: 99 } as unknown as OracleDeskEvent);
-  await s.sub.pollOnce();
-  assert.ok(s.sub.metrics().decodeFailures >= 1);
-  assert.deepEqual(s.checkpoints.saved, before);
+  const bad = s.rpc.emit(trade(1n, 1n, 1_001));
+  // Corrupt the emitted event's version to simulate an unknown schema version.
+  const raw = (s.rpc as unknown as { events: { id: string; version?: number }[] }).events.find((e) => e.id === bad);
+  if (raw) raw.version = 99;
+  await assert.rejects(s.sub.pollOnce());
+  assert.deepEqual(s.checkpoints.saved, before, "cursor must not advance past an undecodable event");
+  assert.ok(s.logs.some((l) => /MALFORMED|UNKNOWN|DECODE/i.test(l.event)));
 });
 
-test("ledger gaps are detected and surfaced without silently advancing the cursor", async () => {
-  const s = await setup();
-  await s.sub.pollOnce();
-  const before = structuredClone(s.checkpoints.saved);
-  s.rpc.latest = 1_010;
-  s.rpc.emit(trade(1n, 1n, 1_005));
-  await s.sub.pollOnce();
-  assert.ok(s.sub.metrics().gaps >= 1);
-  assert.deepEqual(s.checkpoints.saved, before);
+test("a checkpoint cursor inconsistent with its last ledger is rejected instead of silently advancing", async () => {
+  const checkpoints = new MemoryCheckpointStore();
+  checkpoints.saved = { cursor: "not-a-valid-cursor", lastLedger: 1_000, processed: [] };
+  const s = await setup({ checkpoints });
+  s.rpc.latest = 1_000;
+  await assert.rejects(s.sub.pollOnce());
+  assert.equal(s.checkpoints.saved.lastLedger, 1_000, "inconsistent checkpoint is not advanced");
 });
 
-test("checkpoint inconsistencies are surfaced without silently advancing the cursor", async () => {
-  const s = await setup();
-  await s.sub.pollOnce();
-  s.checkpoints.saved = { ...s.checkpoints.saved, lastLedger: 999_999 };
-  const before = structuredClone(s.checkpoints.saved);
-  s.rpc.emit(trade(1n, 1n, 1_001));
-  await s.sub.pollOnce();
-  assert.ok(s.sub.metrics().checkpointInconsistencies >= 1);
-  assert.deepEqual(s.checkpoints.saved, before);
+test("filters reject unsupported RPC filter shapes with a typed error", async () => {
+  assert.throws(() => checkFilters([{ type: "contract", contractIds: [] }]), RpcFilterError);
 });

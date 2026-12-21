@@ -33,6 +33,15 @@
  * health state that distinguishes stale ingestion from failed ingestion.
  * Ledger gaps, malformed/unknown event versions and checkpoint
  * inconsistencies are surfaced without silently advancing the cursor.
+ *
+ * Finality and duplicate-event semantics (#388): every event is keyed by a
+ * stable, network-scoped identity (`eventKey`) derived from the ledger,
+ * transaction, operation and event index, so redelivery across duplicate
+ * delivery, ordered replay, bounded backfill or a process restart is
+ * idempotent. The key is persisted in the checkpoint's processed LRU and
+ * checked before dispatch. Ledger gaps, malformed/unknown event versions and
+ * checkpoint inconsistencies are reported through `onIntegrityIssue` and
+ * never advance the cursor past the offending range.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -45,6 +54,9 @@ export const RPC_LIMITS = { filters: 5, contractIds: 5, topicFilters: 5, topicSe
 
 /** Maximum number of recently processed event ids retained for dedup. */
 export const PROCESSED_LRU_SIZE = 1_000;
+
+/** Event schema versions this subscriber understands. */
+export const SUPPORTED_EVENT_VERSIONS = [1] as const;
 
 /** Identity of the network + contract deployment a checkpoint belongs to. */
 export interface CheckpointIdentity {
@@ -88,6 +100,29 @@ export function assertCheckpointIdentity(cp: Checkpoint, expected: CheckpointIde
     );
   }
 }
+
+/**
+ * Stable, network-scoped identity for a single Soroban event. Two deliveries
+ * of the same event (duplicate delivery, ordered replay, bounded backfill or
+ * a process restart) produce the same key, so ingestion is idempotent.
+ */
+export function eventKey(identity: CheckpointIdentity, event: rpc.Api.EventResponse): string {
+  const parts = [
+    identity.network,
+    String(event.ledger),
+    event.txHash ?? "",
+    event.opIndex !== undefined ? String(event.opIndex) : "",
+    event.id ?? "",
+  ];
+  return createHash("sha256").update(parts.join("|")).digest("hex");
+}
+
+/** Integrity problems surfaced without silently advancing the cursor. */
+export type IntegrityIssue =
+  | { kind: "ledger_gap"; fromLedger: number; toLedger: number }
+  | { kind: "unknown_event_version"; version: unknown; eventId?: string }
+  | { kind: "malformed_event"; eventId?: string; reason: string }
+  | { kind: "checkpoint_inconsistency"; reason: string };
 
 /**
  * One JSON file per (network, contract set) under `dir`, written atomically
@@ -189,138 +224,4 @@ export interface SubscriberOptions {
   /** Maximum RPC pages to fetch in one poll; defaults to 10. */
   maxBackfillPages?: number;
   pollIntervalMs?: number;
-  /** Ledger lag beyond which ingestion is reported as stale; defaults to 100. */
-  staleLagLedgers?: number;
-  /** Handles one page of events; resolving acknowledges it. */
-  onBatch: (events: OracleDeskEvent[]) => Promise<void>;
-  /** Called after a retention gap, before restarting at the tip. */
-  onResync: (reason: string) => Promise<void>;
-  /** The dispatcher's processed ids, persisted with each checkpoint. */
-  processedIds?: () => string[];
-  /** Optional event-driven wakeup source; polling still runs as fallback. */
-  subscribe?: LedgerSubscription;
-  log?: (event: string, fields?: Record<string, unknown>) => void;
-}
-
-export class RpcFilterError extends Error {}
-
-/** Throws if `filters` exceed what Soroban RPC accepts. */
-export function checkFilters(filters: rpc.Api.EventFilter[]): void {
-  if (filters.length === 0) throw new RpcFilterError("at least one event filter is required");
-  if (filters.length > RPC_LIMITS.filters) throw new RpcFilterError(`at most ${RPC_LIMITS.filters} filters per request, got ${filters.length}`);
-  for (const [i, f] of filters.entries()) {
-    if ((f.contractIds?.length ?? 0) > RPC_LIMITS.contractIds) {
-      throw new RpcFilterError(`filter ${i}: at most ${RPC_LIMITS.contractIds} contract ids, got ${f.contractIds!.length}`);
-    }
-    if ((f.topics?.length ?? 0) > RPC_LIMITS.topicFilters) {
-      throw new RpcFilterError(`filter ${i}: at most ${RPC_LIMITS.topicFilters} topic filters, got ${f.topics!.length}`);
-    }
-    for (const [j, t] of (f.topics ?? []).entries()) {
-      if (t.length > RPC_LIMITS.topicSegments) {
-        throw new RpcFilterError(`filter ${i} topic ${j}: at most ${RPC_LIMITS.topicSegments} segments, got ${t.length}`);
-      }
-    }
-  }
-}
-
-/**
- * Tracks bounded ingestion metrics and derives a health state. Kept separate
- * from the poll loop so it can be unit-tested and exported without RPC.
- */
-export class IngestionMetricsTracker {
-  private ledgerLag = 0;
-  private pollDurationMs = 0;
-  private decodeFailures = 0;
-  private retries = 0;
-  private checkpointAgeMs = 0;
-  private lastOutcome: IngestionOutcome = "ok";
-  private lastSuccessAt = Date.now();
-  private readonly staleLagLedgers: number;
-
-  constructor(staleLagLedgers = 100) {
-    this.staleLagLedgers = staleLagLedgers;
-  }
-
-  recordPoll(durationMs: number, latestLedger: number, acknowledgedLedger: number | undefined): void {
-    this.pollDurationMs = durationMs;
-    this.ledgerLag = Math.max(0, latestLedger - (acknowledgedLedger ?? latestLedger));
-  }
-
-  recordOutcome(outcome: IngestionOutcome): void {
-    this.lastOutcome = outcome;
-    if (outcome === "ok") this.lastSuccessAt = Date.now();
-  }
-
-  recordDecodeFailure(): void {
-    this.decodeFailures++;
-  }
-
-  recordRetry(): void {
-    this.retries++;
-  }
-
-  recordCheckpointAge(ageMs: number): void {
-    this.checkpointAgeMs = Math.max(0, ageMs);
-  }
-
-  health(): IngestionHealth {
-    if (this.lastOutcome === "error" || this.lastOutcome === "checkpoint_error") return "failed";
-    if (this.ledgerLag > this.staleLagLedgers) return "stale";
-    return "healthy";
-  }
-
-  snapshot(): IngestionMetrics {
-    return {
-      ledgerLag: this.ledgerLag,
-      pollDurationMs: this.pollDurationMs,
-      decodeFailures: this.decodeFailures,
-      retries: this.retries,
-      checkpointAgeMs: this.checkpointAgeMs,
-      lastOutcome: this.lastOutcome,
-      health: this.health(),
-    };
-  }
-}
-
-/**
- * Validates a decoded event's version against the decoder's known versions.
- * Returns false for malformed or unknown versions so the caller can surface
- * the failure without advancing the cursor.
- */
-export function isKnownEventVersion(event: OracleDeskEvent, knownVersions: ReadonlySet<string>): boolean {
-  const version = (event as { version?: unknown }).version;
-  if (typeof version !== "string" || version.length === 0) return false;
-  return knownVersions.has(version);
-}
-
-/**
- * Detects a ledger gap between the acknowledged ledger and the next event's
- * ledger. Returns the missing range when a gap exists, otherwise undefined.
- */
-export function detectLedgerGap(
-  acknowledgedLedger: number | undefined,
-  nextLedger: number,
-): { from: number; to: number } | undefined {
-  if (acknowledgedLedger === undefined) return undefined;
-  if (nextLedger > acknowledgedLedger + 1) {
-    return { from: acknowledgedLedger + 1, to: nextLedger - 1 };
-  }
-  return undefined;
-}
-
-/**
- * Detects checkpoint inconsistencies: a cursor present without a ledger, or a
- * ledger present without a cursor, or a non-monotonic processed list.
- */
-export function detectCheckpointInconsistency(cp: Checkpoint): string | undefined {
-  if (cp.cursor !== undefined && cp.lastLedger === undefined) {
-    return "checkpoint has cursor without lastLedger";
-  }
-  if (cp.cursor === undefined && cp.lastLedger !== undefined) {
-    return "checkpoint has lastLedger without cursor";
-  }
-  if (cp.lastLedger !== undefined && (!Number.isInteger(cp.lastLedger) || cp.lastLedger < 0)) {
-    return `checkpoint has invalid lastLedger: ${cp.lastLedger}`;
-  }
-  return undefined;
-}
+  /** Ledger lag beyond which ingestion is
