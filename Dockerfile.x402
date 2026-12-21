@@ -16,6 +16,15 @@ COPY --from=builder /build/package.json ./
 # validate the documented x402 routes against the running build.
 COPY --from=builder /build/openapi/x402.openapi.yaml ./openapi/x402.openapi.yaml
 
+# Transport hardening defaults (issue #379). These are explicit, overridable
+# defaults so the server enforces body limits, timeouts, trusted-proxy policy
+# and secure headers even when no external config is supplied.
+ENV X402_MAX_BODY_BYTES=1048576 \
+    X402_REQUEST_TIMEOUT_MS=15000 \
+    X402_RESPONSE_TIMEOUT_MS=15000 \
+    X402_TRUSTED_PROXIES="" \
+    X402_SECURE_HEADERS=true
+
 # Liveness check: dependency-free, only verifies the process is serving.
 # Uses the dedicated /healthz endpoint so a degraded dependency does not
 # cause the orchestrator to restart a healthy process.
