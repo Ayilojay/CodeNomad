@@ -254,7 +254,7 @@ function seededRandom(seed: number): () => number {
 
 /**
  * Build a deterministic observation series from a seed. Repeated calls with the
- * same options return byte-identical observations.
+ * same options return byte-identical series.
  */
 export function buildMarketFixture(options: MarketFixtureOptions): Observation[] {
   const {
@@ -262,7 +262,7 @@ export function buildMarketFixture(options: MarketFixtureOptions): Observation[]
     length,
     startPrice = 100,
     drift = 0,
-    volatility = 0.02,
+    volatility = 0.01,
     missingIndices = [],
   } = options;
   const rand = seededRandom(seed);
@@ -271,7 +271,7 @@ export function buildMarketFixture(options: MarketFixtureOptions): Observation[]
   let price = startPrice;
   for (let i = 0; i < length; i += 1) {
     // Box-Muller-ish normal approximation from two uniforms.
-    const u1 = Math.max(rand(), 1e-12);
+    const u1 = Math.max(rand(), 1e-9);
     const u2 = rand();
     const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
     const stepReturn = drift + volatility * z;
@@ -285,158 +285,228 @@ export function buildMarketFixture(options: MarketFixtureOptions): Observation[]
 }
 
 /**
- * Versioned historical replay scenario input.
- *
- * A scenario bundles prices, volume, and realized outcomes for a fixed window.
- * The schema is versioned so adapters can evolve without silently changing the
- * meaning of previously recorded scenarios.
+ * A strategy variant participating in a tournament. `strategy` is evaluated
+ * against every shared seed so comparisons are always paired.
  */
-export const SCENARIO_SCHEMA_VERSION = 1 as const;
-
-export interface ScenarioPoint {
-  timestamp: string;
-  price: number | null;
-  volume: number | null;
-  /** Realized outcome known only at/after this timestamp (e.g. next move). */
-  outcome?: number | null;
+export interface TournamentVariant {
+  name: string;
+  strategy: Strategy;
 }
 
-export interface HistoricalScenario {
-  schemaVersion: typeof SCENARIO_SCHEMA_VERSION;
-  id: string;
-  seed: number;
-  points: ReadonlyArray<ScenarioPoint>;
+export interface TournamentOptions {
+  /** Shared seeds applied to every variant (paired comparison). */
+  seeds: ReadonlyArray<number>;
+  /** Fixture length per seed. */
+  length: number;
+  /** Backtest config applied uniformly to every variant. */
+  config: BacktestConfig;
+  /** Optional fixture overrides (drift/volatility/missing indices). */
+  fixture?: Omit<MarketFixtureOptions, "seed" | "length">;
+  /** Risk-adjusted scoring weights. Defaults are documented below. */
+  weights?: Partial<TournamentWeights>;
 }
 
-export interface ReplayDecision {
-  timestamp: string;
-  /** Position chosen using only data visible at this timestamp. */
-  position: number;
-  /** Outcome realized at this timestamp (never visible to earlier decisions). */
-  outcome: number | null;
+export interface TournamentWeights {
+  /** Weight on mean excess return. */
+  returnWeight: number;
+  /** Penalty weight on mean max drawdown. */
+  drawdownWeight: number;
+  /** Penalty weight on mean tail loss (worst-seed return shortfall). */
+  tailLossWeight: number;
+  /** Penalty weight on mean turnover (trades per step). */
+  turnoverWeight: number;
+  /** Weight on mean calibration. */
+  calibrationWeight: number;
+  /** Penalty weight on mean capital use (avg |position|). */
+  capitalUseWeight: number;
 }
 
-export interface ReplayReport {
-  schemaVersion: typeof SCENARIO_SCHEMA_VERSION;
-  scenarioId: string;
-  seed: number;
-  decisions: ReplayDecision[];
-  metrics: BacktestMetrics;
+const DEFAULT_TOURNAMENT_WEIGHTS: TournamentWeights = {
+  returnWeight: 1,
+  drawdownWeight: 1,
+  tailLossWeight: 1,
+  turnoverWeight: 0.5,
+  calibrationWeight: 0.5,
+  capitalUseWeight: 0.25,
+};
+
+export interface UncertaintyInterval {
+  /** Sample mean across seeds. */
+  mean: number;
+  /** Lower bound of the confidence interval. */
+  low: number;
+  /** Upper bound of the confidence interval. */
+  high: number;
+  /** Number of paired seeds contributing to the interval. */
+  samples: number;
 }
 
-export class ScenarioValidationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ScenarioValidationError";
-  }
-}
-
-/**
- * Validate a scenario for strict temporal causality.
- *
- * Rejects:
- * - unsupported schema versions,
- * - non-monotonic timestamps (out-of-order or duplicate),
- * - outcomes attached to points that would be visible before they occur
- *   (an outcome on point i is only allowed to be consumed at step i, never
- *   earlier; we additionally reject outcomes on the final point since they can
- *   never be realized within the window).
- */
-export function validateScenario(scenario: HistoricalScenario): void {
-  if (scenario.schemaVersion !== SCENARIO_SCHEMA_VERSION) {
-    throw new ScenarioValidationError(
-      `Unsupported scenario schema version: ${String(scenario.schemaVersion)}`,
-    );
-  }
-  if (!Array.isArray(scenario.points) || scenario.points.length === 0) {
-    throw new ScenarioValidationError("Scenario must contain at least one point");
-  }
-  let previous = -Infinity;
-  for (let i = 0; i < scenario.points.length; i += 1) {
-    const point = scenario.points[i];
-    const numeric = Number(point.timestamp);
-    const orderKey = Number.isFinite(numeric) ? numeric : i;
-    if (orderKey <= previous) {
-      throw new ScenarioValidationError(
-        `Non-monotonic timestamp at index ${i}: ${point.timestamp}`,
-      );
-    }
-    previous = orderKey;
-    if (point.outcome !== undefined && point.outcome !== null) {
-      if (i === scenario.points.length - 1) {
-        throw new ScenarioValidationError(
-          `Outcome at final index ${i} cannot be realized within the scenario window`,
-        );
-      }
-    }
-  }
-}
-
-/**
- * Replay a historical scenario through a strategy.
- *
- * The strategy only ever receives observations up to and including the current
- * point; outcomes are recorded in the report but never passed to the strategy,
- * so future information cannot leak into earlier decisions. The replay is
- * observational/dry-run only and never submits transactions.
- */
-export function replayScenario(
-  scenario: HistoricalScenario,
-  strategy: Strategy,
-  config: BacktestConfig,
-): ReplayReport {
-  validateScenario(scenario);
-
-  const observations: Observation[] = scenario.points.map((p) => ({
-    timestamp: p.timestamp,
-    price: p.price,
-  }));
-
-  const result = runWalkForwardBacktest(observations, strategy, config);
-
-  const decisions: ReplayDecision[] = result.equityCurve.map((step, i) => ({
-    timestamp: step.timestamp,
-    position: step.position,
-    outcome: scenario.points[i].outcome ?? null,
-  }));
-
-  return {
-    schemaVersion: SCENARIO_SCHEMA_VERSION,
-    scenarioId: scenario.id,
-    seed: scenario.seed,
-    decisions,
-    metrics: result.metrics,
+export interface TournamentVariantReport {
+  name: string;
+  /** Per-seed metrics, aligned with `options.seeds` order. */
+  perSeed: BacktestMetrics[];
+  /** Mean risk dimensions across seeds. */
+  meanReturn: number;
+  meanExcessReturn: number;
+  meanMaxDrawdown: number;
+  /** Worst-seed return shortfall relative to the best seed (tail loss proxy). */
+  tailLoss: number;
+  meanTurnover: number;
+  meanCalibration: number;
+  meanCapitalUse: number;
+  /** Risk-adjusted composite score (higher is better). */
+  score: number;
+  /** Uncertainty intervals across seeds for the key dimensions. */
+  intervals: {
+    excessReturn: UncertaintyInterval;
+    maxDrawdown: UncertaintyInterval;
+    calibration: UncertaintyInterval;
   };
 }
 
+export interface TournamentReport {
+  seeds: number[];
+  weights: TournamentWeights;
+  variants: TournamentVariantReport[];
+  /** Variant names ordered best-to-worst by score. */
+  ranking: string[];
+}
+
+function mean(values: number[]): number {
+  if (values.length === 0) return 0;
+  let sum = 0;
+  for (const v of values) sum += v;
+  return sum / values.length;
+}
+
 /**
- * Build a versioned scenario from a deterministic market fixture, attaching
- * realized outcomes (next-step returns) so replay adapters can be exercised
- * without external data. Outcomes are derived from the fixture itself and are
- * only ever consumed at their own timestamp.
+ * Build a deterministic confidence interval for a sample mean using a normal
+ * approximation (1.96 * stderr). Deterministic given the same inputs.
  */
-export function buildScenarioFromFixture(
-  id: string,
-  options: MarketFixtureOptions,
-): HistoricalScenario {
-  const observations = buildMarketFixture(options);
-  const points: ScenarioPoint[] = observations.map((obs, i) => {
-    const next = observations[i + 1];
-    let outcome: number | null = null;
-    if (obs.price !== null && next && next.price !== null && obs.price > 0) {
-      outcome = next.price / obs.price - 1;
+function uncertaintyInterval(values: number[]): UncertaintyInterval {
+  const n = values.length;
+  const m = mean(values);
+  if (n <= 1) {
+    return { mean: m, low: m, high: m, samples: n };
+  }
+  let variance = 0;
+  for (const v of values) {
+    const diff = v - m;
+    variance += diff * diff;
+  }
+  variance /= n - 1;
+  const stderr = Math.sqrt(variance / n);
+  const margin = 1.96 * stderr;
+  return { mean: m, low: m - margin, high: m + margin, samples: n };
+}
+
+/**
+ * Evaluate strategy variants across shared seeds and rank them by a
+ * risk-adjusted score. Comparisons are strictly paired: every variant is run
+ * on the exact same fixture per seed, and a mismatch in seed count throws so
+ * unpaired comparisons cannot silently occur.
+ */
+export function runStrategyTournament(
+  variants: ReadonlyArray<TournamentVariant>,
+  options: TournamentOptions,
+): TournamentReport {
+  if (options.seeds.length === 0) {
+    throw new Error("Tournament requires at least one shared seed for paired comparison");
+  }
+  if (variants.length === 0) {
+    throw new Error("Tournament requires at least one variant");
+  }
+
+  const weights: TournamentWeights = {
+    ...DEFAULT_TOURNAMENT_WEIGHTS,
+    ...(options.weights ?? {}),
+  };
+
+  // Pre-build fixtures once per seed so every variant sees identical data.
+  const fixtures = options.seeds.map((seed) =>
+    buildMarketFixture({
+      ...(options.fixture ?? {}),
+      seed,
+      length: options.length,
+    }),
+  );
+
+  const reports: TournamentVariantReport[] = variants.map((variant) => {
+    const perSeed: BacktestMetrics[] = [];
+    const turnovers: number[] = [];
+    const capitalUses: number[] = [];
+
+    for (let s = 0; s < fixtures.length; s += 1) {
+      const result = runWalkForwardBacktest(fixtures[s], variant.strategy, options.config);
+      perSeed.push(result.metrics);
+
+      const steps = result.equityCurve.length;
+      let turnoverSum = 0;
+      let capitalSum = 0;
+      for (const step of result.equityCurve) {
+        turnoverSum += step.turnover;
+        capitalSum += Math.abs(step.position);
+      }
+      turnovers.push(steps > 0 ? turnoverSum / steps : 0);
+      capitalUses.push(steps > 0 ? capitalSum / steps : 0);
     }
+
+    const returns = perSeed.map((m) => m.totalReturn);
+    const excessReturns = perSeed.map((m) => m.excessReturn);
+    const drawdowns = perSeed.map((m) => m.maxDrawdown);
+    const calibrations = perSeed.map((m) => m.calibration);
+
+    const meanReturn = mean(returns);
+    const meanExcessReturn = mean(excessReturns);
+    const meanMaxDrawdown = mean(drawdowns);
+    const meanTurnover = mean(turnovers);
+    const meanCalibration = mean(calibrations);
+    const meanCapitalUse = mean(capitalUses);
+
+    // Tail loss: worst-seed return shortfall relative to the best seed.
+    const bestReturn = returns.length > 0 ? Math.max(...returns) : 0;
+    const worstReturn = returns.length > 0 ? Math.min(...returns) : 0;
+    const tailLoss = Math.max(0, bestReturn - worstReturn);
+
+    const score =
+      weights.returnWeight * meanExcessReturn -
+      weights.drawdownWeight * meanMaxDrawdown -
+      weights.tailLossWeight * tailLoss -
+      weights.turnoverWeight * meanTurnover +
+      weights.calibrationWeight * meanCalibration -
+      weights.capitalUseWeight * meanCapitalUse;
+
     return {
-      timestamp: obs.timestamp,
-      price: obs.price,
-      volume: obs.price === null ? null : 1000,
-      outcome,
+      name: variant.name,
+      perSeed,
+      meanReturn,
+      meanExcessReturn,
+      meanMaxDrawdown,
+      tailLoss,
+      meanTurnover,
+      meanCalibration,
+      meanCapitalUse,
+      score,
+      intervals: {
+        excessReturn: uncertaintyInterval(excessReturns),
+        maxDrawdown: uncertaintyInterval(drawdowns),
+        calibration: uncertaintyInterval(calibrations),
+      },
     };
   });
+
+  // Deterministic ranking: score desc, then name asc for stable tie-breaks.
+  const ranking = [...reports]
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    })
+    .map((r) => r.name);
+
   return {
-    schemaVersion: SCENARIO_SCHEMA_VERSION,
-    id,
-    seed: options.seed,
-    points,
+    seeds: [...options.seeds],
+    weights,
+    variants: reports,
+    ranking,
   };
 }

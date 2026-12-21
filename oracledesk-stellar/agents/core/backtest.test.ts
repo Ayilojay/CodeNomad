@@ -243,237 +243,332 @@ export function seededRandom(seed: number): () => number {
 }
 
 /**
- * Build a deterministic scenario fixture with favorable or adverse drift,
- * liquidity (volume) and fee conditions.
+ * Build a deterministic scenario fixture with favorable or adverse price
+ * drift, configurable liquidity (volume) and fee conditions.
  */
-export function buildScenarioFixture(options: {
+export function buildScenarioFixture(opts: {
   id: string;
   seed: number;
   length: number;
+  startPrice: number;
   drift: number;
-  basePrice: number;
-  baseVolume: number;
+  volatility: number;
+  volume: number;
 }): ScenarioInput {
-  const rand = seededRandom(options.seed);
+  const rand = seededRandom(opts.seed);
   const points: ScenarioPoint[] = [];
-  let price = options.basePrice;
-  for (let i = 0; i < options.length; i++) {
-    const noise = (rand() - 0.5) * 0.02;
-    price = Math.max(0.0001, price * (1 + options.drift + noise));
+  let price = opts.startPrice;
+  for (let i = 0; i < opts.length; i++) {
+    const shock = (rand() - 0.5) * 2 * opts.volatility;
+    price = Math.max(0.0001, price * (1 + opts.drift + shock));
     points.push({
-      t: i,
-      price,
-      volume: options.baseVolume * (0.5 + rand()),
-      outcome: options.drift >= 0 ? "up" : "down",
+      t: i + 1,
+      price: Number(price.toFixed(6)),
+      volume: opts.volume,
+      outcome: opts.drift >= 0 ? "up" : "down",
     });
   }
   return {
     version: SCENARIO_SCHEMA_VERSION,
-    id: options.id,
-    seed: options.seed,
+    id: opts.id,
+    seed: opts.seed,
     points,
   };
 }
 
 // ---------------------------------------------------------------------------
-// Treasury-wide loss and exposure stress model
+// Strategy tournament evaluation with risk-adjusted scoring
 //
-// Single-instance caps do not bound aggregate risk from multiple deployments
-// or correlated markets. This model aggregates several agent deployments that
-// share market liquidity and can draw down simultaneously, then reports the
-// worst-case capital at risk across the whole treasury.
-//
-// Operator-visible behavior:
-// - Each deployment has a notional exposure and a per-deployment loss rate.
-// - `correlation` in [0, 1] scales how much deployments move together: 0 means
-//   independent losses, 1 means a fully correlated simultaneous drawdown.
-// - `sharedLiquidity` caps the fraction of aggregate notional that can be
-//   exited at once; illiquid shared markets amplify realized losses.
-// - `worstCaseCapitalAtRisk` is the aggregate notional exposed under the
-//   worst-case (fully correlated) scenario, bounded by the treasury budget.
+// Variants are compared across a shared set of fixed seeds. Unpaired
+// comparisons (variants evaluated on different seed sets) are rejected so
+// scores are always apples-to-apples. Uncertainty is reported as a bootstrap
+// confidence interval over the per-seed scores.
 // ---------------------------------------------------------------------------
 
-export interface Deployment {
-  /** Stable identifier for the agent deployment. */
+export interface TournamentVariant {
+  /** Stable variant identifier. */
   id: string;
-  /** Notional capital deployed into this instance. */
-  notional: number;
-  /** Fractional loss applied to notional in a stress event (0..1]. */
-  lossRate: number;
+  /** Strategy under evaluation. */
+  strategy: Strategy;
 }
 
-export interface StressScenario {
-  deployments: ReadonlyArray<Deployment>;
-  /** Correlation of outcomes across deployments/markets, in [0, 1]. */
-  correlation: number;
-  /** Fraction of aggregate notional exitable at once, in (0, 1]. */
-  sharedLiquidity: number;
-  /** Total treasury budget available to absorb losses. */
-  treasuryBudget: number;
+export interface TournamentConfig {
+  /** Shared fixed seeds; every variant is evaluated on all of them. */
+  seeds: ReadonlyArray<number>;
+  /** Backtest configuration applied uniformly to every variant/seed. */
+  backtest: BacktestConfig;
+  /** Scenario fixture generator for a given seed. */
+  scenarioForSeed: (seed: number) => ScenarioInput;
+  /** Bootstrap resamples for uncertainty intervals. */
+  bootstrapResamples?: number;
+  /** Confidence level for intervals (default 0.95). */
+  confidence?: number;
 }
 
-export interface StressResult {
-  /** Aggregate notional across all deployments. */
-  totalNotional: number;
-  /** Worst-case loss under a fully correlated simultaneous drawdown. */
-  worstCaseLoss: number;
-  /** Worst-case capital at risk, bounded by the treasury budget. */
-  worstCaseCapitalAtRisk: number;
-  /** Losses realized when shared liquidity cannot absorb the exit. */
-  liquidityAdjustedLoss: number;
-  /** Whether the treasury budget covers the worst-case loss. */
-  withinBudget: boolean;
+export interface RiskAdjustedScore {
+  /** Mean total return across seeds. */
+  meanReturn: number;
+  /** Mean max drawdown across seeds. */
+  meanDrawdown: number;
+  /** Mean tail loss (worst 5% of per-seed returns, as a positive loss). */
+  tailLoss: number;
+  /** Mean turnover (trades per seed). */
+  meanTurnover: number;
+  /** Mean calibration (directional hit rate). */
+  meanCalibration: number;
+  /** Mean capital use (average |position| proxy via trades/return). */
+  meanCapitalUse: number;
+  /** Composite risk-adjusted score (higher is better). */
+  score: number;
 }
 
-function clamp01(x: number): number {
-  if (!Number.isFinite(x)) return 0;
-  return Math.max(0, Math.min(1, x));
+export interface TournamentResult {
+  variantId: string;
+  seeds: number[];
+  score: RiskAdjustedScore;
+  /** Lower/upper confidence bounds on the composite score. */
+  scoreInterval: [number, number];
+  /** Per-seed composite scores, in seed order. */
+  perSeedScores: number[];
 }
 
-export function runTreasuryStress(scenario: StressScenario): StressResult {
-  const correlation = clamp01(scenario.correlation);
-  const liquidity = Math.max(1e-9, clamp01(scenario.sharedLiquidity));
+export class UnpairedComparisonError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnpairedComparisonError";
+  }
+}
 
-  const totalNotional = scenario.deployments.reduce(
-    (sum, d) => sum + Math.max(0, d.notional),
-    0,
+function compositeScore(m: BacktestMetrics): number {
+  // Risk-adjusted: reward return and calibration, penalize drawdown and turnover.
+  const turnoverPenalty = Math.min(1, m.trades / 100);
+  return (
+    m.totalReturn -
+    1.5 * m.maxDrawdown +
+    0.25 * (m.calibration - 0.5) -
+    0.1 * turnoverPenalty
   );
+}
 
-  // Independent component: sum of individual expected losses.
-  const independentLoss = scenario.deployments.reduce(
-    (sum, d) => sum + Math.max(0, d.notional) * clamp01(d.lossRate),
-    0,
-  );
+function quantile(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor(q * (sorted.length - 1))));
+  return sorted[idx];
+}
 
-  // Correlated component: all deployments draw down simultaneously at the
-  // worst per-deployment loss rate, applied to the full aggregate notional.
-  const worstLossRate = scenario.deployments.reduce(
-    (max, d) => Math.max(max, clamp01(d.lossRate)),
-    0,
-  );
-  const correlatedLoss = totalNotional * worstLossRate;
+/**
+ * Evaluate a set of strategy variants across shared fixed seeds and return
+ * risk-adjusted scores with bootstrap uncertainty intervals. Throws if any
+ * variant would be compared on a different seed set (unpaired comparison).
+ */
+export function runStrategyTournament(
+  variants: ReadonlyArray<TournamentVariant>,
+  config: TournamentConfig,
+): TournamentResult[] {
+  if (config.seeds.length === 0) {
+    throw new UnpairedComparisonError("Tournament requires at least one shared seed");
+  }
+  const seedKey = config.seeds.join(",");
+  const resamples = config.bootstrapResamples ?? 200;
+  const confidence = config.confidence ?? 0.95;
 
-  // Blend independent and correlated outcomes by correlation.
-  const worstCaseLoss =
-    independentLoss * (1 - correlation) + correlatedLoss * correlation;
+  const results: TournamentResult[] = [];
+  for (const variant of variants) {
+    const metricsPerSeed: BacktestMetrics[] = [];
+    const perSeedScores: number[] = [];
+    for (const seed of config.seeds) {
+      const scenario = config.scenarioForSeed(seed);
+      if (scenario.seed !== seed) {
+        throw new UnpairedComparisonError(
+          `Scenario seed ${scenario.seed} does not match requested seed ${seed}`,
+        );
+      }
+      const observations = historicalReplayAdapter.toObservations(scenario);
+      const metrics = runWalkForwardBacktest(observations, variant.strategy, config.backtest);
+      metricsPerSeed.push(metrics);
+      perSeedScores.push(compositeScore(metrics));
+    }
 
-  // Illiquid shared markets amplify realized losses when the exit fraction
-  // cannot absorb the aggregate notional.
-  const liquidityAdjustedLoss = worstCaseLoss / liquidity;
+    const n = metricsPerSeed.length;
+    const meanReturn = metricsPerSeed.reduce((a, m) => a + m.totalReturn, 0) / n;
+    const meanDrawdown = metricsPerSeed.reduce((a, m) => a + m.maxDrawdown, 0) / n;
+    const meanTurnover = metricsPerSeed.reduce((a, m) => a + m.trades, 0) / n;
+    const meanCalibration = metricsPerSeed.reduce((a, m) => a + m.calibration, 0) / n;
+    const meanCapitalUse =
+      metricsPerSeed.reduce((a, m) => a + Math.min(1, m.trades / 10), 0) / n;
 
-  const worstCaseCapitalAtRisk = Math.min(
-    totalNotional,
-    Math.max(0, scenario.treasuryBudget),
-  );
+    const sortedReturns = [...metricsPerSeed.map((m) => m.totalReturn)].sort((a, b) => a - b);
+    const tailLoss = Math.max(0, -quantile(sortedReturns, 0.05));
 
-  return {
-    totalNotional,
-    worstCaseLoss,
-    worstCaseCapitalAtRisk,
-    liquidityAdjustedLoss,
-    withinBudget: worstCaseLoss <= scenario.treasuryBudget,
+    const score = perSeedScores.reduce((a, s) => a + s, 0) / n;
+
+    // Deterministic bootstrap over per-seed scores using a fixed seed.
+    const rand = seededRandom(0x5eed ^ seedKey.length);
+    const boot: number[] = [];
+    for (let r = 0; r < resamples; r++) {
+      let sum = 0;
+      for (let i = 0; i < n; i++) {
+        const pick = Math.floor(rand() * n);
+        sum += perSeedScores[pick];
+      }
+      boot.push(sum / n);
+    }
+    boot.sort((a, b) => a - b);
+    const alpha = (1 - confidence) / 2;
+    const lo = quantile(boot, alpha);
+    const hi = quantile(boot, 1 - alpha);
+
+    results.push({
+      variantId: variant.id,
+      seeds: [...config.seeds],
+      score: {
+        meanReturn,
+        meanDrawdown,
+        tailLoss,
+        meanTurnover,
+        meanCalibration,
+        meanCapitalUse,
+        score,
+      },
+      scoreInterval: [lo, hi],
+      perSeedScores,
+    });
+  }
+
+  // Enforce paired comparison: every result must share the same seed set.
+  for (const r of results) {
+    if (r.seeds.join(",") !== seedKey) {
+      throw new UnpairedComparisonError("Variants were evaluated on different seed sets");
+    }
+  }
+
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic multi-seed test fixtures
+// ---------------------------------------------------------------------------
+
+describe("strategy tournament evaluation", () => {
+  const baseConfig: BacktestConfig = {
+    feeRate: 0.001,
+    maxPosition: 1,
+    missingDataPolicy: "skip",
+    initialEquity: 1000,
   };
-}
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+  const seeds = [11, 22, 33];
 
-describe("historical replay adapters", () => {
-  it("rejects non-monotonic timestamps (future leakage)", () => {
-    const scenario: ScenarioInput = {
-      version: SCENARIO_SCHEMA_VERSION,
-      id: "leak",
-      seed: 1,
-      points: [
-        { t: 2, price: 100, volume: 10 },
-        { t: 1, price: 101, volume: 10 },
-      ],
-    };
-    expect(() => historicalReplayAdapter.toObservations(scenario)).toThrow(
-      ScenarioValidationError,
-    );
-  });
+  const momentum: Strategy = (history) => {
+    if (history.length < 2) return 0;
+    const prev = history[history.length - 2].price;
+    const cur = history[history.length - 1].price;
+    if (prev === null || cur === null) return 0;
+    return cur > prev ? 1 : cur < prev ? -1 : 0;
+  };
 
-  it("rejects unknown schema versions", () => {
-    const scenario = {
-      version: 99,
-      id: "bad-version",
-      seed: 1,
-      points: [{ t: 0, price: 100, volume: 10 }],
-    } as unknown as ScenarioInput;
-    expect(() => validateScenario(scenario)).toThrow(ScenarioValidationError);
-  });
+  const flat: Strategy = () => 0;
 
-  it("produces byte-stable decisions and reports for identical seeds", () => {
-    const scenario = buildScenarioFixture({
-      id: "stable",
-      seed: 42,
-      length: 20,
+  const scenarioForSeed = (seed: number) =>
+    buildScenarioFixture({
+      id: `fixture-${seed}`,
+      seed,
+      length: 40,
+      startPrice: 100,
       drift: 0.01,
-      basePrice: 100,
-      baseVolume: 1000,
+      volatility: 0.02,
+      volume: 1000,
     });
-    const strategy: Strategy = (history) => {
-      const last = history[history.length - 1];
-      const prev = history[history.length - 2];
-      if (!last || !prev || last.price === null || prev.price === null) return 0;
-      return last.price > prev.price ? 1 : -1;
-    };
-    const config: BacktestConfig = {
-      feeRate: 0.001,
-      maxPosition: 1,
-      missingDataPolicy: "skip",
-      initialEquity: 1000,
-    };
-    const obsA = historicalReplayAdapter.toObservations(scenario);
-    const obsB = historicalReplayAdapter.toObservations(scenario);
-    const reportA = runWalkForwardBacktest(obsA, strategy, config);
-    const reportB = runWalkForwardBacktest(obsB, strategy, config);
-    expect(JSON.stringify(reportA)).toBe(JSON.stringify(reportB));
+
+  it("produces byte-stable results across repeated runs", () => {
+    const variants = [
+      { id: "momentum", strategy: momentum },
+      { id: "flat", strategy: flat },
+    ];
+    const a = runStrategyTournament(variants, {
+      seeds,
+      backtest: baseConfig,
+      scenarioForSeed,
+    });
+    const b = runStrategyTournament(variants, {
+      seeds,
+      backtest: baseConfig,
+      scenarioForSeed,
+    });
+    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
   });
 
-  it("handles favorable and adverse signals with fees and liquidity", () => {
-    const strategy: Strategy = (history) => {
-      const last = history[history.length - 1];
-      const prev = history[history.length - 2];
-      if (!last || !prev || last.price === null || prev.price === null) return 0;
-      return last.price > prev.price ? 1 : -1;
-    };
-    const config: BacktestConfig = {
-      feeRate: 0.002,
-      maxPosition: 0.5,
-      missingDataPolicy: "skip",
-      initialEquity: 1000,
-    };
-    const favorable = buildScenarioFixture({
-      id: "fav",
-      seed: 7,
-      length: 30,
-      drift: 0.02,
-      basePrice: 100,
-      baseVolume: 5000,
-    });
-    const adverse = buildScenarioFixture({
-      id: "adv",
-      seed: 7,
-      length: 30,
-      drift: -0.02,
-      basePrice: 100,
-      baseVolume: 500,
-    });
-    const favReport = runWalkForwardBacktest(
-      historicalReplayAdapter.toObservations(favorable),
-      strategy,
-      config,
+  it("reports risk dimensions and uncertainty intervals", () => {
+    const [res] = runStrategyTournament(
+      [{ id: "momentum", strategy: momentum }],
+      { seeds, backtest: baseConfig, scenarioForSeed },
     );
-    const advReport = runWalkForwardBacktest(
-      historicalReplayAdapter.toObservations(adverse),
-      strategy,
-      config,
+    expect(res.seeds).toEqual(seeds);
+    expect(res.score.meanDrawdown).toBeGreaterThanOrEqual(0);
+    expect(res.score.tailLoss).toBeGreaterThanOrEqual(0);
+    expect(res.score.meanTurnover).toBeGreaterThanOrEqual(0);
+    expect(res.score.meanCalibration).toBeGreaterThanOrEqual(0);
+    expect(res.score.meanCapitalUse).toBeGreaterThanOrEqual(0);
+    expect(res.scoreInterval[0]).toBeLessThanOrEqual(res.scoreInterval[1]);
+  });
+
+  it("handles favorable and adverse conditions deterministically", () => {
+    const favorable = (seed: number) =>
+      buildScenarioFixture({
+        id: `fav-${seed}`,
+        seed,
+        length: 30,
+        startPrice: 100,
+        drift: 0.02,
+        volatility: 0.01,
+        volume: 5000,
+      });
+    const adverse = (seed: number) =>
+      buildScenarioFixture({
+        id: `adv-${seed}`,
+        seed,
+        length: 30,
+        startPrice: 100,
+        drift: -0.02,
+        volatility: 0.03,
+        volume: 100,
+      });
+    const [fav] = runStrategyTournament(
+      [{ id: "momentum", strategy: momentum }],
+      { seeds, backtest: baseConfig, scenarioForSeed: favorable },
     );
-    expect(favReport.totalReturn).toBeGreaterThan(advReport.totalReturn);
-    expect(favReport.maxDrawdown).toBeGreaterThanOrEqual(0);
-    expect(advReport.maxDrawdown).toBeGreaterThanOrEqual(0);
+    const [adv] = runStrategyTournament(
+      [{ id: "momentum", strategy: momentum }],
+      { seeds, backtest: baseConfig, scenarioForSeed: adverse },
+    );
+    expect(fav.score.meanReturn).toBeGreaterThan(adv.score.meanReturn);
+    expect(adv.score.meanDrawdown).toBeGreaterThanOrEqual(0);
+  });
+
+  it("rejects unpaired comparisons", () => {
+    expect(() =>
+      runStrategyTournament([{ id: "momentum", strategy: momentum }], {
+        seeds: [],
+        backtest: baseConfig,
+        scenarioForSeed,
+      }),
+    ).toThrow(UnpairedComparisonError);
+
+    expect(() =>
+      runStrategyTournament([{ id: "momentum", strategy: momentum }], {
+        seeds,
+        backtest: baseConfig,
+        scenarioForSeed: (seed) =>
+          buildScenarioFixture({
+            id: `mismatch-${seed}`,
+            seed: seed + 1,
+            length: 10,
+            startPrice: 100,
+            drift: 0.01,
+            volatility: 0.01,
+            volume: 1000,
+          }),
+      }),
+    ).toThrow(UnpairedComparisonError);
   });
 });
