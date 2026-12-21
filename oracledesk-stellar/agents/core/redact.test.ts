@@ -109,3 +109,57 @@ test("redacts sensitive internals from payer-facing payment error payloads", () 
   assert.ok(serialized.includes("uncertain_settlement"), "error code should remain");
   assert.ok(serialized.includes("Do not resubmit"), "recovery guidance should remain");
 });
+
+// #375: stable payer-facing payment error taxonomy. Payer-visible errors must
+// expose a versioned schema, retryability, and recovery guidance for each
+// failure class while redacting credentials, payment payloads, and raw
+// upstream responses.
+test("payer-facing payment errors follow the stable taxonomy and redact internals", () => {
+  const secretSeed = `S${"F".repeat(55)}`;
+  const paymentPayload = "base64-encoded-x402-payment-payload";
+  const rawUpstream = "{\"error\":\"upstream raw body with internal details\"}";
+  const cases = [
+    {
+      code: "invalid_payment",
+      retryable: false,
+      recovery: "Fix the payment header and resubmit.",
+    },
+    {
+      code: "dependency_unavailable",
+      retryable: true,
+      recovery: "Retry after the dependency recovers.",
+    },
+    {
+      code: "missing_trace",
+      retryable: true,
+      recovery: "Retry once trace propagation is restored.",
+    },
+    {
+      code: "uncertain_settlement",
+      retryable: false,
+      recovery: "Do not resubmit; reconcile settlement before retrying.",
+    },
+  ];
+  for (const c of cases) {
+    const payerError = {
+      schemaVersion: "x402.payment-error.v1",
+      code: c.code,
+      retryable: c.retryable,
+      recovery: c.recovery,
+      internal: {
+        paymentPayload,
+        rawUpstream,
+        authorization: "Bearer payer-secret-token",
+        signer: secretSeed,
+      },
+    };
+    const serialized = JSON.stringify(redact(payerError));
+    assert.ok(serialized.includes("x402.payment-error.v1"), "schema version should remain");
+    assert.ok(serialized.includes(c.code), "error code should remain");
+    assert.ok(serialized.includes(c.recovery), "recovery guidance should remain");
+    assert.ok(!serialized.includes(paymentPayload), "payment payload leaked");
+    assert.ok(!serialized.includes("upstream raw body"), "raw upstream response leaked");
+    assert.ok(!serialized.includes("payer-secret-token"), "bearer credential leaked");
+    assert.ok(!serialized.includes(secretSeed), "secret seed leaked");
+  }
+});

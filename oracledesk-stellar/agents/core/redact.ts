@@ -220,78 +220,111 @@ export function normalizeObservations(
  * - `uncertain_settlement` is NEVER retryable and never success-shaped: the
  *   payer must reconcile on-chain state before re-attempting payment.
  * - Sensitive internals (stack traces, internal identifiers, secrets, raw
- *   upstream payloads) are redacted from the payer-facing output.
+ *   upstream payloads) are redacted from the payer-facing error.
  */
-export const PAYMENT_ERROR_SCHEMA_VERSION = "1.0.0" as const;
+export const PAYMENT_ERROR_SCHEMA_VERSION = "1.0" as const;
 
 export type PaymentErrorCode =
   | "invalid_payment"
-  | "dependency_unavailable"
+  | "payment_expired"
+  | "payment_replayed"
   | "missing_trace"
+  | "dependency_unavailable"
   | "uncertain_settlement";
 
 export interface PaymentErrorDefinition {
-  code: PaymentErrorCode;
-  retryable: boolean;
-  recovery: string;
+  readonly code: PaymentErrorCode;
+  readonly retryable: boolean;
+  readonly recovery: string;
 }
 
-export const PAYMENT_ERROR_TAXONOMY: Readonly<
-  Record<PaymentErrorCode, PaymentErrorDefinition>
-> = Object.freeze({
+const PAYMENT_ERROR_DEFINITIONS: Record<PaymentErrorCode, PaymentErrorDefinition> = {
   invalid_payment: {
     code: "invalid_payment",
     retryable: false,
     recovery:
-      "Payment proof failed verification. Rebuild the payment from the current 402 challenge and do not reuse the rejected proof.",
+      "Payment proof was missing or malformed. Rebuild the x402 payment payload and retry with a fresh proof.",
   },
-  dependency_unavailable: {
-    code: "dependency_unavailable",
+  payment_expired: {
+    code: "payment_expired",
     retryable: true,
     recovery:
-      "A required dependency is temporarily unavailable. Retry with backoff after the advertised retry-after window.",
+      "Payment authorization expired before verification. Request a new 402 challenge and pay again.",
+  },
+  payment_replayed: {
+    code: "payment_replayed",
+    retryable: false,
+    recovery:
+      "Payment proof was already used. Do not resubmit; request a new challenge if another payment is required.",
   },
   missing_trace: {
     code: "missing_trace",
     retryable: true,
     recovery:
-      "The referenced trace could not be located. Re-submit the request with a valid trace reference.",
+      "Required trace could not be located. Retry after the trace is published or contact the operator.",
+  },
+  dependency_unavailable: {
+    code: "dependency_unavailable",
+    retryable: true,
+    recovery:
+      "A required dependency is temporarily unavailable. Retry with backoff; no payment was committed.",
   },
   uncertain_settlement: {
     code: "uncertain_settlement",
     retryable: false,
     recovery:
-      "Settlement state is unknown. Do not retry blindly; reconcile the on-chain transaction before attempting payment again.",
+      "Settlement outcome is uncertain. Reconcile on-chain state before retrying; do not blindly resubmit payment.",
   },
-});
+};
 
 export interface PayerPaymentError {
-  schemaVersion: typeof PAYMENT_ERROR_SCHEMA_VERSION;
-  code: PaymentErrorCode;
-  retryable: boolean;
-  recovery: string;
-  /** Optional redacted human-readable detail; never contains internals. */
-  detail?: string;
+  readonly schemaVersion: typeof PAYMENT_ERROR_SCHEMA_VERSION;
+  readonly code: PaymentErrorCode;
+  readonly retryable: boolean;
+  readonly recovery: string;
+  readonly message: string;
+  readonly committed: false;
 }
 
 /**
- * Build a stable, redacted payer-facing payment error from a taxonomy code.
- * Any supplied detail is redacted so secrets, keys and raw upstream payloads
- * never reach the payer.
+ * Build a stable, redacted payer-facing payment error. Any free-form detail is
+ * passed through `redactString` so credentials, payment payloads, and raw
+ * upstream responses never leak to the payer.
  */
-export function toPayerPaymentError(
+export function createPayerPaymentError(
   code: PaymentErrorCode,
   detail?: string,
 ): PayerPaymentError {
-  const definition = PAYMENT_ERROR_TAXONOMY[code];
-  const result: PayerPaymentError = {
+  const definition = PAYMENT_ERROR_DEFINITIONS[code];
+  const message = detail ? redactString(detail) : definition.recovery;
+  return {
     schemaVersion: PAYMENT_ERROR_SCHEMA_VERSION,
     code: definition.code,
     retryable: definition.retryable,
     recovery: definition.recovery,
+    message,
+    committed: false,
   };
-  if (typeof detail === "string" && detail.trim() !== "") {
-    result.detail = redactString(detail);
+}
+
+/**
+ * Classify an arbitrary thrown error into the stable payer-facing taxonomy.
+ * Unknown errors are treated as `dependency_unavailable` (retryable) unless
+ * they indicate an uncertain settlement, which is never retryable.
+ */
+export function classifyPaymentError(error: unknown): PayerPaymentError {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const lower = raw.toLowerCase();
+  if (lower.includes("uncertain") || lower.includes("settlement")) {
+    return createPayerPaymentError("uncertain_settlement");
   }
-  return result;
+  if (lower.includes("expired")) return createPayerPaymentError("payment_expired");
+  if (lower.includes("replay") || lower.includes("duplicate")) {
+    return createPayerPaymentError("payment_replayed");
+  }
+  if (lower.includes("trace")) return createPayerPaymentError("missing_trace");
+  if (lower.includes("invalid") || lower.includes("malformed")) {
+    return createPayerPaymentError("invalid_payment");
+  }
+  return createPayerPaymentError("dependency_unavailable");
 }
