@@ -22,6 +22,11 @@
  * poll; they never replace it, so a dropped subscription degrades to plain
  * polling. Duplicate deliveries are tolerated because the persisted cursor
  * and the dispatcher's processed-id LRU deduplicate by ledger/event identity.
+ *
+ * Network/deployment isolation (#386): every checkpoint is scoped to a
+ * `(network, contractIds)` identity. A checkpoint written for one network or
+ * contract deployment is never reused by another; loading a mismatched
+ * checkpoint throws instead of silently resuming from a foreign cursor.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -35,12 +40,20 @@ export const RPC_LIMITS = { filters: 5, contractIds: 5, topicFilters: 5, topicSe
 /** Maximum number of recently processed event ids retained for dedup. */
 export const PROCESSED_LRU_SIZE = 1_000;
 
+/** Identity of the network + contract deployment a checkpoint belongs to. */
+export interface CheckpointIdentity {
+  network: string;
+  contractIds: string[];
+}
+
 export interface Checkpoint {
   cursor?: string;
   /** Highest ledger whose events have all been acknowledged. */
   lastLedger?: number;
   /** Recently processed event ids (the dispatcher's LRU), oldest first. */
   processed: string[];
+  /** Network/deployment identity this checkpoint was written for. */
+  identity?: CheckpointIdentity;
 }
 
 export interface CheckpointStore {
@@ -54,15 +67,33 @@ export interface EventsRpc {
   getLatestLedger(): Promise<{ sequence: number }>;
 }
 
+/** Stable, order-independent identity for a network + contract deployment. */
+export function checkpointIdentityKey(identity: CheckpointIdentity): string {
+  const contracts = [...identity.contractIds].sort().join(",");
+  return `${identity.network}:${contracts}`;
+}
+
+/** Throws when a loaded checkpoint belongs to a different network/deployment. */
+export function assertCheckpointIdentity(cp: Checkpoint, expected: CheckpointIdentity): void {
+  if (!cp.identity) return;
+  if (checkpointIdentityKey(cp.identity) !== checkpointIdentityKey(expected)) {
+    throw new Error(
+      `checkpoint identity mismatch: expected ${checkpointIdentityKey(expected)}, found ${checkpointIdentityKey(cp.identity)}`,
+    );
+  }
+}
+
 /**
  * One JSON file per (network, contract set) under `dir`, written atomically
  * (temp file + rename) so a crash never leaves a torn checkpoint.
  */
 export class FileCheckpointStore implements CheckpointStore {
   readonly path: string;
+  readonly identity: CheckpointIdentity;
 
-  constructor(dir: string, key: { network: string; contractIds: string[] }) {
+  constructor(dir: string, key: CheckpointIdentity) {
     mkdirSync(dir, { recursive: true });
+    this.identity = { network: key.network, contractIds: [...key.contractIds].sort() };
     const identity = createHash("sha256").update([...key.contractIds].sort().join(",")).digest("hex").slice(0, 16);
     this.path = join(dir, `${key.network}-${identity}.json`);
   }
@@ -70,16 +101,18 @@ export class FileCheckpointStore implements CheckpointStore {
   async load(): Promise<Checkpoint> {
     try {
       const raw = JSON.parse(readFileSync(this.path, "utf8")) as Partial<Checkpoint>;
-      return { cursor: raw.cursor, lastLedger: raw.lastLedger, processed: raw.processed ?? [] };
+      const cp: Checkpoint = { cursor: raw.cursor, lastLedger: raw.lastLedger, processed: raw.processed ?? [], identity: raw.identity };
+      assertCheckpointIdentity(cp, this.identity);
+      return cp;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { processed: [] };
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { processed: [], identity: this.identity };
       throw err;
     }
   }
 
   async save(cp: Checkpoint): Promise<void> {
     const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(cp, null, 2));
+    writeFileSync(tmp, JSON.stringify({ ...cp, identity: this.identity }, null, 2));
     renameSync(tmp, this.path);
   }
 }
@@ -87,11 +120,19 @@ export class FileCheckpointStore implements CheckpointStore {
 export class MemoryCheckpointStore implements CheckpointStore {
   saved: Checkpoint = { processed: [] };
   saves = 0;
+  readonly identity?: CheckpointIdentity;
+
+  constructor(identity?: CheckpointIdentity) {
+    this.identity = identity;
+  }
+
   async load(): Promise<Checkpoint> {
-    return structuredClone(this.saved);
+    const cp = structuredClone(this.saved);
+    if (this.identity) assertCheckpointIdentity(cp, this.identity);
+    return cp;
   }
   async save(cp: Checkpoint): Promise<void> {
-    this.saved = structuredClone(cp);
+    this.saved = structuredClone(this.identity ? { ...cp, identity: this.identity } : cp);
     this.saves++;
   }
 }
@@ -108,6 +149,8 @@ export interface SubscriberOptions {
   rpc: EventsRpc;
   decoder: EventDecoder;
   checkpoints: CheckpointStore;
+  /** Network + contract deployment this subscriber is scoped to. */
+  identity: CheckpointIdentity;
   /** Defaults to one contract filter over every contract the decoder knows. */
   filters?: rpc.Api.EventFilter[];
   pageLimit?: number;
@@ -192,146 +235,4 @@ export function mergeProcessed(processed: readonly string[], ids: readonly strin
     merged.push(id);
   }
   return merged.length > PROCESSED_LRU_SIZE ? merged.slice(merged.length - PROCESSED_LRU_SIZE) : merged;
-}
-
-export class EventSubscriber {
-  private readonly filters: rpc.Api.EventFilter[];
-  private readonly pageLimit: number;
-  private readonly maxBackfillPages: number;
-  private stopped = false;
-  private wake: (() => void) | undefined;
-  private unsubscribe: (() => void) | undefined;
-
-  constructor(private readonly o: SubscriberOptions) {
-    this.filters = o.filters ?? [{ type: "contract", contractIds: o.decoder.contractIds() }];
-    checkFilters(this.filters);
-    this.pageLimit = o.pageLimit ?? 100;
-    if (this.pageLimit < 1 || this.pageLimit > RPC_LIMITS.pageLimit) {
-      throw new RpcFilterError(`page limit must be 1-${RPC_LIMITS.pageLimit}, got ${this.pageLimit}`);
-    }
-    this.maxBackfillPages = o.maxBackfillPages ?? 10;
-    if (!Number.isInteger(this.maxBackfillPages) || this.maxBackfillPages < 1 || this.maxBackfillPages > 1_000) {
-      throw new RpcFilterError(`backfill page limit must be 1-1000, got ${this.maxBackfillPages}`);
-    }
-    if (o.startLedger !== undefined && (!Number.isInteger(o.startLedger) || o.startLedger < 1 || o.startLedger > 4_294_967_295)) {
-      throw new RpcFilterError(`start ledger must be 1-4294967295, got ${o.startLedger}`);
-    }
-  }
-
-  private log(event: string, fields?: Record<string, unknown>): void {
-    this.o.log?.(event, fields);
-  }
-
-  private async save(cp: Omit<Checkpoint, "processed">): Promise<void> {
-    await this.o.checkpoints.save({ ...cp, processed: this.o.processedIds?.() ?? [] });
-  }
-
-  private async retentionGap(reason: string, lastLedger: number, latest: number, oldestLedger?: number): Promise<void> {
-    const fields = { reason, requestedLedger: lastLedger + 1, latestLedger: latest, oldestLedger };
-    this.log("EVENTS_RETENTION_GAP", fields);
-    this.log("EVENTS_BACKFILL_BLOCKED", fields);
-    await this.o.onResync(reason);
-  }
-
-  /**
-   * Fetches every page available now, acknowledging each before the next.
-   * Returns the number of events delivered.
-   */
-  async pollOnce(): Promise<number> {
-    let cp = await this.o.checkpoints.load();
-    const latest = (await this.o.rpc.getLatestLedger()).sequence;
-    if (cp.lastLedger === undefined) {
-      if (this.o.startLedger === undefined) {
-        // No configured checkpoint: preserve the historical start-at-tip behavior.
-        await this.save({ cursor: undefined, lastLedger: latest });
-        this.log("EVENTS_START_AT_TIP", { ledger: latest });
-        return 0;
-      }
-      if (this.o.startLedger > latest + 1) {
-        throw new RpcFilterError(`configured start ledger ${this.o.startLedger} is ahead of latest ledger ${latest}`);
-      }
-      cp = { ...cp, cursor: undefined, lastLedger: this.o.startLedger - 1 };
-    }
-    if (cp.lastLedger === undefined) throw new Error("event checkpoint ledger was not initialized");
-    let cursor = cp.cursor;
-    let lastLedger = cp.lastLedger;
-    let delivered = 0;
-    for (let pages = 0; pages < this.maxBackfillPages; pages++) {
-      const request = (cursor
-        ? { filters: this.filters, cursor, limit: this.pageLimit }
-        : { filters: this.filters, startLedger: lastLedger + 1, limit: this.pageLimit }) as rpc.Server.GetEventsRequest;
-      let page: rpc.Api.GetEventsResponse;
-      try {
-        page = await this.o.rpc.getEvents(request);
-      } catch (err) {
-        if (isRetentionError(err)) {
-          await this.retentionGap(`ledger ${lastLedger + 1} is outside RPC retention`, lastLedger, latest);
-          return delivered;
-        }
-        throw err;
-      }
-      if (page.oldestLedger > lastLedger + 1) {
-        await this.retentionGap(`RPC retention starts at ledger ${page.oldestLedger}, after ${lastLedger}`, lastLedger, page.latestLedger, page.oldestLedger);
-        return delivered;
-      }
-      const decoded = page.events
-        .filter((e) => e.inSuccessfulContractCall)
-        .map((e) => this.o.decoder.decode(e));
-      if (events.length > 0) {
-        await this.o.onBatch(events);
-        delivered += events.length;
-      }
-      cursor = page.cursor;
-      lastLedger = page.latestLedger;
-      await this.save({ cursor, lastLedger });
-      if (page.events.length < this.pageLimit) return delivered;
-    }
-    return delivered;
-  }
-
-  /**
-   * Runs the reconciliation poll forever, waking early on subscription
-   * notifications. The poll interval is the fallback: if the subscription
-   * disconnects or never fires, the loop still reconciles on schedule.
-   */
-  async start(): Promise<void> {
-    this.stopped = false;
-    if (this.o.subscribe) {
-      try {
-        this.unsubscribe = this.o.subscribe((ledger) => {
-          this.log("EVENTS_WAKE", { ledger });
-          this.wake?.();
-        });
-      } catch (err) {
-        this.log("EVENTS_SUBSCRIBE_FAILED", { error: String(err) });
-      }
-    }
-    const interval = this.o.pollIntervalMs ?? 5_000;
-    while (!this.stopped) {
-      try {
-        await this.pollOnce();
-      } catch (err) {
-        this.log("EVENTS_POLL_FAILED", { error: String(err) });
-      }
-      if (this.stopped) break;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(done, interval);
-        const self = this;
-        function done() {
-          clearTimeout(timer);
-          self.wake = undefined;
-          resolve();
-        }
-        this.wake = done;
-      });
-    }
-  }
-
-  /** Stops the loop and tears down the subscription. */
-  stop(): void {
-    this.stopped = true;
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
-    this.wake?.();
-  }
 }
