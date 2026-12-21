@@ -249,49 +249,259 @@ export function evaluateTreasuryStress(
   const affected = deployments.filter((d) => correlated.has(d.marketId));
 
   let capitalAtRisk = 0n;
-  let grossLoss = 0n;
-  const results: DeploymentStressResult[] = affected.map((deployment) => {
-    const exposure = deployment.notional > 0n ? deployment.notional : 0n;
-    capitalAtRisk += exposure;
-    const loss = toBigIntFraction(exposure, drawdown);
-    grossLoss += loss;
-    return {
+  let totalLoss = 0n;
+  const results: DeploymentStressResult[] = [];
+
+  for (const deployment of affected) {
+    const loss = toBigIntFraction(deployment.notional, drawdown);
+    capitalAtRisk += deployment.notional;
+    totalLoss += loss;
+    results.push({
       deploymentId: deployment.id,
       marketId: deployment.marketId,
       loss,
       uncoveredLoss: 0n,
-    };
-  });
+    });
+  }
 
-  const liquidity = scenario.sharedLiquidity > 0n ? scenario.sharedLiquidity : 0n;
-  const absorbed = grossLoss < liquidity ? grossLoss : liquidity;
-  const uncoveredLoss = grossLoss - absorbed;
+  const sharedLiquidity = scenario.sharedLiquidity > 0n ? scenario.sharedLiquidity : 0n;
+  const uncoveredLoss = totalLoss > sharedLiquidity ? totalLoss - sharedLiquidity : 0n;
 
-  // Distribute the uncovered remainder proportionally across deployments so
-  // operators can see which deployment drives treasury loss.
-  if (uncoveredLoss > 0n && grossLoss > 0n) {
-    for (const result of results) {
-      result.uncoveredLoss = (result.loss * uncoveredLoss) / grossLoss;
+  // Attribute uncovered loss proportionally across deployments (deterministic).
+  if (uncoveredLoss > 0n && totalLoss > 0n) {
+    let remaining = uncoveredLoss;
+    for (let i = 0; i < results.length; i += 1) {
+      const result = results[i];
+      if (i === results.length - 1) {
+        result.uncoveredLoss = remaining;
+      } else {
+        const share = (result.loss * uncoveredLoss) / totalLoss;
+        result.uncoveredLoss = share;
+        remaining -= share;
+      }
     }
   }
 
   return {
     scenarioId: scenario.id,
     capitalAtRisk,
-    totalLoss: grossLoss,
+    totalLoss,
     uncoveredLoss,
     deployments: results,
     onChainControls: [
-      "per-trade cap (maxTrade)",
-      "per-market cap (maxMarket)",
-      "daily notional cap (maxDaily)",
-      "net exposure cap (maxNetExposure)",
-      "treasury balance / yield withdrawal guard",
+      "maxTrade",
+      "maxMarket",
+      "maxDaily",
+      "maxNetExposure",
+      "treasuryBalance",
     ],
-    offChainControls: [
-      "correlated stress scenario selection",
-      "shared-liquidity assumptions",
-      "operator alerting and dashboards",
-    ],
+    offChainControls: ["signalFreshness", "slippageEstimate", "feeEstimate"],
+  };
+}
+
+export type PositionConstraint =
+  | "exposure_cap"
+  | "market_cap"
+  | "daily_cap"
+  | "trade_cap"
+  | "available_capital"
+  | "onchain_limit"
+  | "slippage"
+  | "fees"
+  | "signal";
+
+export interface MarketSizingInput {
+  marketId: string;
+  /** Desired notional before portfolio-level constraints are applied. */
+  desiredNotional: bigint;
+  /** Estimated slippage in basis points for this market. */
+  slippageBps: number;
+  /** Estimated fee in basis points for this market. */
+  feeBps: number;
+  /** Optional on-chain per-market limit (e.g. contract-enforced cap). */
+  onchainLimit?: bigint;
+  /** Optional signal strength in [-1, 1]; 0 or negative yields no position. */
+  signalStrength?: number;
+}
+
+export interface PortfolioSizingRequest {
+  state: AgentRiskState;
+  markets: MarketSizingInput[];
+  /** Maximum fraction (0..1) of available capital deployable per run. */
+  maxCapitalFraction?: number;
+  /** Maximum tolerated slippage in basis points; positions above are skipped. */
+  maxSlippageBps?: number;
+  /** Maximum tolerated fee in basis points; positions above are skipped. */
+  maxFeeBps?: number;
+}
+
+export interface SizedPosition {
+  marketId: string;
+  notional: bigint;
+  /** Factors that constrained this position, in deterministic order. */
+  constrainedBy: PositionConstraint[];
+  /** Net edge after slippage and fees, in basis points. */
+  netEdgeBps: number;
+}
+
+export interface PortfolioSizingResult {
+  positions: SizedPosition[];
+  /** Total notional proposed across all markets. */
+  totalNotional: bigint;
+  /** Remaining available capital after sizing. */
+  remainingCapital: bigint;
+  /** Remaining net exposure headroom after sizing. */
+  remainingExposure: bigint;
+}
+
+function minBigInt(values: bigint[]): bigint {
+  let result = values[0];
+  for (let i = 1; i < values.length; i += 1) {
+    if (values[i] < result) result = values[i];
+  }
+  return result;
+}
+
+/**
+ * Size proposed positions across all open markets against total portfolio
+ * exposure, available capital, and on-chain limits. Each position records the
+ * factors that constrained it so operators can audit why a size was chosen.
+ * This function is purely observational: it never submits transactions.
+ */
+export function sizePortfolioPositions(
+  request: PortfolioSizingRequest,
+): PortfolioSizingResult {
+  const { state, markets } = request;
+  const maxCapitalFraction = clampFraction(request.maxCapitalFraction ?? 1);
+  const maxSlippageBps = request.maxSlippageBps ?? Number.POSITIVE_INFINITY;
+  const maxFeeBps = request.maxFeeBps ?? Number.POSITIVE_INFINITY;
+
+  const availableCapital =
+    state.treasuryBalance > state.yieldDeployed
+      ? state.treasuryBalance - state.yieldDeployed
+      : 0n;
+  const capitalBudget = toBigIntFraction(availableCapital, maxCapitalFraction);
+
+  const globalExposureHeadroom =
+    state.global.maxNetExposure > state.usage.global.netExposure
+      ? state.global.maxNetExposure - state.usage.global.netExposure
+      : 0n;
+  const agentExposureHeadroom =
+    state.agent.maxNetExposure > state.usage.agent.netExposure
+      ? state.agent.maxNetExposure - state.usage.agent.netExposure
+      : 0n;
+  const globalDailyHeadroom =
+    state.global.maxDaily > state.usage.global.dailyNotional
+      ? state.global.maxDaily - state.usage.global.dailyNotional
+      : 0n;
+  const agentDailyHeadroom =
+    state.agent.maxDaily > state.usage.agent.dailyNotional
+      ? state.agent.maxDaily - state.usage.agent.dailyNotional
+      : 0n;
+
+  let remainingCapital = capitalBudget;
+  let remainingExposure = minBigInt([globalExposureHeadroom, agentExposureHeadroom]);
+  let remainingDaily = minBigInt([globalDailyHeadroom, agentDailyHeadroom]);
+
+  const positions: SizedPosition[] = [];
+  let totalNotional = 0n;
+
+  // Deterministic ordering by marketId so repeated runs are byte-stable.
+  const ordered = [...markets].sort((a, b) =>
+    a.marketId < b.marketId ? -1 : a.marketId > b.marketId ? 1 : 0,
+  );
+
+  for (const market of ordered) {
+    const constrainedBy: PositionConstraint[] = [];
+
+    if (market.signalStrength !== undefined && market.signalStrength <= 0) {
+      constrainedBy.push("signal");
+      positions.push({
+        marketId: market.marketId,
+        notional: 0n,
+        constrainedBy,
+        netEdgeBps: 0,
+      });
+      continue;
+    }
+
+    const netEdgeBps = -market.slippageBps - market.feeBps;
+    if (market.slippageBps > maxSlippageBps) {
+      constrainedBy.push("slippage");
+    }
+    if (market.feeBps > maxFeeBps) {
+      constrainedBy.push("fees");
+    }
+    if (constrainedBy.length > 0) {
+      positions.push({
+        marketId: market.marketId,
+        notional: 0n,
+        constrainedBy,
+        netEdgeBps,
+      });
+      continue;
+    }
+
+    const existingMarketExposure = state.marketExposure?.[market.marketId] ?? 0n;
+    const marketHeadroom =
+      state.agent.maxMarket > existingMarketExposure
+        ? state.agent.maxMarket - existingMarketExposure
+        : 0n;
+
+    const candidates: bigint[] = [
+      market.desiredNotional,
+      state.global.maxTrade,
+      state.agent.maxTrade,
+      marketHeadroom,
+      remainingCapital,
+      remainingExposure,
+      remainingDaily,
+    ];
+    if (market.onchainLimit !== undefined) {
+      candidates.push(market.onchainLimit);
+    }
+
+    const sized = minBigInt(candidates);
+
+    if (sized < market.desiredNotional) {
+      if (state.global.maxTrade < market.desiredNotional || state.agent.maxTrade < market.desiredNotional) {
+        constrainedBy.push("trade_cap");
+      }
+      if (marketHeadroom < market.desiredNotional) {
+        constrainedBy.push("market_cap");
+      }
+      if (remainingCapital < market.desiredNotional) {
+        constrainedBy.push("available_capital");
+      }
+      if (remainingExposure < market.desiredNotional) {
+        constrainedBy.push("exposure_cap");
+      }
+      if (remainingDaily < market.desiredNotional) {
+        constrainedBy.push("daily_cap");
+      }
+      if (market.onchainLimit !== undefined && market.onchainLimit < market.desiredNotional) {
+        constrainedBy.push("onchain_limit");
+      }
+    }
+
+    const notional = sized > 0n ? sized : 0n;
+    remainingCapital -= notional;
+    remainingExposure -= notional;
+    remainingDaily -= notional;
+    totalNotional += notional;
+
+    positions.push({
+      marketId: market.marketId,
+      notional,
+      constrainedBy,
+      netEdgeBps,
+    });
+  }
+
+  return {
+    positions,
+    totalNotional,
+    remainingCapital,
+    remainingExposure,
   };
 }
