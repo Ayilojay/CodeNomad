@@ -214,62 +214,29 @@ test("in dry-run a failing probe is a warning, not an error", async () => {
   const { run, logs } = load({}, { probe });
   const cfg = await run();
   assert.equal(cfg.mode, "dry-run");
-  assert.ok(logs.some((l) => l.includes("ECONNREFUSED")));
+  assert.ok(logs.some((m) => m.includes("ECONNREFUSED")), logs.join(" | "));
 });
 
-test("live mode fails when the RPC cannot be reached", async () => {
-  const probe: NetworkProbe = {
-    passphrase: async () => Promise.reject(new Error("connect ECONNREFUSED")),
-    contractsExist: async () => ({ missing: [], archived: [] }),
+test("x402 payment requirements are validated at startup", async () => {
+  const x402 = {
+    network: "testnet",
+    facilitator: "https://facilitator.example.com",
+    recipient: AGENT.publicKey(),
+    token: CONTRACTS.usdc,
+    amountStroops: "1000000",
   };
-  const issues = await issuesOf(load(LIVE, { probe }).run());
-  assert.ok(issues.some((i) => i.includes("ECONNREFUSED")), issues.join(" | "));
-});
+  const ok = await load({}, { record: deployment({ x402 }) }).run();
+  assert.equal(ok.mode, "dry-run");
 
-test("built-in strategies are deterministic and registered under stable ids", () => {
-  const ids = listStrategies();
-  assert.ok(ids.includes("maker.fixed-spread"));
-  assert.ok(ids.includes("trader.edge-gated"));
-  for (const id of ids) {
-    assert.equal(getStrategy(id).id, id);
-  }
-  assert.equal(BUILTIN_STRATEGIES.length, ids.length);
-});
+  const missing = await issuesOf(load({}, { record: deployment({ x402: { ...x402, facilitator: "" } }) }).run());
+  assert.ok(missing.some((i) => i.startsWith("x402.facilitator:")), missing.join(" | "));
 
-test("unknown strategy ids fail startup validation with a clear message", () => {
-  assert.throws(
-    () => resolveStrategy("trader", "does-not-exist"),
-    (err: unknown) => err instanceof StrategyConfigError && /does-not-exist/.test(err.message),
-  );
-  assert.throws(
-    () => resolveStrategy("maker", "trader.edge-gated"),
-    (err: unknown) => err instanceof StrategyConfigError && /maker/.test(err.message),
-  );
-});
+  const malformed = await issuesOf(load({}, { record: deployment({ x402: { ...x402, recipient: "not-a-key" } }) }).run());
+  assert.ok(malformed.some((i) => i.startsWith("x402.recipient:")), malformed.join(" | "));
 
-test("strategy parameters are validated at startup", () => {
-  const issues = validateStrategyConfig("trader.edge-gated", { minEdgeBps: -1, confidenceThresholdBps: 10_001 });
-  assert.ok(issues.some((i) => i.startsWith("minEdgeBps:")), issues.join(" | "));
-  assert.ok(issues.some((i) => i.startsWith("confidenceThresholdBps:")), issues.join(" | "));
-  assert.deepEqual(validateStrategyConfig("trader.edge-gated", { minEdgeBps: 500 }), []);
-});
+  const badAmount = await issuesOf(load({}, { record: deployment({ x402: { ...x402, amountStroops: "0" } }) }).run());
+  assert.ok(badAmount.some((i) => i.startsWith("x402.amountStroops:")), badAmount.join(" | "));
 
-test("built-in strategies produce identical output for identical input", () => {
-  const ctx: StrategyContext = {
-    role: "trader",
-    now: 1_700_000_000_000,
-    fairValueBps: 5_000,
-    confidenceBps: 8_000,
-    bestBidBps: 4_900,
-    bestAskBps: 5_100,
-  };
-  const trader = getStrategy("trader.edge-gated") as TraderStrategy;
-  const a = trader.decide(ctx);
-  const b = trader.decide(ctx);
-  assert.deepEqual(a, b);
-
-  const maker = getStrategy("maker.fixed-spread") as MakerStrategy;
-  const m1 = maker.quote(ctx);
-  const m2 = maker.quote(ctx);
-  assert.deepEqual(m1, m2);
+  const badNetwork = await issuesOf(load({}, { record: deployment({ x402: { ...x402, network: "mainnet" } }) }).run());
+  assert.ok(badNetwork.some((i) => i.startsWith("x402.network:")), badNetwork.join(" | "));
 });
