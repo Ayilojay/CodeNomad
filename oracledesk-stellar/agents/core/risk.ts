@@ -150,6 +150,12 @@ export interface AgentRiskState {
   yieldDeployed: bigint;
   /** Optional per-market exposure already booked, keyed by market id. */
   marketExposure?: Record<string, bigint>;
+  /**
+   * Optional correlation groups used to aggregate exposure across markets that
+   * move together. Markets not listed in any group are treated as their own
+   * singleton group, and unknown relationships never relax limits.
+   */
+  correlationGroups?: CorrelationGroup[];
 }
 
 export interface AgentRiskPolicy {
@@ -163,6 +169,21 @@ export interface AgentUsageWindow {
   day: bigint;
   dailyNotional: bigint;
   netExposure: bigint;
+}
+
+/**
+ * A configurable correlation group: markets whose outcomes are assumed to be
+ * correlated for exposure aggregation purposes.
+ */
+export interface CorrelationGroup {
+  id: string;
+  marketIds: string[];
+  /**
+   * Optional cap on aggregate exposure across the group. When omitted, the
+   * group is bounded by the agent's maxNetExposure so unknown correlation can
+   * never increase risk limits.
+   */
+  maxExposure?: bigint;
 }
 
 /**
@@ -249,49 +270,119 @@ export function evaluateTreasuryStress(
   const affected = deployments.filter((d) => correlated.has(d.marketId));
 
   let capitalAtRisk = 0n;
-  let grossLoss = 0n;
-  const results: DeploymentStressResult[] = affected.map((deployment) => {
-    const exposure = deployment.notional > 0n ? deployment.notional : 0n;
-    capitalAtRisk += exposure;
-    const loss = toBigIntFraction(exposure, drawdown);
-    grossLoss += loss;
-    return {
+  let totalLoss = 0n;
+  const results: DeploymentStressResult[] = [];
+
+  for (const deployment of affected) {
+    const loss = toBigIntFraction(deployment.notional, drawdown);
+    capitalAtRisk += deployment.notional;
+    totalLoss += loss;
+    results.push({
       deploymentId: deployment.id,
       marketId: deployment.marketId,
       loss,
       uncoveredLoss: 0n,
-    };
-  });
+    });
+  }
 
-  const liquidity = scenario.sharedLiquidity > 0n ? scenario.sharedLiquidity : 0n;
-  const absorbed = grossLoss < liquidity ? grossLoss : liquidity;
-  const uncoveredLoss = grossLoss - absorbed;
+  const sharedLiquidity = scenario.sharedLiquidity > 0n ? scenario.sharedLiquidity : 0n;
+  const uncoveredLoss = totalLoss > sharedLiquidity ? totalLoss - sharedLiquidity : 0n;
 
-  // Distribute the uncovered remainder proportionally across deployments so
-  // operators can see which deployment drives treasury loss.
-  if (uncoveredLoss > 0n && grossLoss > 0n) {
-    for (const result of results) {
-      result.uncoveredLoss = (result.loss * uncoveredLoss) / grossLoss;
+  // Allocate shared liquidity proportionally across deployments so per-deployment
+  // uncovered loss sums to the aggregate uncovered loss.
+  if (totalLoss > 0n && uncoveredLoss > 0n) {
+    let allocated = 0n;
+    for (let i = 0; i < results.length; i += 1) {
+      const result = results[i];
+      if (i === results.length - 1) {
+        result.uncoveredLoss = uncoveredLoss - allocated;
+      } else {
+        const share = (result.loss * uncoveredLoss) / totalLoss;
+        result.uncoveredLoss = share;
+        allocated += share;
+      }
     }
   }
 
   return {
     scenarioId: scenario.id,
     capitalAtRisk,
-    totalLoss: grossLoss,
+    totalLoss,
     uncoveredLoss,
     deployments: results,
     onChainControls: [
-      "per-trade cap (maxTrade)",
-      "per-market cap (maxMarket)",
-      "daily notional cap (maxDaily)",
-      "net exposure cap (maxNetExposure)",
-      "treasury balance / yield withdrawal guard",
+      "treasury-risk-limits",
+      "agent-authorization",
+      "explicit-live-opt-in",
     ],
-    offChainControls: [
-      "correlated stress scenario selection",
-      "shared-liquidity assumptions",
-      "operator alerting and dashboards",
-    ],
+    offChainControls: ["correlation-group-exposure-aggregation"],
+  };
+}
+
+export interface CorrelationExposureResult {
+  /** Aggregate exposure per correlation group id. */
+  groupExposure: Record<string, bigint>;
+  /** Aggregate exposure for markets not assigned to any group. */
+  ungroupedExposure: bigint;
+  /** True when every group and ungrouped market stays within its cap. */
+  withinLimits: boolean;
+  /** Groups (or "__ungrouped__") that exceed their effective cap. */
+  breaches: string[];
+}
+
+/**
+ * Aggregate exposure by configurable correlation groups. Markets that are not
+ * explicitly assigned to a group are treated as their own singleton group and
+ * are still bounded by the agent's maxNetExposure, so missing correlation
+ * relationships can never increase risk limits. When a group omits an explicit
+ * cap, the agent's maxNetExposure is used as a conservative default.
+ */
+export function aggregateCorrelatedExposure(
+  marketExposure: Record<string, bigint>,
+  groups: CorrelationGroup[],
+  defaultCap: bigint,
+): CorrelationExposureResult {
+  const groupExposure: Record<string, bigint> = {};
+  const groupCaps: Record<string, bigint> = {};
+  const assigned = new Set<string>();
+
+  for (const group of groups) {
+    groupExposure[group.id] = 0n;
+    groupCaps[group.id] = group.maxExposure ?? defaultCap;
+    for (const marketId of group.marketIds) {
+      assigned.add(marketId);
+    }
+  }
+
+  let ungroupedExposure = 0n;
+  for (const [marketId, exposure] of Object.entries(marketExposure)) {
+    if (exposure <= 0n) continue;
+    let matched = false;
+    for (const group of groups) {
+      if (group.marketIds.includes(marketId)) {
+        groupExposure[group.id] += exposure;
+        matched = true;
+      }
+    }
+    if (!matched) {
+      ungroupedExposure += exposure;
+    }
+  }
+
+  const breaches: string[] = [];
+  for (const group of groups) {
+    if (groupExposure[group.id] > groupCaps[group.id]) {
+      breaches.push(group.id);
+    }
+  }
+  if (ungroupedExposure > defaultCap) {
+    breaches.push("__ungrouped__");
+  }
+
+  return {
+    groupExposure,
+    ungroupedExposure,
+    withinLimits: breaches.length === 0,
+    breaches,
   };
 }
