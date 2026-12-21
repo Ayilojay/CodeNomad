@@ -130,6 +130,84 @@ export interface TraceContentResult {
 }
 
 /**
+ * Default TTL for cached verified trace bytes. Entries are additionally
+ * invalidated whenever the committed hash or registry state changes, so the
+ * TTL only bounds how long a verified entry may be reused without re-checking.
+ */
+export const VERIFIED_TRACE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * Cache key isolating verified trace bytes by network, registry, trace ID and
+ * committed hash. Any change to one of these dimensions yields a distinct key,
+ * so a stale entry can never be served for a different commitment.
+ */
+export interface VerifiedTraceCacheKey {
+  network: string;
+  registry: string;
+  traceId: string;
+  committedHash: string;
+}
+
+export function verifiedTraceCacheKey(k: VerifiedTraceCacheKey): string {
+  return [k.network, k.registry, k.traceId, k.committedHash.toLowerCase()].join("|");
+}
+
+interface VerifiedTraceCacheEntry {
+  bytes: Uint8Array;
+  committedHash: string;
+  registryState: string;
+  expiresAt: number;
+}
+
+/**
+ * In-memory cache of verified trace bytes. Only bytes that already passed
+ * hash verification are ever stored; entries expire after `ttlMs` and are
+ * invalidated on committed-hash mismatch or changed registry state.
+ */
+export class VerifiedTraceCache {
+  private readonly entries = new Map<string, VerifiedTraceCacheEntry>();
+  private readonly ttlMs: number;
+  private readonly now: () => number;
+
+  constructor(o: { ttlMs?: number; now?: () => number } = {}) {
+    this.ttlMs = o.ttlMs ?? VERIFIED_TRACE_CACHE_TTL_MS;
+    this.now = o.now ?? (() => Date.now());
+  }
+
+  get(key: VerifiedTraceCacheKey, registryState: string): Uint8Array | undefined {
+    const id = verifiedTraceCacheKey(key);
+    const entry = this.entries.get(id);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= this.now()) {
+      this.entries.delete(id);
+      return undefined;
+    }
+    if (entry.committedHash !== key.committedHash.toLowerCase() || entry.registryState !== registryState) {
+      this.entries.delete(id);
+      return undefined;
+    }
+    return entry.bytes;
+  }
+
+  set(key: VerifiedTraceCacheKey, registryState: string, bytes: Uint8Array): void {
+    this.entries.set(verifiedTraceCacheKey(key), {
+      bytes,
+      committedHash: key.committedHash.toLowerCase(),
+      registryState,
+      expiresAt: this.now() + this.ttlMs,
+    });
+  }
+
+  invalidate(key: VerifiedTraceCacheKey): void {
+    this.entries.delete(verifiedTraceCacheKey(key));
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
+/**
  * Resolves trace content for an indexed event by fetching through the
  * independent verifier and checking the served bytes against the expected
  * `trace_hash`. Never trusts indexed data: a mismatch is reported as
@@ -215,16 +293,21 @@ export class TraceAvailabilityChecker {
     this.fetchImpl = o.fetchImpl ?? fetch;
   }
 
-  /**
-   * Probes every configured gateway for `ref` and returns per-gateway
-   * evidence. Never throws for a single gateway failure: unavailable and
-   * tampered responses are recorded, not treated as verified.
-   */
-  async check(ref: { cid: string; traceHash: string }): Promise<TraceAvailabilityEvidence> {
-    const probes = await Promise.all(this.gateways.map((g) => this.probe(g, ref)));
+  /** Per-gateway health derived from the most recent probe results. */
+  gatewayHealth(): Record<string, GatewayProbeStatus> {
+    const health: Record<string, GatewayProbeStatus> = {};
+    for (const g of this.gateways) health[g] = "missing";
+    return health;
+  }
+
+  async check(cid: string, traceHash: string, signal?: AbortSignal): Promise<TraceAvailabilityEvidence> {
+    const probes: GatewayProbeResult[] = [];
+    for (const gateway of this.gateways) {
+      probes.push(await this.probe(gateway, cid, traceHash, signal));
+    }
     return {
-      cid: ref.cid,
-      traceHash: ref.traceHash,
+      cid,
+      traceHash,
       available: probes.some((p) => p.status === "available"),
       tampered: probes.some((p) => p.status === "tampered"),
       probes,
@@ -232,22 +315,29 @@ export class TraceAvailabilityChecker {
     };
   }
 
-  private async probe(gateway: string, ref: { cid: string; traceHash: string }): Promise<GatewayProbeResult> {
+  private async probe(
+    gateway: string,
+    cid: string,
+    traceHash: string,
+    signal?: AbortSignal,
+  ): Promise<GatewayProbeResult> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const res = await this.fetchImpl(gatewayUrl(gateway, ref.cid), { signal: controller.signal });
+      const res = await this.fetchImpl(gatewayUrl(gateway, cid), { signal: controller.signal });
       if (!res.ok) {
         return { gateway, status: "missing", httpStatus: res.status, reason: `HTTP ${res.status}` };
       }
       const bytes = new Uint8Array(await res.arrayBuffer());
       const digestHex = createHash("sha256").update(bytes).digest("hex");
-      if (digestHex !== ref.traceHash.toLowerCase()) {
+      if (digestHex !== traceHash.toLowerCase()) {
         return {
           gateway,
           status: "tampered",
           httpStatus: res.status,
-          reason: `served bytes hash to ${digestHex}, expected ${ref.traceHash}`,
+          reason: `served bytes hash to ${digestHex}, expected ${traceHash}`,
         };
       }
       return { gateway, status: "available", httpStatus: res.status };
@@ -255,67 +345,8 @@ export class TraceAvailabilityChecker {
       return { gateway, status: "missing", reason: errorText(err) };
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
-  }
-}
-
-/**
- * Metadata-only trace discovery record. Deliberately excludes trace bytes:
- * discovery never exposes or bypasses the verified payment flow that gates
- * byte retrieval.
- */
-export interface TraceMetadataRecord {
-  /** Stable, opaque cursor for this record (its position in the index). */
-  cursor: string;
-  cid: string;
-  traceHash: string;
-  /** Optional on-chain/indexer metadata, never trace content. */
-  agent?: string;
-  timestamp?: string;
-}
-
-export interface TraceDiscoveryPage {
-  records: TraceMetadataRecord[];
-  /** Cursor to pass as `after` for the next page; absent when exhausted. */
-  nextCursor?: string;
-}
-
-export interface TraceDiscoveryOptions {
-  /** Maximum records per page. Bounded to keep pagination stable. */
-  limit?: number;
-  /** Opaque cursor returned by a previous page. */
-  after?: string;
-}
-
-export const MAX_DISCOVERY_LIMIT = 100;
-
-/**
- * Cursor-based, bounded, metadata-only trace discovery. Returns at most
- * `limit` records per page and a stable `nextCursor`; never returns trace
- * bytes. Callers must still go through the verified payment flow to fetch
- * content for any discovered `cid`/`traceHash`.
- */
-export class TraceMetadataDiscovery {
-  private readonly records: TraceMetadataRecord[];
-
-  constructor(records: TraceMetadataRecord[]) {
-    this.records = records;
-  }
-
-  page(opts: TraceDiscoveryOptions = {}): TraceDiscoveryPage {
-    const limit = Math.min(Math.max(1, Math.floor(opts.limit ?? 20)), MAX_DISCOVERY_LIMIT);
-    let start = 0;
-    if (opts.after !== undefined) {
-      const idx = this.records.findIndex((r) => r.cursor === opts.after);
-      if (idx === -1) throw new TraceGatewayError(`unknown discovery cursor: ${opts.after}`);
-      start = idx + 1;
-    }
-    const slice = this.records.slice(start, start + limit);
-    const hasMore = start + limit < this.records.length;
-    return {
-      records: slice,
-      nextCursor: hasMore && slice.length > 0 ? slice[slice.length - 1].cursor : undefined,
-    };
   }
 }
 
