@@ -193,7 +193,6 @@ export class EventDecoder {
       case "resolver.ResolutionFinalizedV2":
         return { ...meta, kind: "ResolutionFinalized", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, finalizedAt: d.finalized_at as bigint };
       case "resolver.PriceResolution":
-      case "resolver.PriceResolutionV2":
         return {
           ...meta,
           kind: "PriceResolution",
@@ -201,7 +200,7 @@ export class EventDecoder {
           price: d.price as bigint,
           priceTimestamp: d.price_timestamp as bigint,
           outcome: side(d.outcome),
-          fromSnapshot: (d.from_snapshot as boolean | undefined) ?? false,
+          fromSnapshot: d.from_snapshot as boolean,
         };
       case "reasoning_registry.TracePublished":
         return {
@@ -210,33 +209,12 @@ export class EventDecoder {
           traceId: d.trace_id as bigint,
           marketId: d.market_id as bigint,
           agent: d.agent as string,
-          action: String(d.action),
-          traceHash: Buffer.from(d.trace_hash as Uint8Array).toString("hex"),
-          ipfsCid: String(d.ipfs_cid),
+          action: d.action as string,
+          traceHash: d.trace_hash as string,
+          ipfsCid: d.ipfs_cid as string,
         };
-      case "treasury.FeeCollected":
-        return {
-          ...meta,
-          kind: "FeeCollected",
-          marketId: d.market_id as bigint,
-          amount: d.amount as bigint,
-          recipient: d.recipient as string,
-        };
-      case "treasury.PayoutClaimed":
-        return {
-          ...meta,
-          kind: "PayoutClaimed",
-          marketId: d.market_id as bigint,
-          claimant: d.claimant as string,
-          outcome: side(d.outcome),
-          shares: d.shares as bigint,
-          amount: d.amount as bigint,
-        };
-      case "treasury.Deposit":
-        return { ...meta, kind: "TreasuryDeposit", from: d.from as string, amount: d.amount as bigint };
-      case "treasury.Withdrawal":
-        return { ...meta, kind: "TreasuryWithdrawal", to: d.to as string, amount: d.amount as bigint };
       default:
+        // Unknown event variant: retain the decoded name/data plus raw XDR.
         return { ...meta, kind: "Unknown", name: parsed.name, data: d, raw: rawXdr };
     }
   }
