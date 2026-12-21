@@ -134,6 +134,250 @@ async function checkApi() {
   }
 }
 
+// --- Indexed live markets (#393) -----------------------------------------
+// Markets are loaded from the indexer/read API with explicit ledger freshness
+// metadata. Fixture values are never presented as live chain state: every
+// loading, empty, stale, partial and dependency-error state is surfaced
+// explicitly with a recovery action.
+
+const MARKET_STATES = {
+  loading: "loading",
+  ready: "ready",
+  empty: "empty",
+  stale: "stale",
+  partial: "partial",
+  error: "error"
+};
+
+const MARKET_PAGE_SIZE = 10;
+const MARKET_STALE_LEDGER_THRESHOLD = 100;
+
+const marketView = {
+  state: MARKET_STATES.loading,
+  markets: [],
+  ledger: null,
+  latestLedger: null,
+  page: 1,
+  sortKey: "id",
+  sortDir: "asc",
+  message: "",
+  partialErrors: []
+};
+
+function setMarketState(state, message) {
+  marketView.state = state;
+  marketView.message = message || "";
+  renderMarkets();
+}
+
+function normalizeMarket(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = raw.id ?? raw.market_id ?? raw.marketId;
+  if (id === undefined || id === null || id === "") return null;
+  const status = String(raw.status ?? raw.state ?? "unknown").toLowerCase();
+  return {
+    id: String(id),
+    question: raw.question ?? raw.title ?? null,
+    status,
+    resolved: status === "resolved" || status === "void" || status === "voided",
+    voided: status === "void" || status === "voided",
+    volume: raw.volume ?? raw.total_volume ?? null,
+    liquidity: raw.liquidity ?? null,
+    closeTime: raw.close_time ?? raw.closeTime ?? null,
+    ledger: raw.ledger ?? raw.ledger_sequence ?? null
+  };
+}
+
+function compareMarkets(a, b, key, dir) {
+  const av = a[key];
+  const bv = b[key];
+  const aMissing = av === null || av === undefined || av === "";
+  const bMissing = bv === null || bv === undefined || bv === "";
+  if (aMissing && bMissing) return 0;
+  if (aMissing) return 1;
+  if (bMissing) return -1;
+  let result;
+  if (typeof av === "number" && typeof bv === "number") {
+    result = av - bv;
+  } else {
+    result = String(av).localeCompare(String(bv));
+  }
+  return dir === "desc" ? -result : result;
+}
+
+function getSortedMarkets() {
+  const sorted = [...marketView.markets];
+  sorted.sort((a, b) => compareMarkets(a, b, marketView.sortKey, marketView.sortDir));
+  return sorted;
+}
+
+function getPagedMarkets() {
+  const sorted = getSortedMarkets();
+  const totalPages = Math.max(1, Math.ceil(sorted.length / MARKET_PAGE_SIZE));
+  const page = Math.min(Math.max(1, marketView.page), totalPages);
+  marketView.page = page;
+  const start = (page - 1) * MARKET_PAGE_SIZE;
+  return {
+    items: sorted.slice(start, start + MARKET_PAGE_SIZE),
+    total: sorted.length,
+    page,
+    totalPages
+  };
+}
+
+function formatMarketValue(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  return String(value);
+}
+
+function renderMarketFreshness(container) {
+  container.textContent = "";
+  const ledger = marketView.ledger;
+  const latest = marketView.latestLedger;
+  const freshness = document.createElement("p");
+  freshness.className = "market-freshness";
+  freshness.dataset.state = marketView.state;
+  if (ledger === null || ledger === undefined) {
+    freshness.textContent = "Ledger freshness unavailable.";
+  } else if (latest !== null && latest !== undefined) {
+    const lag = Math.max(0, Number(latest) - Number(ledger));
+    freshness.textContent = `Indexed at ledger ${ledger} (latest ${latest}, lag ${lag}).`;
+  } else {
+    freshness.textContent = `Indexed at ledger ${ledger}.`;
+  }
+  container.appendChild(freshness);
+}
+
+function renderMarkets() {
+  const root = document.querySelector("#markets");
+  if (!root) return;
+  const status = root.querySelector("#markets-status");
+  const freshnessEl = root.querySelector("#markets-freshness");
+  const body = root.querySelector("#markets-body");
+  const retry = root.querySelector("#markets-retry");
+  const pager = root.querySelector("#markets-pager");
+  if (!status || !body) return;
+
+  status.dataset.state = marketView.state;
+  status.textContent = marketView.message;
+  if (freshnessEl) renderMarketFreshness(freshnessEl);
+  if (retry) retry.hidden = marketView.state !== MARKET_STATES.error && marketView.state !== MARKET_STATES.stale;
+  body.textContent = "";
+
+  if (marketView.state === MARKET_STATES.loading) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = 5;
+    cell.textContent = "Loading indexed markets…";
+    row.appendChild(cell);
+    body.appendChild(row);
+    if (pager) pager.textContent = "";
+    return;
+  }
+
+  if (marketView.state === MARKET_STATES.empty || marketView.markets.length === 0) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = 5;
+    cell.textContent = marketView.message || "No indexed markets available.";
+    row.appendChild(cell);
+    body.appendChild(row);
+    if (pager) pager.textContent = "";
+    return;
+  }
+
+  const { items, total, page, totalPages } = getPagedMarkets();
+  items.forEach((market) => {
+    const row = document.createElement("tr");
+    row.dataset.marketId = market.id;
+    row.dataset.status = market.status;
+    const cells = [
+      market.id,
+      formatMarketValue(market.question),
+      market.status,
+      formatMarketValue(market.volume),
+      formatMarketValue(market.ledger)
+    ];
+    cells.forEach((value) => {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      row.appendChild(cell);
+    });
+    body.appendChild(row);
+  });
+
+  if (pager) {
+    pager.textContent = `Showing ${items.length} of ${total} markets — page ${page} of ${totalPages}`;
+  }
+}
+
+async function loadMarkets() {
+  setMarketState(MARKET_STATES.loading, "Loading indexed markets…");
+  marketView.partialErrors = [];
+  try {
+    const response = await fetch(`${apiBase}/markets?limit=${MARKET_PAGE_SIZE * 5}`, {
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const payload = await response.json();
+    const rawMarkets = Array.isArray(payload) ? payload : payload.markets;
+    if (!Array.isArray(rawMarkets)) throw new Error("Malformed markets payload");
+
+    const normalized = rawMarkets.map(normalizeMarket).filter(Boolean);
+    marketView.markets = normalized;
+    marketView.ledger = payload.ledger ?? payload.ledger_sequence ?? null;
+    marketView.latestLedger = payload.latest_ledger ?? payload.latestLedger ?? null;
+    marketView.page = 1;
+
+    if (normalized.length === 0) {
+      setMarketState(MARKET_STATES.empty, "No indexed markets available yet.");
+      return;
+    }
+
+    const lag =
+      marketView.ledger !== null && marketView.latestLedger !== null
+        ? Number(marketView.latestLedger) - Number(marketView.ledger)
+        : 0;
+    if (lag > MARKET_STALE_LEDGER_THRESHOLD) {
+      setMarketState(MARKET_STATES.stale, `Indexer is stale by ${lag} ledgers. Retry to refresh.`);
+      return;
+    }
+
+    if (payload.partial || (Array.isArray(payload.errors) && payload.errors.length > 0)) {
+      marketView.partialErrors = payload.errors || [];
+      setMarketState(MARKET_STATES.partial, "Some market data could not be loaded.");
+      return;
+    }
+
+    setMarketState(MARKET_STATES.ready, `Loaded ${normalized.length} indexed markets.`);
+  } catch (error) {
+    marketView.markets = [];
+    marketView.ledger = null;
+    marketView.latestLedger = null;
+    setMarketState(MARKET_STATES.error, `Unable to load markets: ${error.message}. Retry.`);
+  }
+}
+
+function initMarkets() {
+  const root = document.querySelector("#markets");
+  if (!root) return;
+  const retry = root.querySelector("#markets-retry");
+  if (retry) retry.addEventListener("click", loadMarkets);
+  root.querySelectorAll("[data-sort-key]").forEach((header) => {
+    header.addEventListener("click", () => {
+      const key = header.dataset.sortKey;
+      if (marketView.sortKey === key) {
+        marketView.sortDir = marketView.sortDir === "asc" ? "desc" : "asc";
+      } else {
+        marketView.sortKey = key;
+        marketView.sortDir = "asc";
+      }
+      renderMarkets();
+    });
+  });
+  loadMarkets();
+}
+
 // --- Paid trace viewer ---------------------------------------------------
 // Trace content is only rendered after the x402 payment completes AND the
 // returned payload passes hash/signature verification. Each failure mode is
@@ -224,594 +468,13 @@ function renderTraceViewer() {
   body.textContent = "";
   if (provenanceEl) renderProvenance(provenanceEl, traceViewer.provenance);
   if (verificationEl) renderVerification(verificationEl, traceViewer.verification);
-  if (retry) retry.hidden = traceViewer.state !== TRACE_STATES.unavailable && traceViewer.state !== TRACE_STATES.error;
-  if (exportBtn) exportBtn.hidden = traceViewer.state !== TRACE_STATES.verified;
-
-  if (traceViewer.state === TRACE_STATES.verified && traceViewer.content) {
-    const pre = document.createElement("pre");
-    pre.className = "trace-content";
-    pre.textContent = JSON.stringify(traceViewer.content, null, 2);
-    body.appendChild(pre);
-  }
+  if (retry) retry.hidden = traceViewer.state !== TRACE_STATES.error && traceViewer.state !== TRACE_STATES.unavailable;
+  if (exportBtn) exportBtn.disabled = traceViewer.state !== TRACE_STATES.verified;
 }
 
-// Deterministic verification: recompute the SHA-256 of the canonical trace
-// payload and compare it to the hash the server signed. A mismatch means the
-// content is invalid and must not be displayed.
-async function sha256Hex(text) {
-  const data = new TextEncoder().encode(text);
-  const digest = await crypto.subtle.digest("SHA-256", data);
-  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function verifyTrace(payload) {
-  if (!payload || typeof payload !== "object") return false;
-  if (!payload.content || !payload.hash) return false;
-  const canonical = typeof payload.content === "string" ? payload.content : JSON.stringify(payload.content);
-  const expected = await sha256Hex(canonical);
-  return expected === payload.hash;
-}
-
-// Build an offline-verifiable evidence bundle: the raw payload plus the
-// provenance and verification result, so an operator can re-check the hash
-// and signature without trusting this UI.
-function buildEvidenceExport() {
-  return {
-    trace_id: traceViewer.traceId,
-    exported_at: new Date().toISOString(),
-    provenance: traceViewer.provenance,
-    verification: traceViewer.verification,
-    content: traceViewer.content
-  };
-}
-
-function exportEvidence() {
-  if (traceViewer.state !== TRACE_STATES.verified) return;
-  const blob = new Blob([JSON.stringify(buildEvidenceExport(), null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `trace-evidence-${traceViewer.traceId || "unknown"}.json`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
-}
-
-async function loadTrace(traceId, { retry = false } = {}) {
-  traceViewer.traceId = traceId;
-  traceViewer.content = null;
-  traceViewer.provenance = null;
-  traceViewer.verification = null;
-  traceViewer.attempts = retry ? traceViewer.attempts + 1 : 0;
-  if (retry) setTraceState(TRACE_STATES.retrying, `Retrying trace fetch (attempt ${traceViewer.attempts + 1})…`);
-  else setTraceState(TRACE_STATES.idle, "Requesting trace…");
-
-  let response;
-  try {
-    response = await fetch(`${apiBase}/traces/${encodeURIComponent(traceId)}`, {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(8000)
-    });
-  } catch {
-    setTraceState(TRACE_STATES.unavailable, "Trace service unavailable. Retry when the API is reachable.");
-    return;
-  }
-
-  if (response.status === 402) {
-    setTraceState(TRACE_STATES.payment_required, "Payment required (x402). Complete payment to view this trace.");
-    return;
-  }
-  if (response.status === 404) {
-    setTraceState(TRACE_STATES.unavailable, "Trace not found or not yet available.");
-    return;
-  }
-  if (!response.ok) {
-    setTraceState(TRACE_STATES.error, `Trace request failed (HTTP ${response.status}).`);
-    return;
-  }
-
-  let payload;
-  try {
-    payload = await response.json();
-  } catch {
-    setTraceState(TRACE_STATES.invalid, "Trace response could not be parsed; content withheld.");
-    return;
-  }
-
-  setTraceState(TRACE_STATES.verifying, "Verifying trace hash and signature…");
-  let ok = false;
-  try {
-    ok = await verifyTrace(payload);
-  } catch {
-    ok = false;
-  }
-  if (!ok) {
-    traceViewer.provenance = payload && payload.provenance ? payload.provenance : null;
-    traceViewer.verification = { result: "failed" };
-    setTraceState(TRACE_STATES.invalid, "Trace failed hash/signature verification; content withheld.");
-    return;
-  }
-
-  traceViewer.content = payload.content;
-  traceViewer.provenance = payload.provenance || null;
-  traceViewer.verification = { result: "verified" };
-  setTraceState(TRACE_STATES.verified, "Verified trace content.");
-}
-
-const traceForm = document.querySelector("#trace-form");
-if (traceForm) {
-  traceForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const input = traceForm.querySelector("#trace-id");
-    const traceId = input && input.value.trim();
-    if (!traceId) return;
-    loadTrace(traceId);
-  });
-}
-const traceRetry = document.querySelector("#trace-retry");
-if (traceRetry) {
-  traceRetry.addEventListener("click", () => {
-    if (traceViewer.traceId) loadTrace(traceViewer.traceId, { retry: true });
-  });
-}
-const traceExport = document.querySelector("#trace-export");
-if (traceExport) {
-  traceExport.addEventListener("click", exportEvidence);
-}
-renderTraceViewer();
-// ------------------------------------------------------------------------
-
-// --- Live market loading (#101) -----------------------------------------
-// All market rows come from the indexer/read API. Fixture rows are never
-// rendered as live data. The function surfaces four explicit states:
-//   loading  — request in flight
-//   loaded   — rows rendered from indexer response
-//   empty    — indexer returned an empty list
-//   stale    — indexer responded but ledger freshness metadata is stale
-//   error    — network or parse failure, with a retry affordance
-// Never falls back to hardcoded data after any failure state.
-
-const MARKET_LIST_STATES = {
-  loading: "loading",
-  loaded: "loaded",
-  empty: "empty",
-  stale: "stale",
-  error: "error"
-};
-
-// Age threshold (ms) beyond which we treat the indexed data as stale.
-const STALE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
-
-const marketList = document.querySelector("#market-list");
-const marketListStatus = document.querySelector("#market-list-status");
-const marketListMessage = document.querySelector("#market-list-message");
-const marketListRetry = document.querySelector("#market-list-retry");
-const ledgerFreshness = document.querySelector("#ledger-freshness");
-const ledgerSequenceEl = document.querySelector("#ledger-sequence");
-const ledgerIndexedAtEl = document.querySelector("#ledger-indexed-at");
-const ledgerStalenessEl = document.querySelector("#ledger-staleness");
-
-function setMarketListState(state, message) {
-  if (marketListStatus) {
-    marketListStatus.dataset.state = state;
-  }
-  if (marketListMessage) {
-    marketListMessage.textContent = message || "";
-  }
-  if (marketListRetry) {
-    marketListRetry.hidden = state !== MARKET_LIST_STATES.error && state !== MARKET_LIST_STATES.stale;
-  }
-}
-
-function iconForMarket(market) {
-  const change = typeof market.change === "number" ? market.change : 0;
-  if (change > 0) return { symbol: "↑", cssClass: "coral" };
-  if (change < 0) return { symbol: "↓", cssClass: "green" };
-  return { symbol: "=", cssClass: "gold" };
-}
-
-function formatTimeToClose(closeTime) {
-  if (closeTime == null) return "Unknown close time";
-  const ms = new Date(closeTime).getTime() - Date.now();
-  if (Number.isNaN(ms)) return "Unknown close time";
-  if (ms <= 0) return "Closed";
-  const totalSec = Math.floor(ms / 1000);
-  const days = Math.floor(totalSec / 86400);
-  const hours = Math.floor((totalSec % 86400) / 3600);
-  return `Closes in ${days}d ${String(hours).padStart(2, "0")}h`;
-}
-
-function formatPriceCents(price) {
-  if (price == null || !Number.isFinite(price)) return "—";
-  return `${Math.round(price * 100)}¢`;
-}
-
-function formatChangePct(change) {
-  if (change == null || !Number.isFinite(change)) return "";
-  const sign = change >= 0 ? "+" : "−";
-  return `${sign}${Math.abs(change).toFixed(1)}%`;
-}
-
-function buildMarketRow(market) {
-  const { symbol, cssClass } = iconForMarket(market);
-  const timeLabel = formatTimeToClose(market.closeTime);
-  const indexLabel = market.index != null ? `#${String(market.index).padStart(4, "0")}` : "";
-  const priceCents = formatPriceCents(market.yesPrice);
-  const changePct = formatChangePct(market.change);
-  const changeClass = market.change >= 0 ? "positive" : "negative";
-
-  const button = document.createElement("button");
-  button.className = "market-row";
-  button.type = "button";
-  button.dataset.market = market.id;
-  button.dataset.marketTitle = market.title;
-  button.setAttribute("aria-pressed", "false");
-  button.setAttribute(
-    "aria-label",
-    `${market.title}${timeLabel ? ", " + timeLabel : ""}${indexLabel ? ", market " + indexLabel : ""}${priceCents !== "—" ? ", YES price " + priceCents : ""}`
-  );
-
-  const icon = document.createElement("span");
-  icon.className = `market-icon ${cssClass}`;
-  icon.setAttribute("aria-hidden", "true");
-  icon.textContent = symbol;
-
-  const copy = document.createElement("span");
-  copy.className = "market-copy";
-  copy.innerHTML = `<strong>${escapeHtml(market.title)}</strong><small>${escapeHtml(timeLabel)}${indexLabel ? " · " + escapeHtml(indexLabel) : ""}</small>`;
-
-  const priceEl = document.createElement("span");
-  priceEl.className = "market-price";
-  priceEl.innerHTML = `<strong>${escapeHtml(priceCents)}</strong><small>YES${changePct ? ` <span class="${changeClass}">${escapeHtml(changePct)}</span>` : ""}</small>`;
-
-  button.append(icon, copy, priceEl);
-
-  button.addEventListener("click", () => {
-    document.querySelectorAll(".market-row").forEach((item) => {
-      item.classList.remove("selected");
-      item.setAttribute("aria-pressed", "false");
-    });
-    button.classList.add("selected");
-    button.setAttribute("aria-pressed", "true");
-    const selectedMarketEl = document.querySelector("#selected-market");
-    if (selectedMarketEl) selectedMarketEl.textContent = market.title;
-    const chartChangeEl = document.querySelector("#chart-change");
-    if (chartChangeEl) {
-      chartChangeEl.textContent = changePct;
-      chartChangeEl.className = `chart-change ${market.change >= 0 ? "positive" : "negative"}`;
-    }
-    loadLifecycle(market.id);
-  });
-
-  return button;
-}
-
-function escapeHtml(str) {
-  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-
-function renderLedgerFreshness(meta) {
-  if (!ledgerFreshness) return;
-  if (!meta) {
-    ledgerFreshness.hidden = true;
-    return;
-  }
-  ledgerFreshness.hidden = false;
-  if (ledgerSequenceEl) ledgerSequenceEl.textContent = meta.ledgerSequence != null ? String(meta.ledgerSequence) : "—";
-  if (ledgerIndexedAtEl) {
-    const ts = meta.indexedAt ? new Intl.DateTimeFormat([], { timeStyle: "medium" }).format(new Date(meta.indexedAt)) : "—";
-    ledgerIndexedAtEl.textContent = ts;
-  }
-  if (ledgerStalenessEl) {
-    const ageMs = meta.indexedAt ? Date.now() - new Date(meta.indexedAt).getTime() : Infinity;
-    if (ageMs > STALE_THRESHOLD_MS) {
-      ledgerStalenessEl.textContent = "Stale — data may not reflect current chain state";
-      ledgerStalenessEl.dataset.state = "stale";
-    } else {
-      ledgerStalenessEl.textContent = "Fresh";
-      ledgerStalenessEl.dataset.state = "fresh";
-    }
-  }
-}
-
-function renderMarketRows(markets) {
-  if (!marketList) return;
-  marketList.replaceChildren();
-  for (const market of markets) {
-    marketList.append(buildMarketRow(market));
-  }
-  // Auto-select the first row so the chart panel always has a market.
-  const first = marketList.querySelector(".market-row");
-  if (first) first.click();
-}
-
-async function loadMarkets({ retry = false } = {}) {
-  const { key: network, config } = getSelectedNetwork();
-  if (!config || !isValidManifest(config.manifest)) {
-    setMarketListState(MARKET_LIST_STATES.error, "Selected network has no validated deployment manifest. Market data unavailable.");
-    return;
-  }
-
-  setMarketListState(MARKET_LIST_STATES.loading, retry ? "Retrying market load…" : "Loading markets…");
-  if (marketList) marketList.replaceChildren();
-
-  let response;
-  try {
-    response = await fetch(`${apiBase}/markets?network=${encodeURIComponent(network)}`, {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(8000)
-    });
-  } catch {
-    setMarketListState(MARKET_LIST_STATES.error, "Market indexer unavailable. Retry when the API is reachable.");
-    return;
-  }
-
-  if (!response.ok) {
-    setMarketListState(MARKET_LIST_STATES.error, `Market indexer returned an error (HTTP ${response.status}). Retry to reload.`);
-    return;
-  }
-
-  let body;
-  try {
-    body = await response.json();
-  } catch {
-    setMarketListState(MARKET_LIST_STATES.error, "Market response could not be parsed. No market data displayed.");
-    return;
-  }
-
-  // The API must return { markets: [...], meta: { ledgerSequence, indexedAt } }.
-  // Any other shape is an error; we never infer or fill missing fields.
-  if (!body || !Array.isArray(body.markets)) {
-    setMarketListState(MARKET_LIST_STATES.error, "Market response has unexpected shape. No market data displayed.");
-    return;
-  }
-
-  const { markets, meta } = body;
-  renderLedgerFreshness(meta || null);
-
-  // Stale check: if freshness metadata is present and stale, surface a warning
-  // but still render the rows so the operator can see what was last indexed.
-  const ageMs = meta?.indexedAt ? Date.now() - new Date(meta.indexedAt).getTime() : 0;
-  const isStale = ageMs > STALE_THRESHOLD_MS;
-
-  if (markets.length === 0) {
-    setMarketListState(MARKET_LIST_STATES.empty, "No markets indexed on this network yet.");
-    return;
-  }
-
-  renderMarketRows(markets);
-
-  if (isStale) {
-    setMarketListState(
-      MARKET_LIST_STATES.stale,
-      `Market data is stale (indexed ${Math.floor(ageMs / 60000)} min ago). Retry to reload.`
-    );
-  } else {
-    setMarketListState(MARKET_LIST_STATES.loaded, `${markets.length} market${markets.length === 1 ? "" : "s"} loaded.`);
-  }
-}
-
-if (marketListRetry) {
-  marketListRetry.addEventListener("click", () => loadMarkets({ retry: true }));
-}
-
-walletButton.addEventListener("click", () => {
-  if (walletState.connected) {
-    disconnectWallet();
-  } else {
-    connectWallet();
-  }
-});
-document.querySelector("#refresh-button").addEventListener("click", () => {
-  checkApi();
-  loadMarkets({ retry: true });
-});
-
-if (networkSelect) {
-  networkSelect.addEventListener("change", (event) => {
-    applyNetwork(event.currentTarget.value);
-    loadMarkets();
-  });
-}
-
-// --- Safe quote / slippage / deadline transaction flow (#103) ---
-// All values come from the API (generated bindings/SDK helpers on the backend).
-// Nothing here is hardcoded or sample data; failures surface explicitly.
-
-const txStatus = document.querySelector("#tx-status");
-const tradeForm = document.querySelector("#trade-form");
-
-function setTxState(state, message) {
-  if (!txStatus) return;
-  txStatus.dataset.state = state;
-  txStatus.textContent = message;
-}
-
-function parseBounds(form) {
-  const slippage = Number(form.elements.slippage?.value);
-  const deadline = Number(form.elements.deadline?.value);
-  if (!Number.isFinite(slippage) || slippage < 0 || slippage > 50) {
-    throw new Error("Slippage must be an explicit value between 0 and 50 bps.");
-  }
-  if (!Number.isFinite(deadline) || deadline <= 0) {
-    throw new Error("Deadline must be an explicit positive number of seconds.");
-  }
-  return { slippageBps: Math.round(slippage), deadlineSeconds: Math.round(deadline) };
-}
-
-async function requestQuote({ market, side, amount, slippageBps, deadlineSeconds, network }) {
-  const response = await fetch(`${apiBase}/quote`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ market, side, amount, slippageBps, deadlineSeconds, network }),
-    signal: AbortSignal.timeout(5000)
-  });
-  if (!response.ok) throw new Error(`Quote failed (${response.status}).`);
-  const quote = await response.json();
-  if (!quote || quote.amountOut == null || !quote.quoteId) {
-    throw new Error("Quote response missing required fields.");
-  }
-  return quote;
-}
-
-async function simulateTrade(quote, network) {
-  const response = await fetch(`${apiBase}/simulate`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ quoteId: quote.quoteId, network }),
-    signal: AbortSignal.timeout(5000)
-  });
-  if (!response.ok) throw new Error(`Simulation failed (${response.status}).`);
-  const result = await response.json();
-  if (!result || result.success !== true) {
-    throw new Error(result?.error || "Simulation rejected the transaction.");
-  }
-  return result;
-}
-
-async function submitTrade(quote, network) {
-  const response = await fetch(`${apiBase}/trade`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ quoteId: quote.quoteId, network }),
-    signal: AbortSignal.timeout(15000)
-  });
-  if (!response.ok) throw new Error(`Transaction failed (${response.status}).`);
-  const result = await response.json();
-  if (!result || !result.hash) throw new Error("Transaction response missing hash.");
-  return result;
-}
-
-if (tradeForm) {
-  tradeForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const { key: network, config } = getSelectedNetwork();
-    if (!config || !isValidManifest(config.manifest)) {
-      setTxState("failure", "Selected network has no validated deployment manifest. Transactions blocked.");
-      return;
-    }
-    const market = document.querySelector("#selected-market")?.textContent;
-    const side = form.elements.side?.value;
-    const amount = Number(form.elements.amount?.value);
-    if (!market || !side || !Number.isFinite(amount) || amount <= 0) {
-      setTxState("failure", "Select a market and enter a positive amount.");
-      return;
-    }
-    try {
-      const bounds = parseBounds(form);
-      setTxState("pending", "Requesting quote…");
-      const quote = await requestQuote({ market, side, amount, ...bounds, network });
-      setTxState("pending", `Quoted ${quote.amountOut}. Simulating…`);
-      await simulateTrade(quote, network);
-      setTxState("pending", "Submitting transaction…");
-      const result = await submitTrade(quote, network);
-      setTxState("success", `Submitted: ${result.hash}`);
-    } catch (error) {
-      setTxState("failure", error.message || "Transaction failed.");
-    }
-  });
-}
-
-// --- Market lifecycle & resolution evidence panel (#113) ---
-// Every field is sourced from the indexer/chain via the API. No sample data is
-// rendered as live; missing or unverifiable fields surface explicit failures.
-
-const lifecyclePanel = document.querySelector("#lifecycle-panel");
-const lifecycleStatus = document.querySelector("#lifecycle-status");
-
-function setLifecycleState(state, message) {
-  if (!lifecycleStatus) return;
-  lifecycleStatus.dataset.state = state;
-  lifecycleStatus.textContent = message;
-}
-
-function formatTimestamp(value) {
-  if (value == null) return null;
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return null;
-  return new Intl.DateTimeFormat([], { dateStyle: "medium", timeStyle: "short" }).format(date);
-}
-
-function renderEvidenceLinks(container, evidence) {
-  container.replaceChildren();
-  if (!Array.isArray(evidence) || evidence.length === 0) {
-    const empty = document.createElement("li");
-    empty.textContent = "No evidence links provided.";
-    container.append(empty);
-    return;
-  }
-  for (const item of evidence) {
-    if (!item || typeof item.url !== "string" || !/^https?:\/\//.test(item.url)) {
-      const invalid = document.createElement("li");
-      invalid.textContent = "Unverifiable evidence entry omitted.";
-      container.append(invalid);
-      continue;
-    }
-    const li = document.createElement("li");
-    const link = document.createElement("a");
-    link.href = item.url;
-    link.rel = "noopener noreferrer";
-    link.target = "_blank";
-    link.textContent = item.label || item.url;
-    li.append(link);
-    container.append(li);
-  }
-}
-
-function renderLifecycle(data) {
-  if (!lifecyclePanel) return;
-  const fields = {
-    "lifecycle-close-time": formatTimestamp(data.closeTime),
-    "lifecycle-rule": data.resolutionRule ?? null,
-    "lifecycle-rule-version": data.resolutionRuleVersion ?? null,
-    "lifecycle-proposal": data.proposal ?? null,
-    "lifecycle-dispute-deadline": formatTimestamp(data.disputeDeadline),
-    "lifecycle-fallback-time": formatTimestamp(data.fallbackTime),
-    "lifecycle-outcome": data.finalOutcome ?? null
-  };
-  for (const [id, value] of Object.entries(fields)) {
-    const el = document.querySelector(`#${id}`);
-    if (!el) continue;
-    el.textContent = value == null ? "Unavailable" : String(value);
-    el.dataset.missing = value == null ? "true" : "false";
-  }
-  const evidenceList = document.querySelector("#lifecycle-evidence");
-  if (evidenceList) renderEvidenceLinks(evidenceList, data.evidence);
-}
-
-async function loadLifecycle(market) {
-  if (!lifecyclePanel) return;
-  if (!market) {
-    setLifecycleState("failure", "No market selected.");
-    return;
-  }
-  const { key: network, config } = getSelectedNetwork();
-  if (!config || !isValidManifest(config.manifest)) {
-    setLifecycleState("failure", "Selected network has no validated deployment manifest. Lifecycle data unavailable.");
-    return;
-  }
-  setLifecycleState("pending", "Loading lifecycle evidence…");
-  try {
-    const response = await fetch(
-      `${apiBase}/markets/${encodeURIComponent(market)}/lifecycle?network=${encodeURIComponent(network)}`,
-      { signal: AbortSignal.timeout(5000) }
-    );
-    if (!response.ok) throw new Error(`Lifecycle request failed (${response.status}).`);
-    const data = await response.json();
-    if (!data || data.verified !== true) {
-      throw new Error("Lifecycle data could not be verified against chain/indexer state.");
-    }
-    renderLifecycle(data);
-    setLifecycleState("ready", "Lifecycle evidence verified.");
-  } catch (error) {
-    setLifecycleState("failure", error.message || "Failed to load lifecycle evidence.");
-  }
-}
-
+// --- Boot ----------------------------------------------------------------
 updateClock();
 setInterval(updateClock, 1000);
 checkApi();
-applyNetwork(getSelectedNetwork().key);
-loadMarkets();
+setInterval(checkApi, 15000);
+initMarkets();

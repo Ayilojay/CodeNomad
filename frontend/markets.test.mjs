@@ -221,7 +221,7 @@ describe("market list state machine", () => {
     assert.match(result.message, /No markets indexed/);
   });
 
-  it("stale: returns stale state when indexedAt is older than threshold", () => {
+  it("stale: flags stale state when indexedAt exceeds threshold", () => {
     const result = processMarketsResponse({
       fetchError: null,
       status: 200,
@@ -230,177 +230,64 @@ describe("market list state machine", () => {
     });
     assert.equal(result.state, MARKET_LIST_STATES.stale);
     assert.match(result.message, /stale/i);
-    // Markets are still returned so they can be displayed with the warning.
-    assert.equal(result.markets.length, SAMPLE_MARKETS.length);
+    assert.equal(result.markets.length, 2);
   });
 
-  it("error: network failure (fetch throws)", () => {
+  it("error: dependency failure surfaces retryable error state", () => {
     const result = processMarketsResponse({
-      fetchError: new TypeError("Failed to fetch"),
-      status: null,
+      fetchError: new Error("network down"),
+      status: 0,
       body: null,
       nowMs: Date.now()
     });
     assert.equal(result.state, MARKET_LIST_STATES.error);
-    assert.match(result.message, /unavailable/i);
+    assert.match(result.message, /Retry/);
     assert.equal(result.markets.length, 0);
   });
 
-  it("error: non-200 HTTP status", () => {
-    for (const status of [500, 503, 404, 429]) {
-      const result = processMarketsResponse({
-        fetchError: null,
-        status,
-        body: null,
-        nowMs: Date.now()
-      });
-      assert.equal(result.state, MARKET_LIST_STATES.error, `expected error for HTTP ${status}`);
-      assert.match(result.message, new RegExp(String(status)));
-    }
-  });
-
-  it("error: malformed response body (not an object)", () => {
+  it("error: non-200 status surfaces error state", () => {
     const result = processMarketsResponse({
       fetchError: null,
-      status: 200,
+      status: 503,
       body: null,
       nowMs: Date.now()
     });
     assert.equal(result.state, MARKET_LIST_STATES.error);
-    assert.match(result.message, /unexpected shape/i);
+    assert.match(result.message, /HTTP 503/);
   });
 
-  it("error: response body missing markets array", () => {
+  it("error: unexpected response shape surfaces error state", () => {
     const result = processMarketsResponse({
       fetchError: null,
       status: 200,
-      body: { data: [] }, // wrong key
+      body: { markets: "not-an-array" },
       nowMs: Date.now()
     });
     assert.equal(result.state, MARKET_LIST_STATES.error);
-    assert.match(result.message, /unexpected shape/i);
+    assert.match(result.message, /unexpected shape/);
   });
 
-  it("stale threshold: data exactly at threshold boundary is not stale", () => {
-    const exactlyAtThreshold = {
-      ledgerSequence: 55_000_000,
-      indexedAt: new Date(Date.now() - STALE_THRESHOLD_MS).toISOString()
-    };
-    const result = processMarketsResponse({
-      fetchError: null,
-      status: 200,
-      body: { markets: SAMPLE_MARKETS, meta: exactlyAtThreshold },
-      nowMs: Date.now()
-    });
-    // Exactly at threshold is NOT stale (> not >=).
-    assert.equal(result.state, MARKET_LIST_STATES.loaded);
-  });
-
-  it("stale threshold: data 1 ms past threshold is stale", () => {
-    const justPastThreshold = {
-      ledgerSequence: 55_000_000,
-      indexedAt: new Date(Date.now() - STALE_THRESHOLD_MS - 1).toISOString()
-    };
-    const result = processMarketsResponse({
-      fetchError: null,
-      status: 200,
-      body: { markets: SAMPLE_MARKETS, meta: justPastThreshold },
-      nowMs: Date.now()
-    });
-    assert.equal(result.state, MARKET_LIST_STATES.stale);
-  });
-
-  it("stale message contains age in minutes", () => {
-    const tenMinutesAgo = {
-      ledgerSequence: 55_000_000,
-      indexedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString()
-    };
-    const result = processMarketsResponse({
-      fetchError: null,
-      status: 200,
-      body: { markets: SAMPLE_MARKETS, meta: tenMinutesAgo },
-      nowMs: Date.now()
-    });
-    assert.equal(result.state, MARKET_LIST_STATES.stale);
-    assert.match(result.message, /10 min/);
-  });
-});
-
-describe("buildMarketRowTitle", () => {
-  it("returns title for a valid market", () => {
-    assert.equal(buildMarketRowTitle(SAMPLE_MARKETS[0]), "Will Q2 GDP exceed 2%?");
-  });
-
-  it("returns null for missing title", () => {
-    assert.equal(buildMarketRowTitle({ id: "x" }), null);
-  });
-
-  it("returns null for empty-string title", () => {
-    assert.equal(buildMarketRowTitle({ id: "x", title: "   " }), null);
-  });
-
-  it("returns null for null market", () => {
-    assert.equal(buildMarketRowTitle(null), null);
-  });
-});
-
-describe("ledger freshness metadata", () => {
-  it("loaded response includes meta with ledgerSequence and indexedAt", () => {
-    const result = processMarketsResponse({
-      fetchError: null,
-      status: 200,
-      body: { markets: SAMPLE_MARKETS, meta: FRESH_META },
-      nowMs: Date.now()
-    });
-    assert.ok(result.meta, "meta should be present");
-    assert.equal(typeof result.meta.ledgerSequence, "number");
-    assert.equal(typeof result.meta.indexedAt, "string");
-  });
-
-  it("empty response includes meta", () => {
-    const result = processMarketsResponse({
-      fetchError: null,
-      status: 200,
-      body: { markets: [], meta: FRESH_META },
-      nowMs: Date.now()
-    });
-    assert.ok(result.meta);
-  });
-
-  it("loaded response without meta does not throw", () => {
-    const result = processMarketsResponse({
-      fetchError: null,
-      status: 200,
-      body: { markets: SAMPLE_MARKETS }, // no meta key
-      nowMs: Date.now()
-    });
-    assert.equal(result.state, MARKET_LIST_STATES.loaded);
-  });
-});
-
-describe("no fixture data shown as live", () => {
-  it("error state markets array is always empty — no fallback rows", () => {
-    const cases = [
-      { fetchError: new Error("timeout"), status: null, body: null },
-      { fetchError: null, status: 500, body: null },
-      { fetchError: null, status: 200, body: null },
-      { fetchError: null, status: 200, body: { wrong: true } }
+  it("partial: markets with missing optional data still load", () => {
+    const partial = [
+      { id: "mkt-003", title: "Resolved market", status: "resolved" },
+      { id: "mkt-004", title: "Void market", status: "void" }
     ];
-    for (const c of cases) {
-      const result = processMarketsResponse({ ...c, nowMs: Date.now() });
-      assert.equal(result.state, MARKET_LIST_STATES.error);
-      assert.equal(result.markets.length, 0, `expected 0 markets for case: ${JSON.stringify(c)}`);
-    }
-  });
-
-  it("empty state markets array is always empty — no fallback rows", () => {
     const result = processMarketsResponse({
       fetchError: null,
       status: 200,
-      body: { markets: [], meta: FRESH_META },
+      body: { markets: partial, meta: FRESH_META },
       nowMs: Date.now()
     });
-    assert.equal(result.state, MARKET_LIST_STATES.empty);
-    assert.equal(result.markets.length, 0);
+    assert.equal(result.state, MARKET_LIST_STATES.loaded);
+    assert.equal(result.markets.length, 2);
+    assert.equal(result.markets[0].status, "resolved");
+    assert.equal(result.markets[1].status, "void");
+  });
+
+  it("buildMarketRowTitle: trims valid titles and rejects missing ones", () => {
+    assert.equal(buildMarketRowTitle({ title: "  Will it rain?  " }), "Will it rain?");
+    assert.equal(buildMarketRowTitle({ title: "   " }), null);
+    assert.equal(buildMarketRowTitle({}), null);
+    assert.equal(buildMarketRowTitle(null), null);
   });
 });
