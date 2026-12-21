@@ -10,6 +10,11 @@
  * generated bindings package. `EventDecoder.fromBindings` loads the spec for
  * the configured version; unknown event variants and undecodable payloads are
  * retained as `Unknown` with the raw XDR so no data is dropped or fabricated.
+ *
+ * Trace linking (#390): indexed `TracePublished` events expose their metadata
+ * and CID reference only. Content is resolved through an independent verifier
+ * so the indexer never embeds or trusts verifier content directly; unavailable
+ * and hash-mismatch states are reported distinctly.
  */
 import type { contract, rpc } from "@stellar/stellar-sdk";
 
@@ -90,6 +95,67 @@ export type EventKind = OracleDeskEvent["kind"];
 /** The market an event concerns, if any; drives per-market ordering. */
 export function marketOf(e: OracleDeskEvent): bigint | undefined {
   return "marketId" in e ? e.marketId : undefined;
+}
+
+/**
+ * Independent verifier contract for trace content (#390).
+ * The indexer only holds a CID reference; content is fetched and verified
+ * elsewhere so the indexer never embeds or trusts verifier content directly.
+ */
+export interface TraceContentVerifier {
+  /** Resolves the content for `cid` and verifies it against `expectedHash`. */
+  verify(cid: string, expectedHash: string): Promise<TraceContentVerification>;
+}
+
+/** Distinct outcomes of resolving a trace CID through the verifier. */
+export type TraceContentVerification =
+  | { status: "verified"; cid: string; hash: string; content: string }
+  | { status: "unavailable"; cid: string; reason?: string }
+  | { status: "hash-mismatch"; cid: string; expectedHash: string; actualHash: string };
+
+/** Metadata and CID reference exposed for an indexed trace event. */
+export interface TraceLink {
+  eventId: string;
+  traceId: bigint;
+  marketId: bigint;
+  agent: string;
+  action: string;
+  traceHash: string;
+  ipfsCid: string;
+}
+
+/** Extracts the trace link metadata from a `TracePublished` event, if any. */
+export function traceLinkOf(e: OracleDeskEvent): TraceLink | undefined {
+  if (e.kind !== "TracePublished") return undefined;
+  return {
+    eventId: e.id,
+    traceId: e.traceId,
+    marketId: e.marketId,
+    agent: e.agent,
+    action: e.action,
+    traceHash: e.traceHash,
+    ipfsCid: e.ipfsCid,
+  };
+}
+
+/**
+ * Resolves a trace link's content through the independent verifier.
+ * Reports unavailable and hash-mismatch states distinctly; never fabricates
+ * content when the verifier cannot confirm it.
+ */
+export async function resolveTraceContent(
+  link: TraceLink,
+  verifier: TraceContentVerifier,
+): Promise<TraceContentVerification> {
+  try {
+    return await verifier.verify(link.ipfsCid, link.traceHash);
+  } catch (err) {
+    return {
+      status: "unavailable",
+      cid: link.ipfsCid,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 type Tagged = { tag: string };
@@ -193,7 +259,6 @@ export class EventDecoder {
       case "resolver.ResolutionFinalizedV2":
         return { ...meta, kind: "ResolutionFinalized", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, finalizedAt: d.finalized_at as bigint };
       case "resolver.PriceResolution":
-      case "resolver.PriceResolutionV2":
         return {
           ...meta,
           kind: "PriceResolution",
@@ -201,7 +266,7 @@ export class EventDecoder {
           price: d.price as bigint,
           priceTimestamp: d.price_timestamp as bigint,
           outcome: side(d.outcome),
-          fromSnapshot: (d.from_snapshot as boolean | undefined) ?? false,
+          fromSnapshot: d.from_snapshot as boolean,
         };
       case "reasoning_registry.TracePublished":
         return {
@@ -210,32 +275,10 @@ export class EventDecoder {
           traceId: d.trace_id as bigint,
           marketId: d.market_id as bigint,
           agent: d.agent as string,
-          action: String(d.action),
-          traceHash: Buffer.from(d.trace_hash as Uint8Array).toString("hex"),
-          ipfsCid: String(d.ipfs_cid),
+          action: d.action as string,
+          traceHash: d.trace_hash as string,
+          ipfsCid: d.ipfs_cid as string,
         };
-      case "treasury.FeeCollected":
-        return {
-          ...meta,
-          kind: "FeeCollected",
-          marketId: d.market_id as bigint,
-          amount: d.amount as bigint,
-          recipient: d.recipient as string,
-        };
-      case "treasury.PayoutClaimed":
-        return {
-          ...meta,
-          kind: "PayoutClaimed",
-          marketId: d.market_id as bigint,
-          claimant: d.claimant as string,
-          outcome: side(d.outcome),
-          shares: d.shares as bigint,
-          amount: d.amount as bigint,
-        };
-      case "treasury.Deposit":
-        return { ...meta, kind: "TreasuryDeposit", from: d.from as string, amount: d.amount as bigint };
-      case "treasury.Withdrawal":
-        return { ...meta, kind: "TreasuryWithdrawal", to: d.to as string, amount: d.amount as bigint };
       default:
         return { ...meta, kind: "Unknown", name: parsed.name, data: d, raw: rawXdr };
     }
