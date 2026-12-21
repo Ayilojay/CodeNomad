@@ -192,66 +192,85 @@ export class EventDecoder {
     try {
       parsed = known.spec.parseEvent(raw.topic, raw.value);
     } catch {
-      // Undecodable payload: retain raw XDR rather than fabricating a variant.
+      // Malformed payload or unknown event version: retain raw XDR, never fabricate.
       return { ...meta, kind: "Unknown", raw: rawXdr };
     }
-    if (!parsed) return { ...meta, kind: "Unknown", raw: rawXdr };
-    const d = parsed.data as Record<string, unknown>;
-    switch (`${known.name}.${parsed.name}`) {
-      case "market_core.Trade":
+    const name = parsed.name;
+    const data = parsed.data as Record<string, unknown>;
+    switch (name) {
+      case "Trade":
         return {
           ...meta,
           kind: "Trade",
-          marketId: d.market_id as bigint,
-          trader: d.trader as string,
-          outcome: side(d.outcome),
-          isBuy: d.is_buy as boolean,
-          collateral: d.collateral as bigint,
-          shares: d.shares as bigint,
-          fee: d.fee as bigint,
-          reserveYes: d.reserve_yes as bigint,
-          reserveNo: d.reserve_no as bigint,
+          marketId: data.marketId as bigint,
+          trader: data.trader as string,
+          outcome: side(data.outcome),
+          isBuy: data.isBuy as boolean,
+          collateral: data.collateral as bigint,
+          shares: data.shares as bigint,
+          fee: data.fee as bigint,
+          reserveYes: data.reserveYes as bigint,
+          reserveNo: data.reserveNo as bigint,
         };
-      case "market_core.MarketCreated":
+      case "MarketCreated":
         return {
           ...meta,
           kind: "MarketCreated",
-          marketId: d.market_id as bigint,
-          creator: d.creator as string,
-          closeTime: d.close_time as bigint,
-          seedAmount: d.seed_amount as bigint,
-          initialYesBps: d.initial_yes_bps as number,
+          marketId: data.marketId as bigint,
+          creator: data.creator as string,
+          closeTime: data.closeTime as bigint,
+          seedAmount: data.seedAmount as bigint,
+          initialYesBps: Number(data.initialYesBps),
         };
-      case "market_core.MarketResolved":
-        return { ...meta, kind: "MarketResolved", marketId: d.market_id as bigint, outcome: d.outcome == null ? null : side(d.outcome) };
-      case "resolver.ResolutionProposedV2":
-        return { ...meta, kind: "ResolutionProposed", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, proposedAt: d.proposed_at as bigint };
-      case "resolver.ResolutionFinalizedV2":
-        return { ...meta, kind: "ResolutionFinalized", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, finalizedAt: d.finalized_at as bigint };
-      case "resolver.PriceResolution":
+      case "MarketResolved": {
+        const outcome = data.outcome;
+        return {
+          ...meta,
+          kind: "MarketResolved",
+          marketId: data.marketId as bigint,
+          outcome: outcome == null ? null : side(outcome),
+        };
+      }
+      case "ResolutionProposed":
+        return {
+          ...meta,
+          kind: "ResolutionProposed",
+          marketId: data.marketId as bigint,
+          outcome: tag(data.outcome) as AttestedOutcome,
+          proposedAt: data.proposedAt as bigint,
+        };
+      case "ResolutionFinalized":
+        return {
+          ...meta,
+          kind: "ResolutionFinalized",
+          marketId: data.marketId as bigint,
+          outcome: tag(data.outcome) as AttestedOutcome,
+          finalizedAt: data.finalizedAt as bigint,
+        };
+      case "PriceResolution":
         return {
           ...meta,
           kind: "PriceResolution",
-          marketId: d.market_id as bigint,
-          price: d.price as bigint,
-          priceTimestamp: d.price_timestamp as bigint,
-          outcome: side(d.outcome),
-          fromSnapshot: d.from_snapshot as boolean,
+          marketId: data.marketId as bigint,
+          price: data.price as bigint,
+          priceTimestamp: data.priceTimestamp as bigint,
+          outcome: side(data.outcome),
+          fromSnapshot: data.fromSnapshot as boolean,
         };
-      case "reasoning_registry.TracePublished":
+      case "TracePublished":
         return {
           ...meta,
           kind: "TracePublished",
-          traceId: d.trace_id as bigint,
-          marketId: d.market_id as bigint,
-          agent: d.agent as string,
-          action: d.action as string,
-          traceHash: d.trace_hash as string,
-          ipfsCid: d.ipfs_cid as string,
+          traceId: data.traceId as bigint,
+          marketId: data.marketId as bigint,
+          agent: data.agent as string,
+          action: data.action as string,
+          traceHash: data.traceHash as string,
+          ipfsCid: data.ipfsCid as string,
         };
       default:
-        // Unknown event variant: retain the decoded name/data and raw XDR.
-        return { ...meta, kind: "Unknown", name: parsed.name, data: d, raw: rawXdr };
+        // Unknown event variant: keep the decoded name/data plus raw XDR.
+        return { ...meta, kind: "Unknown", name, data, raw: rawXdr };
     }
   }
 }
