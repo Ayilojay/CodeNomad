@@ -252,23 +252,32 @@ function seededRandom(seed: number): () => number {
   };
 }
 
+/**
+ * Build a deterministic observation series from a seed. Repeated calls with the
+ * same options return byte-identical observations.
+ */
 export function buildMarketFixture(options: MarketFixtureOptions): Observation[] {
-  const startPrice = options.startPrice ?? 100;
-  const drift = options.drift ?? 0;
-  const volatility = options.volatility ?? 0.02;
-  const missing = new Set(options.missingIndices ?? []);
-  const rand = seededRandom(options.seed);
-
+  const {
+    seed,
+    length,
+    startPrice = 100,
+    drift = 0,
+    volatility = 0.02,
+    missingIndices = [],
+  } = options;
+  const rand = seededRandom(seed);
+  const missing = new Set(missingIndices);
   const observations: Observation[] = [];
   let price = startPrice;
-  for (let i = 0; i < options.length; i += 1) {
-    // Box-Muller transform for a deterministic normal shock.
-    const u1 = Math.max(rand(), Number.EPSILON);
+  for (let i = 0; i < length; i += 1) {
+    // Box-Muller-ish normal approximation from two uniforms.
+    const u1 = Math.max(rand(), 1e-12);
     const u2 = rand();
-    const shock = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-    price = Math.max(0.01, price * (1 + drift + volatility * shock));
+    const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    const stepReturn = drift + volatility * z;
+    price = Math.max(1e-6, price * (1 + stepReturn));
     observations.push({
-      timestamp: `t${String(i).padStart(4, "0")}`,
+      timestamp: `t${i}`,
       price: missing.has(i) ? null : Number(price.toFixed(6)),
     });
   }
@@ -276,19 +285,158 @@ export function buildMarketFixture(options: MarketFixtureOptions): Observation[]
 }
 
 /**
- * Treasury-wide loss and exposure stress model.
+ * Versioned historical replay scenario input.
  *
- * Single-instance caps do not bound aggregate risk when several agent
- * deployments trade correlated markets that share liquidity. This model runs a
- * set of deployments through a scenario in which:
- * - markets are correlated (a shared `correlation` factor drives a common shock
- *   on top of each market's idiosyncratic shock),
- * - liquidity is shared across deployments (aggregate notional is bounded by a
- *   single `sharedLiquidity` pool, so simultaneous exits compete for depth),
- * - multiple deployments draw down at the same time (a `simultaneousDrawdown`
- *   shock is applied to every deployment in the same step).
- *
- * It reports the worst-case capital at risk across the scenario and which
- * controls act
+ * A scenario bundles prices, volume, and realized outcomes for a fixed window.
+ * The schema is versioned so adapters can evolve without silently changing the
+ * meaning of previously recorded scenarios.
+ */
+export const SCENARIO_SCHEMA_VERSION = 1 as const;
 
-/* … truncated 4724 chars — edit only what you need near the top … */
+export interface ScenarioPoint {
+  timestamp: string;
+  price: number | null;
+  volume: number | null;
+  /** Realized outcome known only at/after this timestamp (e.g. next move). */
+  outcome?: number | null;
+}
+
+export interface HistoricalScenario {
+  schemaVersion: typeof SCENARIO_SCHEMA_VERSION;
+  id: string;
+  seed: number;
+  points: ReadonlyArray<ScenarioPoint>;
+}
+
+export interface ReplayDecision {
+  timestamp: string;
+  /** Position chosen using only data visible at this timestamp. */
+  position: number;
+  /** Outcome realized at this timestamp (never visible to earlier decisions). */
+  outcome: number | null;
+}
+
+export interface ReplayReport {
+  schemaVersion: typeof SCENARIO_SCHEMA_VERSION;
+  scenarioId: string;
+  seed: number;
+  decisions: ReplayDecision[];
+  metrics: BacktestMetrics;
+}
+
+export class ScenarioValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ScenarioValidationError";
+  }
+}
+
+/**
+ * Validate a scenario for strict temporal causality.
+ *
+ * Rejects:
+ * - unsupported schema versions,
+ * - non-monotonic timestamps (out-of-order or duplicate),
+ * - outcomes attached to points that would be visible before they occur
+ *   (an outcome on point i is only allowed to be consumed at step i, never
+ *   earlier; we additionally reject outcomes on the final point since they can
+ *   never be realized within the window).
+ */
+export function validateScenario(scenario: HistoricalScenario): void {
+  if (scenario.schemaVersion !== SCENARIO_SCHEMA_VERSION) {
+    throw new ScenarioValidationError(
+      `Unsupported scenario schema version: ${String(scenario.schemaVersion)}`,
+    );
+  }
+  if (!Array.isArray(scenario.points) || scenario.points.length === 0) {
+    throw new ScenarioValidationError("Scenario must contain at least one point");
+  }
+  let previous = -Infinity;
+  for (let i = 0; i < scenario.points.length; i += 1) {
+    const point = scenario.points[i];
+    const numeric = Number(point.timestamp);
+    const orderKey = Number.isFinite(numeric) ? numeric : i;
+    if (orderKey <= previous) {
+      throw new ScenarioValidationError(
+        `Non-monotonic timestamp at index ${i}: ${point.timestamp}`,
+      );
+    }
+    previous = orderKey;
+    if (point.outcome !== undefined && point.outcome !== null) {
+      if (i === scenario.points.length - 1) {
+        throw new ScenarioValidationError(
+          `Outcome at final index ${i} cannot be realized within the scenario window`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Replay a historical scenario through a strategy.
+ *
+ * The strategy only ever receives observations up to and including the current
+ * point; outcomes are recorded in the report but never passed to the strategy,
+ * so future information cannot leak into earlier decisions. The replay is
+ * observational/dry-run only and never submits transactions.
+ */
+export function replayScenario(
+  scenario: HistoricalScenario,
+  strategy: Strategy,
+  config: BacktestConfig,
+): ReplayReport {
+  validateScenario(scenario);
+
+  const observations: Observation[] = scenario.points.map((p) => ({
+    timestamp: p.timestamp,
+    price: p.price,
+  }));
+
+  const result = runWalkForwardBacktest(observations, strategy, config);
+
+  const decisions: ReplayDecision[] = result.equityCurve.map((step, i) => ({
+    timestamp: step.timestamp,
+    position: step.position,
+    outcome: scenario.points[i].outcome ?? null,
+  }));
+
+  return {
+    schemaVersion: SCENARIO_SCHEMA_VERSION,
+    scenarioId: scenario.id,
+    seed: scenario.seed,
+    decisions,
+    metrics: result.metrics,
+  };
+}
+
+/**
+ * Build a versioned scenario from a deterministic market fixture, attaching
+ * realized outcomes (next-step returns) so replay adapters can be exercised
+ * without external data. Outcomes are derived from the fixture itself and are
+ * only ever consumed at their own timestamp.
+ */
+export function buildScenarioFromFixture(
+  id: string,
+  options: MarketFixtureOptions,
+): HistoricalScenario {
+  const observations = buildMarketFixture(options);
+  const points: ScenarioPoint[] = observations.map((obs, i) => {
+    const next = observations[i + 1];
+    let outcome: number | null = null;
+    if (obs.price !== null && next && next.price !== null && obs.price > 0) {
+      outcome = next.price / obs.price - 1;
+    }
+    return {
+      timestamp: obs.timestamp,
+      price: obs.price,
+      volume: obs.price === null ? null : 1000,
+      outcome,
+    };
+  });
+  return {
+    schemaVersion: SCENARIO_SCHEMA_VERSION,
+    id,
+    seed: options.seed,
+    points,
+  };
+}

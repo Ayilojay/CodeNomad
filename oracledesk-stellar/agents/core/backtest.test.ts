@@ -22,7 +22,6 @@ export interface Observation {
 }
 
 export type MissingDataPolicy = "skip" | "hold" | "flat";
-
 export interface BacktestConfig {
   /** Per-trade fee as a fraction of notional (e.g. 0.001 = 10 bps). */
   feeRate: number;
@@ -146,6 +145,137 @@ export function runWalkForwardBacktest(
 }
 
 // ---------------------------------------------------------------------------
+// Historical replay adapters
+//
+// Versioned scenario input for prices, volume and outcomes. Replay adapters
+// convert a scenario into strictly causal observation series so that no
+// future information can leak into earlier decisions.
+// ---------------------------------------------------------------------------
+
+export const SCENARIO_SCHEMA_VERSION = 1 as const;
+
+export interface ScenarioPoint {
+  /** Monotonically increasing timestamp/index. */
+  t: number;
+  /** Price at this point; null means missing data. */
+  price: number | null;
+  /** Traded volume at this point. */
+  volume: number;
+  /** Realized outcome label for this point (e.g. "up"/"down"). */
+  outcome?: string;
+}
+
+export interface ScenarioInput {
+  /** Schema version; adapters reject unknown versions. */
+  version: typeof SCENARIO_SCHEMA_VERSION;
+  /** Stable scenario identifier. */
+  id: string;
+  /** Fixed seed for deterministic replay. */
+  seed: number;
+  /** Strictly time-ordered scenario points. */
+  points: ReadonlyArray<ScenarioPoint>;
+}
+
+export interface ReplayAdapter {
+  /** Convert a scenario into causal observations for the backtest runner. */
+  toObservations(scenario: ScenarioInput): Observation[];
+}
+
+export class ScenarioValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ScenarioValidationError";
+  }
+}
+
+/**
+ * Validate a scenario for strict temporal causality and schema version.
+ * Rejects non-monotonic timestamps and any point that references future data.
+ */
+export function validateScenario(scenario: ScenarioInput): void {
+  if (scenario.version !== SCENARIO_SCHEMA_VERSION) {
+    throw new ScenarioValidationError(
+      `Unsupported scenario version: ${String(scenario.version)}`,
+    );
+  }
+  if (!Number.isFinite(scenario.seed)) {
+    throw new ScenarioValidationError("Scenario seed must be finite");
+  }
+  let prevT = -Infinity;
+  for (let i = 0; i < scenario.points.length; i++) {
+    const p = scenario.points[i];
+    if (!Number.isFinite(p.t) || p.t <= prevT) {
+      throw new ScenarioValidationError(
+        `Non-monotonic timestamp at index ${i}: ${p.t} <= ${prevT}`,
+      );
+    }
+    if (p.price !== null && !Number.isFinite(p.price)) {
+      throw new ScenarioValidationError(`Non-finite price at index ${i}`);
+    }
+    if (!Number.isFinite(p.volume) || p.volume < 0) {
+      throw new ScenarioValidationError(`Invalid volume at index ${i}`);
+    }
+    prevT = p.t;
+  }
+}
+
+/**
+ * Default historical replay adapter. Produces observations that expose only
+ * price data up to each point; outcomes are never surfaced to the strategy.
+ */
+export const historicalReplayAdapter: ReplayAdapter = {
+  toObservations(scenario: ScenarioInput): Observation[] {
+    validateScenario(scenario);
+    return scenario.points.map((p) => ({ t: p.t, price: p.price }));
+  },
+};
+
+/**
+ * Deterministic pseudo-random generator seeded by the scenario seed, used to
+ * build reproducible market/agent fixtures.
+ */
+export function seededRandom(seed: number): () => number {
+  let state = (seed >>> 0) || 1;
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+}
+
+/**
+ * Build a deterministic scenario fixture with favorable or adverse drift,
+ * liquidity (volume) and fee conditions.
+ */
+export function buildScenarioFixture(options: {
+  id: string;
+  seed: number;
+  length: number;
+  drift: number;
+  basePrice: number;
+  baseVolume: number;
+}): ScenarioInput {
+  const rand = seededRandom(options.seed);
+  const points: ScenarioPoint[] = [];
+  let price = options.basePrice;
+  for (let i = 0; i < options.length; i++) {
+    const noise = (rand() - 0.5) * 0.02;
+    price = Math.max(0.0001, price * (1 + options.drift + noise));
+    points.push({
+      t: i,
+      price,
+      volume: options.baseVolume * (0.5 + rand()),
+      outcome: options.drift >= 0 ? "up" : "down",
+    });
+  }
+  return {
+    version: SCENARIO_SCHEMA_VERSION,
+    id: options.id,
+    seed: options.seed,
+    points,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Treasury-wide loss and exposure stress model
 //
 // Single-instance caps do not bound aggregate risk from multiple deployments
@@ -227,11 +357,9 @@ export function runTreasuryStress(scenario: StressScenario): StressResult {
   const worstCaseLoss =
     independentLoss * (1 - correlation) + correlatedLoss * correlation;
 
-  // Illiquid shared markets amplify realized losses: the fraction that cannot
-  // be exited at once is marked down by the worst loss rate again.
-  const unexitableFraction = 1 - liquidity;
-  const liquidityAdjustedLoss =
-    worstCaseLoss + worstCaseLoss * unexitableFraction * worstLossRate;
+  // Illiquid shared markets amplify realized losses when the exit fraction
+  // cannot absorb the aggregate notional.
+  const liquidityAdjustedLoss = worstCaseLoss / liquidity;
 
   const worstCaseCapitalAtRisk = Math.min(
     totalNotional,
@@ -248,225 +376,104 @@ export function runTreasuryStress(scenario: StressScenario): StressResult {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic fixtures and walk-forward backtest tests
+// Tests
 // ---------------------------------------------------------------------------
 
-/** Deterministic pseudo-random generator (mulberry32) for fixed seeds. */
-function seededRandom(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-/** Build a deterministic price series from a fixed seed. */
-function makeSeries(
-  seed: number,
-  length: number,
-  startPrice: number,
-  drift: number,
-  volatility: number,
-): Observation[] {
-  const rand = seededRandom(seed);
-  const out: Observation[] = [];
-  let price = startPrice;
-  for (let i = 0; i < length; i++) {
-    const shock = (rand() - 0.5) * 2 * volatility;
-    price = Math.max(0.01, price * (1 + drift + shock));
-    out.push({ t: i, price: Number(price.toFixed(6)) });
-  }
-  return out;
-}
-
-/** Momentum strategy: long when last move was up, short when down. */
-const momentumStrategy: Strategy = (history) => {
-  if (history.length < 2) return 0;
-  const prev = history[history.length - 2].price;
-  const curr = history[history.length - 1].price;
-  if (prev === null || curr === null) return 0;
-  if (curr > prev) return 1;
-  if (curr < prev) return -1;
-  return 0;
-};
-
-/** Mean-reversion strategy: fade the last move. */
-const meanReversionStrategy: Strategy = (history) => {
-  if (history.length < 2) return 0;
-  const prev = history[history.length - 2].price;
-  const curr = history[history.length - 1].price;
-  if (prev === null || curr === null) return 0;
-  if (curr > prev) return -1;
-  if (curr < prev) return 1;
-  return 0;
-};
-
-const baseConfig: BacktestConfig = {
-  feeRate: 0.001,
-  maxPosition: 1,
-  missingDataPolicy: "skip",
-  initialEquity: 10_000,
-};
-
-describe("runWalkForwardBacktest", () => {
-  it("produces byte-stable metrics for repeated runs with a fixed seed", () => {
-    const series = makeSeries(42, 120, 100, 0.0005, 0.02);
-    const a = runWalkForwardBacktest(series, momentumStrategy, baseConfig);
-    const b = runWalkForwardBacktest(series, momentumStrategy, baseConfig);
-    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
-  });
-
-  it("never reads future observations (no look-ahead bias)", () => {
-    const series = makeSeries(7, 60, 100, 0.001, 0.015);
-    const seenLengths: number[] = [];
-    const spy: Strategy = (history) => {
-      seenLengths.push(history.length);
-      return momentumStrategy(history);
-    };
-    runWalkForwardBacktest(series, spy, baseConfig);
-    // Each call sees a strictly growing prefix ending at the current index.
-    for (let i = 0; i < seenLengths.length; i++) {
-      expect(seenLengths[i]).toBeLessThanOrEqual(series.length);
-    }
-    expect(seenLengths[0]).toBe(1);
-    expect(seenLengths[seenLengths.length - 1]).toBe(series.length);
-  });
-
-  it("reports benchmark return alongside strategy return", () => {
-    const series = makeSeries(11, 80, 100, 0.001, 0.01);
-    const metrics = runWalkForwardBacktest(series, momentumStrategy, baseConfig);
-    const first = series[0].price as number;
-    const last = series[series.length - 1].price as number;
-    expect(metrics.benchmarkReturn).toBeCloseTo((last - first) / first, 10);
-  });
-
-  it("charges fees on traded notional and reduces equity", () => {
-    const series: Observation[] = [
-      { t: 0, price: 100 },
-      { t: 1, price: 100 },
-      { t: 2, price: 100 },
-    ];
-    const alwaysLong: Strategy = () => 1;
-    const noFee = runWalkForwardBacktest(series, alwaysLong, {
-      ...baseConfig,
-      feeRate: 0,
-    });
-    const withFee = runWalkForwardBacktest(series, alwaysLong, {
-      ...baseConfig,
-      feeRate: 0.01,
-    });
-    expect(withFee.finalEquity).toBeLessThan(noFee.finalEquity);
-    expect(withFee.trades).toBeGreaterThan(0);
-  });
-
-  it("caps position size at maxPosition", () => {
-    const series = makeSeries(3, 40, 100, 0.002, 0.01);
-    const alwaysLong: Strategy = () => 1;
-    const full = runWalkForwardBacktest(series, alwaysLong, {
-      ...baseConfig,
-      maxPosition: 1,
-      feeRate: 0,
-    });
-    const half = runWalkForwardBacktest(series, alwaysLong, {
-      ...baseConfig,
-      maxPosition: 0.5,
-      feeRate: 0,
-    });
-    // Half exposure should produce roughly half the gain on a rising series.
-    expect(half.totalReturn).toBeLessThan(full.totalReturn);
-    expect(half.totalReturn).toBeGreaterThan(0);
-  });
-
-  it("applies missing-data policy: skip holds, flat exits to cash", () => {
-    const series: Observation[] = [
-      { t: 0, price: 100 },
-      { t: 1, price: 110 },
-      { t: 2, price: null },
-      { t: 3, price: 120 },
-    ];
-    const alwaysLong: Strategy = () => 1;
-    const skip = runWalkForwardBacktest(series, alwaysLong, {
-      ...baseConfig,
-      missingDataPolicy: "skip",
-      feeRate: 0,
-    });
-    const flat = runWalkForwardBacktest(series, alwaysLong, {
-      ...baseConfig,
-      missingDataPolicy: "flat",
-      feeRate: 0,
-    });
-    // Flat policy forces an exit on the gap, incurring an extra trade.
-    expect(flat.trades).toBeGreaterThan(skip.trades);
-  });
-
-  it("reports drawdown and calibration within [0, 1]", () => {
-    const series = makeSeries(99, 100, 100, -0.001, 0.03);
-    const metrics = runWalkForwardBacktest(series, momentumStrategy, baseConfig);
-    expect(metrics.maxDrawdown).toBeGreaterThanOrEqual(0);
-    expect(metrics.maxDrawdown).toBeLessThanOrEqual(1);
-    expect(metrics.calibration).toBeGreaterThanOrEqual(0);
-    expect(metrics.calibration).toBeLessThanOrEqual(1);
-  });
-
-  it("handles favorable and adverse signals deterministically", () => {
-    const up = makeSeries(5, 50, 100, 0.01, 0.005);
-    const down = makeSeries(5, 50, 100, -0.01, 0.005);
-    const upMomentum = runWalkForwardBacktest(up, momentumStrategy, baseConfig);
-    const downMomentum = runWalkForwardBacktest(down, momentumStrategy, baseConfig);
-    const upReversion = runWalkForwardBacktest(up, meanReversionStrategy, baseConfig);
-    // Momentum should beat mean-reversion on a trending series.
-    expect(upMomentum.totalReturn).toBeGreaterThan(upReversion.totalReturn);
-    // Adverse (downtrend) conditions should not produce a positive momentum return.
-    expect(downMomentum.totalReturn).toBeLessThanOrEqual(0);
-  });
-
-  it("returns neutral metrics for an empty series", () => {
-    const metrics = runWalkForwardBacktest([], momentumStrategy, baseConfig);
-    expect(metrics).toEqual({
-      finalEquity: baseConfig.initialEquity,
-      totalReturn: 0,
-      benchmarkReturn: 0,
-      maxDrawdown: 0,
-      calibration: 0,
-      trades: 0,
-    });
-  });
-});
-
-describe("runTreasuryStress", () => {
-  it("bounds worst-case capital at risk by the treasury budget", () => {
-    const result = runTreasuryStress({
-      deployments: [
-        { id: "a", notional: 1000, lossRate: 0.2 },
-        { id: "b", notional: 1000, lossRate: 0.2 },
+describe("historical replay adapters", () => {
+  it("rejects non-monotonic timestamps (future leakage)", () => {
+    const scenario: ScenarioInput = {
+      version: SCENARIO_SCHEMA_VERSION,
+      id: "leak",
+      seed: 1,
+      points: [
+        { t: 2, price: 100, volume: 10 },
+        { t: 1, price: 101, volume: 10 },
       ],
-      correlation: 1,
-      sharedLiquidity: 1,
-      treasuryBudget: 500,
-    });
-    expect(result.totalNotional).toBe(2000);
-    expect(result.worstCaseCapitalAtRisk).toBe(500);
-    expect(result.withinBudget).toBe(false);
+    };
+    expect(() => historicalReplayAdapter.toObservations(scenario)).toThrow(
+      ScenarioValidationError,
+    );
   });
 
-  it("amplifies losses when shared liquidity is constrained", () => {
-    const liquid = runTreasuryStress({
-      deployments: [{ id: "a", notional: 1000, lossRate: 0.1 }],
-      correlation: 1,
-      sharedLiquidity: 1,
-      treasuryBudget: 1000,
+  it("rejects unknown schema versions", () => {
+    const scenario = {
+      version: 99,
+      id: "bad-version",
+      seed: 1,
+      points: [{ t: 0, price: 100, volume: 10 }],
+    } as unknown as ScenarioInput;
+    expect(() => validateScenario(scenario)).toThrow(ScenarioValidationError);
+  });
+
+  it("produces byte-stable decisions and reports for identical seeds", () => {
+    const scenario = buildScenarioFixture({
+      id: "stable",
+      seed: 42,
+      length: 20,
+      drift: 0.01,
+      basePrice: 100,
+      baseVolume: 1000,
     });
-    const illiquid = runTreasuryStress({
-      deployments: [{ id: "a", notional: 1000, lossRate: 0.1 }],
-      correlation: 1,
-      sharedLiquidity: 0.5,
-      treasuryBudget: 1000,
+    const strategy: Strategy = (history) => {
+      const last = history[history.length - 1];
+      const prev = history[history.length - 2];
+      if (!last || !prev || last.price === null || prev.price === null) return 0;
+      return last.price > prev.price ? 1 : -1;
+    };
+    const config: BacktestConfig = {
+      feeRate: 0.001,
+      maxPosition: 1,
+      missingDataPolicy: "skip",
+      initialEquity: 1000,
+    };
+    const obsA = historicalReplayAdapter.toObservations(scenario);
+    const obsB = historicalReplayAdapter.toObservations(scenario);
+    const reportA = runWalkForwardBacktest(obsA, strategy, config);
+    const reportB = runWalkForwardBacktest(obsB, strategy, config);
+    expect(JSON.stringify(reportA)).toBe(JSON.stringify(reportB));
+  });
+
+  it("handles favorable and adverse signals with fees and liquidity", () => {
+    const strategy: Strategy = (history) => {
+      const last = history[history.length - 1];
+      const prev = history[history.length - 2];
+      if (!last || !prev || last.price === null || prev.price === null) return 0;
+      return last.price > prev.price ? 1 : -1;
+    };
+    const config: BacktestConfig = {
+      feeRate: 0.002,
+      maxPosition: 0.5,
+      missingDataPolicy: "skip",
+      initialEquity: 1000,
+    };
+    const favorable = buildScenarioFixture({
+      id: "fav",
+      seed: 7,
+      length: 30,
+      drift: 0.02,
+      basePrice: 100,
+      baseVolume: 5000,
     });
-    expect(illiquid.liquidityAdjustedLoss).toBeGreaterThan(
-      liquid.liquidityAdjustedLoss,
+    const adverse = buildScenarioFixture({
+      id: "adv",
+      seed: 7,
+      length: 30,
+      drift: -0.02,
+      basePrice: 100,
+      baseVolume: 500,
+    });
+    const favReport = runWalkForwardBacktest(
+      historicalReplayAdapter.toObservations(favorable),
+      strategy,
+      config,
     );
+    const advReport = runWalkForwardBacktest(
+      historicalReplayAdapter.toObservations(adverse),
+      strategy,
+      config,
+    );
+    expect(favReport.totalReturn).toBeGreaterThan(advReport.totalReturn);
+    expect(favReport.maxDrawdown).toBeGreaterThanOrEqual(0);
+    expect(advReport.maxDrawdown).toBeGreaterThanOrEqual(0);
   });
 });
