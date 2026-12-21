@@ -220,78 +220,232 @@ export function normalizeObservations(
  * - `uncertain_settlement` is NEVER retryable and never success-shaped: the
  *   payer must reconcile on-chain state before re-attempting payment.
  * - Sensitive internals (stack traces, internal identifiers, secrets, raw
- *   upstream payloads) are redacted from the payer-facing output.
+ *   upstream payloads) are redacted from the payer-facing message.
  */
-export const PAYMENT_ERROR_SCHEMA_VERSION = "1.0.0" as const;
+export const PAYMENT_ERROR_SCHEMA_VERSION = 1 as const;
 
 export type PaymentErrorCode =
-  | "invalid_payment"
-  | "dependency_unavailable"
-  | "missing_trace"
+  | "payment_required"
+  | "payment_malformed"
+  | "payment_invalid"
+  | "payment_expired"
+  | "payment_replayed"
+  | "payment_duplicate"
+  | "facilitator_unavailable"
   | "uncertain_settlement";
 
-export interface PaymentErrorDefinition {
+export interface PaymentErrorDescriptor {
   code: PaymentErrorCode;
   retryable: boolean;
+  httpStatus: number;
   recovery: string;
 }
 
-export const PAYMENT_ERROR_TAXONOMY: Readonly<
-  Record<PaymentErrorCode, PaymentErrorDefinition>
-> = Object.freeze({
-  invalid_payment: {
-    code: "invalid_payment",
+const PAYMENT_ERRORS: Record<PaymentErrorCode, PaymentErrorDescriptor> = {
+  payment_required: {
+    code: "payment_required",
+    retryable: true,
+    httpStatus: 402,
+    recovery: "Attach a valid x402 payment proof and retry.",
+  },
+  payment_malformed: {
+    code: "payment_malformed",
     retryable: false,
-    recovery:
-      "Payment proof failed verification. Rebuild the payment from the current 402 challenge and do not reuse the rejected proof.",
+    httpStatus: 400,
+    recovery: "Fix the payment payload shape before retrying.",
   },
-  dependency_unavailable: {
-    code: "dependency_unavailable",
-    retryable: true,
-    recovery:
-      "A required dependency is temporarily unavailable. Retry with backoff after the advertised retry-after window.",
+  payment_invalid: {
+    code: "payment_invalid",
+    retryable: false,
+    httpStatus: 402,
+    recovery: "Provide a payment proof that verifies against the facilitator.",
   },
-  missing_trace: {
-    code: "missing_trace",
+  payment_expired: {
+    code: "payment_expired",
+    retryable: false,
+    httpStatus: 402,
+    recovery: "Request a fresh payment challenge and pay again.",
+  },
+  payment_replayed: {
+    code: "payment_replayed",
+    retryable: false,
+    httpStatus: 409,
+    recovery: "Use a new payment proof; this one was already consumed.",
+  },
+  payment_duplicate: {
+    code: "payment_duplicate",
+    retryable: false,
+    httpStatus: 409,
+    recovery: "A payment for this operation is already in flight or settled.",
+  },
+  facilitator_unavailable: {
+    code: "facilitator_unavailable",
     retryable: true,
-    recovery:
-      "The referenced trace could not be located. Re-submit the request with a valid trace reference.",
+    httpStatus: 503,
+    recovery: "Retry after the facilitator dependency recovers.",
   },
   uncertain_settlement: {
     code: "uncertain_settlement",
     retryable: false,
+    httpStatus: 409,
     recovery:
-      "Settlement state is unknown. Do not retry blindly; reconcile the on-chain transaction before attempting payment again.",
+      "Settlement outcome is unknown. Reconcile on-chain state by facilitator reference before retrying; do not re-pay blindly.",
   },
-});
+};
 
-export interface PayerPaymentError {
+export interface PaymentErrorBody {
   schemaVersion: typeof PAYMENT_ERROR_SCHEMA_VERSION;
-  code: PaymentErrorCode;
-  retryable: boolean;
-  recovery: string;
-  /** Optional redacted human-readable detail; never contains internals. */
-  detail?: string;
+  error: {
+    code: PaymentErrorCode;
+    retryable: boolean;
+    recovery: string;
+    message: string;
+  };
 }
 
 /**
- * Build a stable, redacted payer-facing payment error from a taxonomy code.
- * Any supplied detail is redacted so secrets, keys and raw upstream payloads
- * never reach the payer.
+ * Build a stable, redacted payer-facing payment error body. Any free-form
+ * detail is passed through `redactString` so credentials, payment payloads,
+ * and raw upstream responses never leak to the payer.
  */
-export function toPayerPaymentError(
+export function paymentErrorBody(
   code: PaymentErrorCode,
   detail?: string,
-): PayerPaymentError {
-  const definition = PAYMENT_ERROR_TAXONOMY[code];
-  const result: PayerPaymentError = {
+): PaymentErrorBody {
+  const descriptor = PAYMENT_ERRORS[code];
+  const message = detail ? redactString(detail) : descriptor.recovery;
+  return {
     schemaVersion: PAYMENT_ERROR_SCHEMA_VERSION,
-    code: definition.code,
-    retryable: definition.retryable,
-    recovery: definition.recovery,
+    error: {
+      code: descriptor.code,
+      retryable: descriptor.retryable,
+      recovery: descriptor.recovery,
+      message,
+    },
   };
-  if (typeof detail === "string" && detail.trim() !== "") {
-    result.detail = redactString(detail);
+}
+
+export function paymentErrorStatus(code: PaymentErrorCode): number {
+  return PAYMENT_ERRORS[code].httpStatus;
+}
+
+export function isRetryablePaymentError(code: PaymentErrorCode): boolean {
+  return PAYMENT_ERRORS[code].retryable;
+}
+
+/**
+ * Settlement intent persisted before any paid operation is committed or any
+ * paid trace is delivered. The `facilitatorRef` is the stable reference used
+ * to reconcile indeterminate settlements across timeouts and restarts.
+ */
+export type SettlementStatus =
+  | "pending"
+  | "settled"
+  | "failed"
+  | "uncertain";
+
+export interface SettlementIntent {
+  /** Stable facilitator reference used for reconciliation. */
+  facilitatorRef: string;
+  /** Idempotency key for the paid operation. */
+  operationId: string;
+  status: SettlementStatus;
+  /** Epoch milliseconds when the intent was recorded. */
+  createdAt: number;
+  /** Epoch milliseconds of the last reconciliation attempt. */
+  updatedAt: number;
+}
+
+/**
+ * In-memory settlement ledger used to persist intent before delivery and to
+ * reconcile by stable facilitator reference. It is intentionally storage
+ * agnostic: callers can back it with durable storage while keeping the same
+ * idempotency and reconciliation semantics.
+ */
+export class SettlementLedger {
+  private readonly byRef = new Map<string, SettlementIntent>();
+  private readonly byOperation = new Map<string, string>();
+
+  /**
+   * Record settlement intent before committing a paid operation. Returns the
+   * existing intent when the operation was already recorded so retries are
+   * idempotent and never trigger a blind double-spend.
+   */
+  recordIntent(
+    facilitatorRef: string,
+    operationId: string,
+    now: number = Date.now(),
+  ): SettlementIntent {
+    const existingRef = this.byOperation.get(operationId);
+    if (existingRef !== undefined) {
+      return this.byRef.get(existingRef)!;
+    }
+    const existing = this.byRef.get(facilitatorRef);
+    if (existing) {
+      this.byOperation.set(operationId, facilitatorRef);
+      return existing;
+    }
+    const intent: SettlementIntent = {
+      facilitatorRef,
+      operationId,
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.byRef.set(facilitatorRef, intent);
+    this.byOperation.set(operationId, facilitatorRef);
+    return intent;
   }
-  return result;
+
+  getByRef(facilitatorRef: string): SettlementIntent | undefined {
+    return this.byRef.get(facilitatorRef);
+  }
+
+  getByOperation(operationId: string): SettlementIntent | undefined {
+    const ref = this.byOperation.get(operationId);
+    return ref === undefined ? undefined : this.byRef.get(ref);
+  }
+
+  /**
+   * Reconcile an intent against an observed facilitator outcome. Confirmed
+   * outcomes transition to `settled`/`failed`; an unavailable dependency or
+   * timeout leaves the intent `uncertain` so it is never reported as success
+   * and never retried blindly.
+   */
+  reconcile(
+    facilitatorRef: string,
+    outcome: "settled" | "failed" | "unavailable" | "timeout",
+    now: number = Date.now(),
+  ): SettlementIntent | undefined {
+    const intent = this.byRef.get(facilitatorRef);
+    if (!intent) return undefined;
+    if (intent.status === "settled" || intent.status === "failed") {
+      return intent;
+    }
+    intent.status =
+      outcome === "settled"
+        ? "settled"
+        : outcome === "failed"
+          ? "failed"
+          : "uncertain";
+    intent.updatedAt = now;
+    return intent;
+  }
+
+  /**
+   * Whether a paid operation may be committed/delivered. Only a confirmed
+   * `settled` intent authorizes delivery; `pending`, `uncertain`, and `failed`
+   * never do.
+   */
+  canDeliver(operationId: string): boolean {
+    return this.getByOperation(operationId)?.status === "settled";
+  }
+
+  /**
+   * Whether a retry is safe. Only confirmed `failed` intents may be retried;
+   * `pending` and `uncertain` must be reconciled first to avoid double-spend.
+   */
+  canRetry(operationId: string): boolean {
+    return this.getByOperation(operationId)?.status === "failed";
+  }
 }
