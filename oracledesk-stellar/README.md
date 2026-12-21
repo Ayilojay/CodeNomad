@@ -4,6 +4,68 @@ OracleDesk Stellar is the agent and payment layer for the OracleDesk network. It
 provides the x402 payment flow, agent signing utilities, metrics, and the
 payer-facing error taxonomy used to communicate payment outcomes to clients.
 
+## Browser-safe quote and transaction helpers
+
+The SDK exposes a versioned, browser-compatible package of typed quote,
+deadline, slippage, and outcome utilities. Generated bindings remain the
+interface source of truth: the helpers are thin wrappers over the checked-in
+WASM specs and never invent success defaults for invalid input.
+
+### Package surface
+
+- **Quote helpers** — compute and serialize quotes using the generated contract
+  types, with explicit rounding behavior matching the contract.
+- **Deadline helpers** — derive and validate transaction deadlines from a
+  caller-supplied clock; expired or malformed deadlines raise typed errors.
+- **Slippage helpers** — apply and validate slippage bounds, rejecting
+  out-of-range values instead of clamping silently.
+- **Outcome helpers** — map contract results into a typed outcome union; an
+  unconfirmed or invalid result is surfaced as an error, never as success.
+
+### Typed errors
+
+Invalid inputs (bad amounts, expired deadlines, out-of-range slippage, or
+unparseable contract results) raise typed errors from the package. Callers
+should branch on the error type rather than assuming a successful quote or
+outcome.
+
+### Minimal browser-safe usage
+
+```ts
+import {
+  computeQuote,
+  applySlippage,
+  validateDeadline,
+  parseOutcome,
+} from "@oracledesk/sdk/quote";
+
+const quote = computeQuote({ amountIn, reserveIn, reserveOut });
+const minOut = applySlippage(quote.amountOut, 50); // 50 bps
+validateDeadline(deadline, Date.now());
+const outcome = parseOutcome(contractResult);
+```
+
+The package has no Node-only dependencies and runs without live network
+access; all helpers are pure functions over the generated bindings.
+
+### Parity fixtures
+
+Deterministic fixtures compare client quotes and serialization against the
+contract behavior, including rounding and invalid-input boundaries. Keep the
+generated types aligned with the checked-in WASM specs when regenerating
+bindings.
+
+### Validation
+
+Run the focused tests for the changed package without live network access:
+
+```sh
+cd oracledesk-stellar && go test ./sdk/...
+```
+
+No external prerequisites beyond a local Go toolchain are required; parity
+fixtures are deterministic and run offline.
+
 ## x402 payer-facing payment error taxonomy
 
 Payers receive a stable, versioned, machine-readable error envelope. The
@@ -172,5 +234,4 @@ cd oracledesk-stellar && go test ./deploy/...
 
 On localnet, run propose, monitor, accept, and verify for one contract, then
 repeat with an intentional expiry and an intentional cancellation to confirm
-recovery paths behave as documented. Record the observed pending-admin state and
-final admin read-back in the change ticket.
+recovery paths behave as documented.

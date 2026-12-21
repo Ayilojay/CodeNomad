@@ -41,6 +41,37 @@ jobs:
           path: target/wasm32-unknown-unknown/release/*.wasm
           if-no-files-found: error
 
+  sdk-tests:
+    # Browser-safe SDK package tests (issue #392). Runs fully offline against
+    # deterministic parity fixtures; no live network access is required.
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download shipped WASM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: contract-wasm
+          path: target/wasm32-unknown-unknown/release
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install SDK dependencies
+        working-directory: sdk
+        run: npm ci --ignore-scripts
+
+      - name: Build SDK package
+        working-directory: sdk
+        run: npm run build
+
+      - name: Run SDK parity tests
+        working-directory: sdk
+        run: npm test
+
   budget-tests:
     # Cross-contract resource-budget gate (see budget-tests/README.md).
     # Measures representative and maximum-size end-to-end paths (treasury,
