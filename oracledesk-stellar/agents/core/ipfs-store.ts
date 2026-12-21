@@ -215,6 +215,23 @@ export class TraceAvailabilityChecker {
     this.fetchImpl = o.fetchImpl ?? fetch;
   }
 
+  /**
+   * Probes every configured gateway for `ref` and returns per-gateway
+   * evidence. Never throws for a single gateway failure: unavailable and
+   * tampered responses are recorded, not treated as verified.
+   */
+  async check(ref: { cid: string; traceHash: string }): Promise<TraceAvailabilityEvidence> {
+    const probes = await Promise.all(this.gateways.map((g) => this.probe(g, ref)));
+    return {
+      cid: ref.cid,
+      traceHash: ref.traceHash,
+      available: probes.some((p) => p.status === "available"),
+      tampered: probes.some((p) => p.status === "tampered"),
+      probes,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
   private async probe(gateway: string, ref: { cid: string; traceHash: string }): Promise<GatewayProbeResult> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -240,133 +257,68 @@ export class TraceAvailabilityChecker {
       clearTimeout(timer);
     }
   }
-
-  /**
-   * Probes every configured gateway for one trace reference and returns the
-   * aggregated availability evidence. Never throws on gateway failures.
-   */
-  async check(ref: { cid: string; traceHash: string }): Promise<TraceAvailabilityEvidence> {
-    const probes = await Promise.all(this.gateways.map((g) => this.probe(g, ref)));
-    return {
-      cid: ref.cid,
-      traceHash: ref.traceHash,
-      available: probes.some((p) => p.status === "available"),
-      tampered: probes.some((p) => p.status === "tampered"),
-      probes,
-      checkedAt: new Date().toISOString(),
-    };
-  }
-
-  /**
-   * Samples a batch of trace references, returning evidence for each. Failures
-   * are reported in the evidence, never thrown, so a scheduled run completes.
-   */
-  async sample(refs: Array<{ cid: string; traceHash: string }>): Promise<TraceAvailabilityEvidence[]> {
-    return Promise.all(refs.map((ref) => this.check(ref)));
-  }
 }
 
-export interface PinResult {
+/**
+ * Metadata-only trace discovery record. Deliberately excludes trace bytes:
+ * discovery never exposes or bypasses the verified payment flow that gates
+ * byte retrieval.
+ */
+export interface TraceMetadataRecord {
+  /** Stable, opaque cursor for this record (its position in the index). */
+  cursor: string;
   cid: string;
   traceHash: string;
-  providers: string[];
+  /** Optional on-chain/indexer metadata, never trace content. */
+  agent?: string;
+  timestamp?: string;
 }
 
-export interface TraceStoreOptions {
-  /** Pinning provider base URLs, e.g. `https://api.pinata.cloud/pinning/pinFileToIPFS`. */
-  providers: string[];
-  /** Minimum providers that must confirm the pin before `put` resolves. */
-  minConfirmations?: number;
-  /** Gateway base URLs used to verify the pinned bytes are retrievable. */
-  gateways: string[];
-  /** Per-request timeout in milliseconds. */
-  timeoutMs?: number;
-  /** Injectable fetch for deterministic tests. */
-  fetchImpl?: typeof fetch;
+export interface TraceDiscoveryPage {
+  records: TraceMetadataRecord[];
+  /** Cursor to pass as `after` for the next page; absent when exhausted. */
+  nextCursor?: string;
+}
+
+export interface TraceDiscoveryOptions {
+  /** Maximum records per page. Bounded to keep pagination stable. */
+  limit?: number;
+  /** Opaque cursor returned by a previous page. */
+  after?: string;
+}
+
+export const MAX_DISCOVERY_LIMIT = 100;
+
+/**
+ * Cursor-based, bounded, metadata-only trace discovery. Returns at most
+ * `limit` records per page and a stable `nextCursor`; never returns trace
+ * bytes. Callers must still go through the verified payment flow to fetch
+ * content for any discovered `cid`/`traceHash`.
+ */
+export class TraceMetadataDiscovery {
+  private readonly records: TraceMetadataRecord[];
+
+  constructor(records: TraceMetadataRecord[]) {
+    this.records = records;
+  }
+
+  page(opts: TraceDiscoveryOptions = {}): TraceDiscoveryPage {
+    const limit = Math.min(Math.max(1, Math.floor(opts.limit ?? 20)), MAX_DISCOVERY_LIMIT);
+    let start = 0;
+    if (opts.after !== undefined) {
+      const idx = this.records.findIndex((r) => r.cursor === opts.after);
+      if (idx === -1) throw new TraceGatewayError(`unknown discovery cursor: ${opts.after}`);
+      start = idx + 1;
+    }
+    const slice = this.records.slice(start, start + limit);
+    const hasMore = start + limit < this.records.length;
+    return {
+      records: slice,
+      nextCursor: hasMore && slice.length > 0 ? slice[slice.length - 1].cursor : undefined,
+    };
+  }
 }
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-/**
- * Pins trace bytes to IPFS and returns the self-computed CID. Refuses to pin
- * bytes that exceed {@link MAX_TRACE_BYTES} or that contain recognizable
- * secrets (see {@link assertNoSecrets}); both are permanent, unrecoverable
- * outcomes once published.
- */
-export class IpfsTraceStore implements TraceStore {
-  private readonly providers: string[];
-  private readonly minConfirmations: number;
-  private readonly gateways: string[];
-  private readonly timeoutMs: number;
-  private readonly fetchImpl: typeof fetch;
-
-  constructor(o: TraceStoreOptions) {
-    if (!o.providers.length) throw new TracePinError("at least one pinning provider is required", []);
-    if (!o.gateways.length) throw new TraceGatewayError("at least one gateway is required");
-    this.providers = o.providers;
-    this.minConfirmations = o.minConfirmations ?? 1;
-    this.gateways = o.gateways;
-    this.timeoutMs = o.timeoutMs ?? 30_000;
-    this.fetchImpl = o.fetchImpl ?? fetch;
-  }
-
-  async put(bytes: Uint8Array): Promise<PinResult> {
-    if (bytes.byteLength > MAX_TRACE_BYTES) {
-      throw new TraceStoreIntegrityError(
-        `trace is ${bytes.byteLength} bytes, exceeds MAX_TRACE_BYTES (${MAX_TRACE_BYTES})`,
-      );
-    }
-    assertNoSecrets(bytes);
-    const { cid, digestHex } = await rawCidForBytes(bytes);
-    const attempts: PinAttempt[] = [];
-    const confirmed: string[] = [];
-    for (const provider of this.providers) {
-      const attempt = await this.pin(provider, bytes, cid, attempts.length + 1);
-      attempts.push(attempt);
-      if (attempt.ok) confirmed.push(provider);
-    }
-    if (confirmed.length < this.minConfirmations) {
-      throw new TracePinError(
-        `only ${confirmed.length}/${this.minConfirmations} providers confirmed pin for ${cid}`,
-        attempts,
-      );
-    }
-    const checker = new TraceAvailabilityChecker({
-      gateways: this.gateways,
-      timeoutMs: this.timeoutMs,
-      fetchImpl: this.fetchImpl,
-    });
-    const evidence = await checker.check({ cid, traceHash: digestHex });
-    if (!evidence.available) {
-      throw new TraceGatewayError(`pinned ${cid} but no gateway served matching bytes`);
-    }
-    return { cid, traceHash: digestHex, providers: confirmed };
-  }
-
-  private async pin(provider: string, bytes: Uint8Array, cid: string, attempt: number): Promise<PinAttempt> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    try {
-      const res = await this.fetchImpl(provider, {
-        method: "POST",
-        body: bytes,
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        return { provider, attempt, ok: false, error: `HTTP ${res.status}` };
-      }
-      const body = (await res.json().catch(() => ({}))) as { cid?: string; Hash?: string };
-      const reported = body.cid ?? body.Hash;
-      if (reported && !sameCid(reported, cid)) {
-        return { provider, attempt, ok: false, error: `provider reported CID ${reported}, expected ${cid}` };
-      }
-      return { provider, attempt, ok: true };
-    } catch (err) {
-      return { provider, attempt, ok: false, error: errorText(err) };
-    } finally {
-      clearTimeout(timer);
-    }
-  }
 }
