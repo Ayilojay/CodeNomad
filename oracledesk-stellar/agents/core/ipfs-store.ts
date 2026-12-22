@@ -23,6 +23,29 @@
  * redacting before serialization; {@link assertNoSecrets} is a last-line
  * guard that refuses to pin bytes matching well-known secret shapes so a
  * leaked key can never become a permanent, content-addressed artifact.
+ *
+ * ## Retention & archival policy (issue #331)
+ *
+ * - On-chain metadata (trace_hash, CID, Merkle batch roots, event-derived
+ *   indexes) is retained for the lifetime of the Soroban contract instance
+ *   and is subject to Soroban TTL: entries expire unless extended. The
+ *   registry is responsible for extending TTL on live entries; archival
+ *   manifests below capture the durable, verifiable record of what was
+ *   published so it can be re-verified after any TTL lapse or storage
+ *   migration.
+ * - Signed traces and Merkle batches are content-addressed: their identity
+ *   is `sha256(bytes)` and the CIDv1 raw multihash. As long as the bytes are
+ *   retrievable from any gateway (or restored from an archive), verification
+ *   against the on-chain `trace_hash` succeeds regardless of which gateway
+ *   or storage backend serves them.
+ * - Off-chain content storage (IPFS pinning providers) is best-effort and
+ *   NOT guaranteed by the chain. Retention of the bytes depends on pinning
+ *   providers and archival manifests; see {@link buildArchiveManifest} and
+ *   {@link verifyArchiveManifest} for the verifiable record and
+ *   {@link recoverTraceContent} for gateway-unavailable recovery.
+ * - Key rotation and storage migration are compatible with existing trace
+ *   verification because verification depends only on content hashes and
+ *   CIDs, never on the publishing key or storage location.
  */
 import { createHash } from "node:crypto";
 import { CID } from "multiformats/cid";
@@ -216,38 +239,64 @@ export class TraceAvailabilityChecker {
   }
 
   /**
-   * Probes every configured gateway for `ref` and returns per-gateway
-   * evidence. A gateway that serves bytes not matching `traceHash` is marked
-   * `tampered`; a gateway that cannot serve the content is `missing`.
+   * Probes every configured gateway for `ref.cid` and verifies the served
+   * bytes against `ref.traceHash`. Never throws for gateway failures: each
+   * outcome is captured in the returned evidence so callers can report it.
    */
   async check(ref: { cid: string; traceHash: string }): Promise<TraceAvailabilityEvidence> {
-    const probes = await Promise.all(this.gateways.map((gw) => this.probe(gw, ref)));
+    const expected = ref.traceHash.toLowerCase();
+    const probes = await Promise.all(
+      this.gateways.map((gateway) => this.probe(gateway, ref.cid, expected)),
+    );
+    const available = probes.some((p) => p.status === "available");
+    const tampered = probes.some((p) => p.status === "tampered");
     return {
       cid: ref.cid,
       traceHash: ref.traceHash,
-      available: probes.some((p) => p.status === "available"),
-      tampered: probes.some((p) => p.status === "tampered"),
+      available,
+      tampered,
       probes,
       checkedAt: new Date().toISOString(),
     };
   }
 
-  private async probe(gateway: string, ref: { cid: string; traceHash: string }): Promise<GatewayProbeResult> {
+  /**
+   * Samples a batch of trace references and returns evidence for each. Order
+   * is preserved so callers can correlate results with their input list.
+   */
+  async sample(refs: Array<{ cid: string; traceHash: string }>): Promise<TraceAvailabilityEvidence[]> {
+    const out: TraceAvailabilityEvidence[] = [];
+    for (const ref of refs) {
+      out.push(await this.check(ref));
+    }
+    return out;
+  }
+  const sorted = [...entries].sort((a, b) => (a.cid < b.cid ? -1 : a.cid > b.cid ? 1 : 0));
+  const manifestHash = createHash("sha256").update(canonicalEntries(entries)).digest("hex");
+  return { version: 1, createdAt, entries: sorted, manifestHash };
+}
+
+  private async probe(gateway: string, cid: string, expectedHash: string): Promise<GatewayProbeResult> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      const res = await this.fetchImpl(gatewayUrl(gateway, ref.cid), { signal: controller.signal });
+      const res = await this.fetchImpl(gatewayUrl(gateway, cid), { signal: controller.signal });
       if (!res.ok) {
-        return { gateway, status: "missing", httpStatus: res.status, reason: `HTTP ${res.status}` };
+        return {
+          gateway,
+          status: "missing",
+          httpStatus: res.status,
+          reason: `gateway responded ${res.status}`,
+        };
       }
       const bytes = new Uint8Array(await res.arrayBuffer());
       const digestHex = createHash("sha256").update(bytes).digest("hex");
-      if (digestHex !== ref.traceHash.toLowerCase()) {
+      if (digestHex !== expectedHash) {
         return {
           gateway,
           status: "tampered",
           httpStatus: res.status,
-          reason: `served bytes hash to ${digestHex}, expected ${ref.traceHash}`,
+          reason: `served bytes hash to ${digestHex}, expected ${expectedHash}`,
         };
       }
       return { gateway, status: "available", httpStatus: res.status };
@@ -257,6 +306,57 @@ export class TraceAvailabilityChecker {
       clearTimeout(timer);
     }
   }
+  return problems;
+}
+
+/**
+ * Recovers trace content when a gateway is unavailable: first tries inline
+ * archive content, then falls back to the provided verifier. Returns a
+ * {@link TraceContentResult} so callers get the same verified/unavailable/
+ * hash-mismatch semantics as {@link resolveVerifiedTraceContent}.
+ */
+export async function recoverTraceContent(
+  entry: ArchiveManifestEntry,
+  verifier?: { fetch(cid: string, signal?: AbortSignal): Promise<Uint8Array> },
+  signal?: AbortSignal,
+): Promise<TraceContentResult> {
+  if (entry.contentBase64 !== undefined) {
+    const bytes = Buffer.from(entry.contentBase64, "base64");
+    const digestHex = createHash("sha256").update(bytes).digest("hex");
+    if (digestHex !== entry.traceHash.toLowerCase()) {
+      return {
+        status: "hash-mismatch",
+        cid: entry.cid,
+        traceHash: entry.traceHash,
+        reason: `archive content hashes to ${digestHex}, expected ${entry.traceHash}`,
+      };
+    }
+    return { status: "verified", cid: entry.cid, traceHash: entry.traceHash, bytes };
+  }
+  if (!verifier) {
+    return {
+      status: "unavailable",
+      cid: entry.cid,
+      traceHash: entry.traceHash,
+      reason: "no inline archive content and no verifier available",
+    };
+  }
+  return resolveVerifiedTraceContent(verifier, { cid: entry.cid, traceHash: entry.traceHash }, signal);
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Reports availability failures from a batch of evidence without mutating any
+ * registry data. Returns the subset of evidence that is not fully available
+ * (missing on all gateways or tampered on any gateway).
+ */
+export function reportAvailabilityFailures(
+  evidence: TraceAvailabilityEvidence[],
+): TraceAvailabilityEvidence[] {
+  return evidence.filter((e) => !e.available || e.tampered);
 }
 
 function errorText(err: unknown): string {

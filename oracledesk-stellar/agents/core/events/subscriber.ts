@@ -23,19 +23,20 @@
  * polling. Duplicate deliveries are tolerated because the persisted cursor
  * and the dispatcher's processed-id LRU deduplicate by ledger/event identity.
  *
- * Replayable indexer (#383): raw events are persisted keyed by
- * (network, ledger, transaction, event identity) so ingestion is idempotent
- * across duplicate delivery and process restart, and deterministic across
- * ordered replay and bounded backfill. Ledger gaps, malformed/unknown event
- * versions and checkpoint inconsistencies are detected and surfaced without
- * silently advancing the cursor.
+ * Trace linking (#390): indexed trace events carry metadata and a CID
+ * reference only. Content is never embedded or trusted from the event; it is
+ * resolved through an independent verifier, which reports `unavailable` and
+ * `hash-mismatch` as distinct states so operators can tell a missing blob
+ * from a tampered one.
  *
- * Schema migrations and checkpoint-safe backfill (#384): checkpoints carry a
- * schema version and are migrated forward on load; event batches are
- * committed together with the checkpoint atomically so an interruption can
- * never leave the cursor ahead of (or behind) the persisted events. Ledger
- * gaps, malformed/unknown event versions and checkpoint inconsistencies are
- * surfaced as typed errors without silently advancing the cursor.
+ * Ledger-gap detection and bounded backfill (#391): every poll compares the
+ * ledgers returned by RPC against the contiguous range expected from the
+ * checkpoint. Non-contiguous coverage is surfaced via `onGap` and recorded in
+ * `gaps`; the cursor is never advanced past an incomplete range. When a gap
+ * is detected the subscriber requests a bounded backfill from the configured
+ * checkpoint (`startLedger`/`lastLedger`). If RPC retention has already moved
+ * past the missing range, `onRetentionAlert` fires and the checkpoint is left
+ * untouched so operators can recover explicitly.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -206,6 +207,77 @@ export class MemoryCheckpointStore implements CheckpointStore {
  */
 export type LedgerSubscription = (onLedger: (ledger: number) => void) => () => void;
 
+/**
+ * Metadata carried by an indexed trace event. The event references content by
+ * CID only; the content itself is never embedded in the event or trusted from
+ * it.
+ */
+export interface TraceEventMetadata {
+  /** Content identifier of the trace payload, resolved via the verifier. */
+  cid: string;
+  /** Ledger the trace event was emitted in. */
+  ledger: number;
+  /** Stable event id (`<ledger>-<txIndex>-<opIndex>-<eventIndex>`). */
+  eventId: string;
+  /** Optional trace kind/version reported by the emitter. */
+  kind?: string;
+  version?: number;
+  /** Optional content hash the emitter claims; verified independently. */
+  contentHash?: string;
+}
+
+/**
+ * Independent verifier used to resolve trace content by CID. Implementations
+ * must fetch content out-of-band and verify it against the CID/hash; the
+ * indexer never trusts content supplied by the event itself.
+ */
+export interface TraceContentVerifier {
+  resolve(cid: string, expectedHash?: string): Promise<TraceContentResult>;
+}
+
+export type TraceContentResult =
+  | { status: "verified"; cid: string; content: unknown; hash: string }
+  | { status: "unavailable"; cid: string; reason: string }
+  | { status: "hash-mismatch"; cid: string; expectedHash: string; actualHash: string };
+
+/** A trace event linked to its independently verified content. */
+export interface LinkedTraceEvent {
+  metadata: TraceEventMetadata;
+  content: TraceContentResult;
+}
+
+/**
+ * Links a trace event's metadata/CID to content resolved by the independent
+ * verifier. `unavailable` and `hash-mismatch` are reported distinctly and are
+ * never collapsed into a verified result.
+ */
+export async function linkTraceEvent(
+  metadata: TraceEventMetadata,
+  verifier: TraceContentVerifier,
+): Promise<LinkedTraceEvent> {
+  let content: TraceContentResult;
+  try {
+    content = await verifier.resolve(metadata.cid, metadata.contentHash);
+  } catch (err) {
+    content = {
+      status: "unavailable",
+      cid: metadata.cid,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+  return { metadata, content };
+}
+
+/** A detected non-contiguous ledger range. */
+export interface LedgerGap {
+  /** First ledger missing from coverage. */
+  fromLedger: number;
+  /** Last ledger missing from coverage (inclusive). */
+  toLedger: number;
+  /** Whether RPC retention has already moved past this range. */
+  retentionBlocked: boolean;
+}
+
 export interface SubscriberOptions {
   rpc: EventsRpc;
   decoder: EventDecoder;
@@ -222,41 +294,21 @@ export interface SubscriberOptions {
   onBatch: (events: OracleDeskEvent[]) => Promise<void>;
   /** Called after a retention gap, before restarting at the tip. */
   onResync: (reason: string) => Promise<void>;
+  /** Called when a non-contiguous ledger range is detected. */
+  onGap?: (gap: LedgerGap) => Promise<void> | void;
+  /** Called when RPC retention prevents repairing a detected gap. */
+  onRetentionAlert?: (gap: LedgerGap) => Promise<void> | void;
   /** The dispatcher's processed ids, persisted with each checkpoint. */
   processedIds?: () => string[];
   /** Optional event-driven wakeup source; polling still runs as fallback. */
   subscribe?: LedgerSubscription;
+  /** Optional independent verifier for trace content referenced by events. */
+  traceVerifier?: TraceContentVerifier;
+  /** Optional sink for linked trace events (metadata + verified content). */
+  onTrace?: (linked: LinkedTraceEvent) => Promise<void>;
   log?: (event: string, fields?: Record<string, unknown>) => void;
 }
 
-export class RpcFilterError extends Error {}
+export class RpcFilte
 
-/** Throws if `filters` exceed what Soroban RPC accepts. */
-export function checkFilters(filters: rpc.Api.EventFilter[]): void {
-  if (filters.length === 0) throw new RpcFilterError("at least one event filter is required");
-  if (filters.length > RPC_LIMITS.filters) throw new RpcFilterError(`at most ${RPC_LIMITS.filters} filters per request, got ${filters.length}`);
-  for (const [i, f] of filters.entries()) {
-    if ((f.contractIds?.length ?? 0) > RPC_LIMITS.contractIds) {
-      throw new RpcFilterError(`filter ${i}: at most ${RPC_LIMITS.contractIds} contract ids, got ${f.contractIds!.length}`);
-    }
-    if ((f.topics?.length ?? 0) > RPC_LIMITS.topicFilters) {
-      throw new RpcFilterError(`filter ${i}: at most ${RPC_LIMITS.topicFilters} topic filters, got ${f.topics!.length}`);
-    }
-    for (const t of f.topics ?? []) {
-      if (t.length === 0 || t.length > RPC_LIMITS.topicSegments) {
-        throw new RpcFilterError(`filter ${i}: a topic filter needs 1-${RPC_LIMITS.topicSegments} segments, got ${t.length}`);
-      }
-    }
-  }
-}
-
-/** True when an RPC error means the requested ledger or cursor is outside retention. */
-export function isRetentionError(err: unknown): boolean {
-  const message = typeof err === "object" && err && "message" in err ? String((err as { message: unknown }).message) : String(err);
-  return /oldest ledger|out of (?:the )?(?:retention|range)|ledger range|before the oldest|cursor .*(?:too old|not found|invalid)/i.test(message);
-}
-
-/**
- * Stable Soroban event id: `<l
-
-/* … truncated 6184 chars — edit only what you need near the top … */
+/* … truncated 2671 chars — edit only what you need near the top … */

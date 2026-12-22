@@ -28,6 +28,16 @@
  * (`DEFAULT_VERIFIED_TRACE_TTL_MS`, 5 minutes) and are invalidated eagerly when
  * the committed hash no longer matches the verified trace or when the registry
  * state (address/version or verification status) changes.
+ *
+ * Idempotent trace publication
+ * ----------------------------
+ * `deriveTraceIdempotencyKey` derives a stable key from the canonical trace
+ * intent (network, registry, trace ID, committed hash and payload digest) so a
+ * producer that crashes after publication but before local acknowledgement can
+ * reconcile the previous result instead of publishing a duplicate decision.
+ * `TracePublicationJournal` persists that key before submission and records
+ * the outcome; `reconcileTracePublication` resolves uncertain outcomes against
+ * the registry without re-publishing.
  */
 
 import { createHash } from "node:crypto";
@@ -145,6 +155,165 @@ export function verifiedTraceCacheKey(key: VerifiedTraceKey): string {
   return parts.map((p) => `${Buffer.byteLength(p, "utf8")}:${p}`).join("|");
 }
 
+/**
+ * Canonical trace intent used to derive an idempotency key. Two submissions
+ * with the same intent are the same publication and must not produce duplicate
+ * decisions.
+ */
+export interface TraceIntent extends VerifiedTraceKey {
+  /** Digest of the canonical trace payload (hex or base64 string). */
+  payloadDigest: string;
+}
+
+/**
+ * Derive a stable idempotency key from the canonical trace intent. The key is
+ * a SHA-256 over the length-prefixed intent fields, so it is deterministic
+ * across process restarts and independent of submission order.
+ */
+export function deriveTraceIdempotencyKey(intent: TraceIntent): string {
+  const parts = [
+    intent.networkPassphrase,
+    intent.registry,
+    intent.traceId,
+    intent.committedHash,
+    intent.payloadDigest,
+  ];
+  const hash = createHash("sha256");
+  for (const part of parts) {
+    hash.update(`${Buffer.byteLength(part, "utf8")}:${part}|`);
+  }
+  return hash.digest("hex");
+}
+
+export type TracePublicationStatus = "pending" | "published" | "uncertain" | "reconciled";
+
+export interface TracePublicationRecord {
+  idempotencyKey: string;
+  intent: TraceIntent;
+  status: TracePublicationStatus;
+  /** Registry transaction hash once known. */
+  txHash?: string;
+  updatedAt: number;
+}
+
+/** Minimal persistence surface so the journal can be backed by any store. */
+export interface TracePublicationStore {
+  get(idempotencyKey: string): TracePublicationRecord | undefined;
+  put(record: TracePublicationRecord): void;
+}
+
+/** In-memory store; callers may supply a durable implementation. */
+export class InMemoryTracePublicationStore implements TracePublicationStore {
+  private readonly records = new Map<string, TracePublicationRecord>();
+
+  get(idempotencyKey: string): TracePublicationRecord | undefined {
+    return this.records.get(idempotencyKey);
+  }
+
+  put(record: TracePublicationRecord): void {
+    this.records.set(record.idempotencyKey, record);
+  }
+}
+
+/**
+ * Journal that persists the idempotency key before submission and records the
+ * outcome afterwards. A `pending` or `uncertain` record means a previous
+ * attempt may have reached the registry and must be reconciled rather than
+ * re-published.
+ */
+export class TracePublicationJournal {
+  private readonly store: TracePublicationStore;
+  private readonly now: () => number;
+
+  constructor(store: TracePublicationStore = new InMemoryTracePublicationStore(), now: () => number = Date.now) {
+    this.store = store;
+    this.now = now;
+  }
+
+  /** Persist the intent before submission. Returns the existing record if the
+   * same intent was already journaled, so callers can reconcile instead of
+   * publishing a duplicate. */
+  begin(intent: TraceIntent): TracePublicationRecord {
+    const idempotencyKey = deriveTraceIdempotencyKey(intent);
+    const existing = this.store.get(idempotencyKey);
+    if (existing) return existing;
+    const record: TracePublicationRecord = {
+      idempotencyKey,
+      intent,
+      status: "pending",
+      updatedAt: this.now(),
+    };
+    this.store.put(record);
+    return record;
+  }
+
+  markPublished(idempotencyKey: string, txHash: string): TracePublicationRecord {
+    return this.update(idempotencyKey, { status: "published", txHash });
+  }
+
+  markUncertain(idempotencyKey: string): TracePublicationRecord {
+    return this.update(idempotencyKey, { status: "uncertain" });
+  }
+
+  markReconciled(idempotencyKey: string, txHash?: string): TracePublicationRecord {
+    return this.update(idempotencyKey, { status: "reconciled", txHash });
+  }
+
+  get(idempotencyKey: string): TracePublicationRecord | undefined {
+    return this.store.get(idempotencyKey);
+  }
+
+  private update(
+    idempotencyKey: string,
+    patch: Partial<Pick<TracePublicationRecord, "status" | "txHash">>,
+  ): TracePublicationRecord {
+    const existing = this.store.get(idempotencyKey);
+    if (!existing) {
+      throw new Error(`unknown trace publication key: ${idempotencyKey}`);
+    }
+    const record: TracePublicationRecord = {
+      ...existing,
+      ...patch,
+      updatedAt: this.now(),
+    };
+    this.store.put(record);
+    return record;
+  }
+}
+
+/** Registry lookup used to reconcile an uncertain publication. */
+export interface TraceRegistryLookup {
+  /** Returns the committed hash the registry holds for the trace, if any. */
+  getCommittedHash(intent: TraceIntent): Promise<string | undefined>;
+}
+
+export type ReconcileOutcome =
+  | { action: "publish"; record: TracePublicationRecord }
+  | { action: "reconciled"; record: TracePublicationRecord }
+  | { action: "already-published"; record: TracePublicationRecord };
+
+/**
+ * Reconcile a journaled publication against registry state. If the registry
+ * already holds the committed hash for this intent, the record is marked
+ * reconciled and no duplicate decision is published. Otherwise the caller is
+ * told to publish.
+ */
+export async function reconcileTracePublication(
+  journal: TracePublicationJournal,
+  intent: TraceIntent,
+  registry: TraceRegistryLookup,
+): Promise<ReconcileOutcome> {
+  const record = journal.begin(intent);
+  if (record.status === "published" || record.status === "reconciled") {
+    return { action: "already-published", record };
+  }
+  const committed = await registry.getCommittedHash(intent);
+  if (committed !== undefined && committed === intent.committedHash) {
+    return { action: "reconciled", record: journal.markReconciled(record.idempotencyKey, record.txHash) };
+  }
+  return { action: "publish", record };
+}
+
 interface CacheEntry<T> {
   value: T;
   committedHash: string;
@@ -212,23 +381,11 @@ export class VerifiedTraceCache<T = unknown> {
     return entry.value;
   }
 
-  /** Drop a single entry (e.g. on an observed hash mismatch). */
-  invalidate(key: VerifiedTraceKey): void {
+  delete(key: VerifiedTraceKey): void {
     this.entries.delete(verifiedTraceCacheKey(key));
-  }
-
-  /** Drop every entry bound to a registry address (e.g. on registry upgrade). */
-  invalidateRegistry(registryAddress: string): void {
-    for (const [cacheKey, entry] of this.entries) {
-      if (entry.registry.address === registryAddress) this.entries.delete(cacheKey);
-    }
   }
 
   clear(): void {
     this.entries.clear();
-  }
-
-  get size(): number {
-    return this.entries.size;
   }
 }

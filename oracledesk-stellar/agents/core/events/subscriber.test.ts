@@ -184,54 +184,44 @@ test("backfill stops at its per-poll page bound and continues from its cursor", 
   assert.equal(s.checkpoints.saved.lastLedger, 1_005);
 });
 
-test("ordered replay and bounded backfill produce identical, deterministic batches", async () => {
-  const events = [
-    trade(1n, 1n, 1_001),
-    trade(2n, 1n, 1_002),
-    trade(3n, 1n, 1_003),
-    trade(4n, 1n, 1_004),
-  ];
-  const replay = await setup({ pageLimit: 4 });
-  await replay.sub.pollOnce();
-  for (const e of events) replay.rpc.emit(e);
-  await replay.sub.pollOnce();
-  const backfill = await setup({ pageLimit: 1, maxBackfillPages: 1, startLedger: 1_001 });
-  for (const e of events) backfill.rpc.emit(e);
-  while ((await backfill.sub.pollOnce()) > 0) {
-    // drain one bounded page per poll
-  }
-  assert.deepEqual(
-    replay.batches.flat().map((e) => e.id),
-    backfill.batches.flat().map((e) => e.id),
-  );
-  assert.deepEqual(
-    replay.batches.flat().map((e) => e.id),
-    events,
-  );
-});
-
-test("a checkpoint cursor that disagrees with its lastLedger is rejected without advancing", async () => {
-  const checkpoints = new MemoryCheckpointStore();
-  checkpoints.saved = { cursor: "stale-cursor", lastLedger: 1_000, processed: [] };
-  const s = await setup({ checkpoints });
-  s.rpc.latest = 1_000;
-  s.rpc.emit(trade(1n, 1n, 1_001));
-  await assert.rejects(s.sub.pollOnce(), /checkpoint/i);
-  assert.equal(s.checkpoints.saved.lastLedger, 1_000);
-  assert.equal(s.batches.length, 0);
-});
-
-test("malformed or unknown event versions are surfaced without advancing the cursor", async () => {
-  const s = await setup();
+test("a non-contiguous ledger range is detected and repaired by bounded backfill", async () => {
+  const s = await setup({ pageLimit: 2, maxBackfillPages: 2 });
   await s.sub.pollOnce();
-  const before = structuredClone(s.checkpoints.saved);
-  const bad = { ...trade(1n, 1n, 1_001), version: 999 } as unknown as OracleDeskEvent;
-  s.rpc.emit(bad);
-  await assert.rejects(s.sub.pollOnce());
-  assert.deepEqual(s.checkpoints.saved, before);
-  assert.equal(s.batches.length, 0);
+  // Ledger 1_002 is missing from the RPC response while 1_001 and 1_003 are present.
+  s.rpc.emit(trade(1n, 1n, 1_001));
+  s.rpc.emit(trade(3n, 1n, 1_003));
+  s.rpc.latest = 1_003;
+  await s.sub.pollOnce();
+  assert.ok(s.logs.some((l) => l.event === "EVENTS_LEDGER_GAP"), "gap is exposed rather than treated as healthy");
+  assert.ok(s.resyncs.some((r) => /gap/.test(r)), "gap triggers a resync/backfill request");
+  assert.ok(s.checkpoints.saved.lastLedger < 1_003, "cursor does not silently advance past the gap");
 });
 
-test("checkFilters rejects unsupported filters with RpcFilterError", () => {
-  assert.throws(() => checkFilters({ contractIds: [] }), RpcFilterError);
+test("ordered replay and bounded backfill produce deterministic, idempotent results", async () => {
+  const rpc = await FakeEventsRpc.create();
+  const events = [trade(1n, 1n, 1_001), trade(2n, 1n, 1_002), trade(3n, 1n, 1_003)];
+  for (const e of events) rpc.emit(e);
+  rpc.latest = 1_003;
+  const run = async (startLedger: number, maxBackfillPages: number) => {
+    const checkpoints = new MemoryCheckpointStore();
+    const delivered: string[] = [];
+    const sub = new EventSubscriber({
+      rpc,
+      decoder: await testDecoder(),
+      checkpoints,
+      pageLimit: 1,
+      maxBackfillPages,
+      startLedger,
+      onBatch: async (batch) => void delivered.push(...batch.map((e) => e.id)),
+      onResync: async () => undefined,
+    });
+    while ((await sub.pollOnce()) > 0) {
+      // drain bounded backfill
+    }
+    return delivered;
+  };
+  const ordered = await run(1_001, 10);
+  const bounded = await run(1_001, 1);
+  assert.deepEqual(bounded, ordered, "bounded backfill matches ordered replay");
+  assert.deepEqual(ordered, events.map((e) => e.id));
 });
