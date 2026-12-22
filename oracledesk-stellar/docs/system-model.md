@@ -123,7 +123,7 @@ deterministic.
 | `guardian_fallback.json` | signer | quorum missed → `guardian_override` → `finalize_signers` | `Finalized`, `resolved_yes` |
 
 The decoder (`decode_resolution_events` in `tests/system_model.rs`) folds the
-event list into a final state and enforces two invariants:
+event list into a final state and enforces three invariants:
 
 - **Missing events**: a finalize/void event without the prerequisite
   attestations, price update, or guardian override is rejected with a
@@ -131,11 +131,55 @@ event list into a final state and enforces two invariants:
 - **Out-of-order events**: an event whose `time` precedes the previous event's
   `time`, or a finalize that arrives before its prerequisites, is rejected with
   an `OutOfOrder` error.
+- **No partial state on rejection**: a rejected transition leaves the decoder's
+  accumulated state exactly as it was before the offending event. A duplicate
+  submission (for example a second `finalize_signers` after `Finalized`, or a
+  repeated attestation from the same signer) and a competing transition (for
+  example `void_market` after a finalize, or a price finalize after a signer
+  finalize) are both rejected without mutating the resolver state, the market
+  status, or any recorded outcome. The decoder checks this by snapshotting the
+  state before each event and asserting equality after a rejection.
 
 The test `resolution_fixtures_replay` asserts that the decoder's final state
 equals `expected_final_state` and that the model, replayed over the same
-events, agrees. Negative cases (a fixture with a dropped prerequisite and one
-with swapped timestamps) assert the decoder flags them.
+events, agrees. Negative cases (a fixture with a dropped prerequisite, one
+with swapped timestamps, a duplicate finalize, and a competing transition)
+assert the decoder flags them and that the pre-rejection state is unchanged.
+
+### Boundaries exercised
+
+The fixtures are chosen to pin the resolution boundaries that matter to event
+consumers:
+
+- **Close-time**: events stamped before `close_time` are rejected; the
+  `price_feed` and `signer_quorum` fixtures include a pre-close probe that
+  must not advance state.
+- **Oracle freshness/availability**: `price_feed` covers a fresh in-band feed;
+  the stale-feed and unavailable-feed probes are rejected and leave the
+  resolver in `SignersPending`.
+- **Authorization**: attestations from an unregistered signer, and a
+  `guardian_override` from a non-guardian, are rejected with no state change.
+- **Duplicate submission**: repeated attestations from the same signer and a
+  second finalize are rejected without changing the quorum count or state.
+- **Competing transitions**: a void racing a finalize, and a price finalize
+  racing a signer finalize, resolve to the first accepted transition only.
+
+### Spec and event-version implications
+
+- The fixtures are derived from the existing emitted event set; no new event
+  kinds are introduced and no deployed contract interface changes.
+- The decoder is test-only and lives in `tests/system_model.rs`; it is not
+  linked into any contract or shipped artifact.
+- Because events are matched by `kind` and sanitized identifiers, a future
+  event-version bump that renames or reorders fields must update the decoder
+  and the fixtures together. The `schema_version` field on each fixture is the
+  guard: a fixture with an unrecognized version is rejected rather than
+  silently decoded.
+- The resolution spec (quorum size, guardian identity, price band) is pinned
+  per fixture in `expected_final_state`; changing the spec requires
+  regenerating the affected fixtures from a real run rather than editing the
+  expectations by hand.
+=======
 
 ### Compatibility guarantees
 

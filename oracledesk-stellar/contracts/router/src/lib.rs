@@ -86,10 +86,10 @@ pub enum Error {
     InvalidTrace = 4,
     /// The router was asked to reveal a rule variant it does not support.
     UnsupportedRule = 5,
-    /// The batch operation exceeded the maximum allowed operations.
-    BatchLimitExceeded = 6,
-    /// A trade input parameter is invalid (e.g. zero or negative collateral).
-    InvalidTradeInput = 7,
+    /// A downstream contract rejected the call (e.g. slippage/deadline on a
+    /// trade, or a resolver/market-core validation failure). The whole
+    /// invocation is rolled back, so no partial state is left behind.
+    DownstreamFailure = 6,
 }
 
 #[contractevent]
@@ -108,6 +108,17 @@ pub struct BoughtAndPublishedTrace {
     pub market_id: u64,
     pub trader: Address,
     pub trace_id: u64,
+}
+
+/// Emitted once per successfully executed batch action, in submission order,
+/// after the action's own event. Carries the action index so callers can
+/// correlate outcomes with events deterministically.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchActionExecuted {
+    #[topic]
+    pub index: u32,
+    pub result_id: u64,
 }
 
 /// The address book the router calls into. Without it, every entrypoint would
@@ -214,6 +225,10 @@ impl Router {
         let cfg = Self::load_config(&env)?;
         Self::verify_envelope(&env, &cfg, &spec_v2)?;
         Self::validate_rule(&spec_v2.rule)?;
+        // Anchor the reveal to the market creator's signature at the root so
+        // the resolver's own `require_auth` is satisfied by the same tree.
+        let creator = MarketCoreClient::new(&env, &cfg.market_core).get_market(&market_id).creator;
+        creator.require_auth();
         ResolverClient::new(&env, &cfg.resolver).register_spec_v2(&market_id, &spec_v2);
         Ok(())
     }
@@ -257,22 +272,29 @@ impl Router {
         // tree, which needs the trader's signature anchored at the root.
         trader.require_auth();
 
-        let shares = MarketCoreClient::new(&env, &cfg.market_core).buy(
+        // Deterministic order: buy first, then publish the trace. If the buy
+        // fails (slippage, deadline, insufficient balance, closed market) the
+        // whole invocation reverts and no trace is published; if the trace
+        // publish fails the buy is rolled back with it. Either way no partial
+        // state survives.
+        let shares = MarketCoreClient::new(&env, &cfg.market_core).try_buy(
             &trader,
             &market_id,
             &outcome,
             &collateral_in,
             &min_shares_out,
-        );
+        )
+        .map_err(|_| Error::DownstreamFailure)?
+        .map_err(|_| Error::DownstreamFailure)?;
         debug_assert!(shares >= 0);
 
-        let trace_id = RegistryClient::new(&env, &registry).publish_trace(
-            &trader,
-            &market_id,
-            &action,
-            &trace_hash,
-            &ipfs_cid,
-        );
+        let trace_id = RegistryClient::new(&env, &registry)
+            .try_publish_trace(&trader, &market_id, &action, &trace_hash, &ipfs_cid)
+            .map_err(|_| Error::DownstreamFailure)?
+            .map_err(|_| Error::DownstreamFailure)?;
+
+        // Event is emitted only after every downstream call succeeded, so a
+        // rolled-back invocation never publishes a misleading event.
         BoughtAndPublishedTrace {
             market_id,
             trader,
@@ -282,81 +304,119 @@ impl Router {
         Ok(trace_id)
     }
 
-    /// Buys `outcome` shares through market-core and publishes a reasoning
-    /// trace for each trade in a single atomic transaction. The batch is
-    /// bounded by [`MAX_BATCH_TRADE_OPS`]; the first invalid input or failed
-    /// trade returns a deterministic error and the entire transaction rolls
-    /// back.
+    /// Executes up to [`MAX_BATCH_OPS`] compound actions in one transaction.
     ///
-    /// All inputs are validated before any external call so that invalid
-    /// parameters are rejected without consuming downstream resources.
-    #[allow(clippy::too_many_arguments)]
-    pub fn batch_buy_and_publish_trace(
-        env: Env,
-        trader: Address,
-        market_id: u64,
-        outcome: Outcome,
-        collateral_in: Vec<i128>,
-        min_shares_out: Vec<i128>,
-        action: String,
-        trace_hash: BytesN<32>,
-        ipfs_cid: String,
-    ) -> Result<Vec<u64>, Error> {
-        let n = collateral_in.len(&env) as u32;
-        if n == 0 || n > MAX_BATCH_TRADE_OPS {
-            return Err(Error::BatchLimitExceeded);
-        }
-        if min_shares_out.len(&env) as u32 != n {
-            return Err(Error::BatchLimitExceeded);
-        }
-        // Validate all trade inputs before any external call.
-        for i in 0..n {
-            if collateral_in.get(&env, i).unwrap() < MIN_COLLATERAL_IN {
-                return Err(Error::InvalidTradeInput);
-            }
-            if min_shares_out.get(&env, i).unwrap() < 0 {
-                return Err(Error::InvalidTradeInput);
-            }
-        }
-        if action.is_empty() || ipfs_cid.is_empty() {
-            return Err(Error::InvalidTrace);
+    /// Validation is performed for **every** action before any external call
+    /// is made: batch size, action support, envelope/domain, rule validity,
+    /// trace content, registry configuration, and root authorization for each
+    /// distinct signer. If any check fails the whole invocation returns the
+    /// mapped error and no downstream call happens.
+    ///
+    /// Execution is atomic: if a downstream call fails, the transaction
+    /// reverts and all earlier subcalls are rolled back. There is no partial
+    /// application and no skipping of actions. On success, events are emitted
+    /// in submission order (each action's own event followed by its
+    /// [`BatchActionExecuted`] marker).
+    pub fn execute_batch(env: Env, actions: soroban_sdk::Vec<BatchAction>) -> Result<BatchResult, Error> {
+        let len = actions.len();
+        if len == 0 || len > MAX_BATCH_OPS {
+            return Err(Error::InvalidBatchSize);
         }
         let cfg = Self::load_config(&env)?;
-        let registry = cfg
-            .reasoning_registry
-            .clone()
-            .ok_or(Error::NotInitialized)?;
 
-        trader.require_auth();
-
-        let mut trace_ids = Vec::new(&env);
-        for i in 0..n {
-            let shares = MarketCoreClient::new(&env, &cfg.market_core).buy(
-                &trader,
-                &market_id,
-                &outcome,
-                &collateral_in.get(&env, i).unwrap(),
-                &min_shares_out.get(&env, i).unwrap(),
-            );
-            debug_assert!(shares >= 0);
-
-            let trace_id = RegistryClient::new(&env, &registry).publish_trace(
-                &trader,
-                &market_id,
-                &action,
-                &trace_hash,
-                &ipfs_cid,
-            );
-            trace_ids.push(&env, trace_id);
+        // Pass 1: validate every action's inputs and authorization up front.
+        for i in 0..len {
+            let action = actions.get(i).unwrap();
+            match &action {
+                BatchAction::CreateAndReveal {
+                    creator,
+                    spec_v2,
+                    ..
+                } => {
+                    Self::verify_envelope(&env, &cfg, spec_v2)?;
+                    Self::validate_rule(&spec_v2.rule)?;
+                    creator.require_auth();
+                }
+                BatchAction::BuyAndPublishTrace {
+                    trader,
+                    action: trace_action,
+                    ipfs_cid,
+                    ..
+                } => {
+                    if trace_action.is_empty() || ipfs_cid.is_empty() {
+                        return Err(Error::InvalidTrace);
+                    }
+                    if cfg.reasoning_registry.is_none() {
+                        return Err(Error::NotInitialized);
+                    }
+                    trader.require_auth();
+                }
+            }
         }
 
-        BoughtAndPublishedTrace {
-            market_id,
-            trader,
-            trace_id: *trace_ids.last(&env).unwrap(),
+        // Pass 2: execute in submission order. Any failure aborts the whole
+        // invocation, rolling back earlier subcalls atomically.
+        let mut outcomes = soroban_sdk::Vec::new(&env);
+        for i in 0..len {
+            let action = actions.get(i).unwrap();
+            let result_id = match action {
+                BatchAction::CreateAndReveal {
+                    creator,
+                    question_hash,
+                    meta_uri,
+                    category,
+                    close_time,
+                    seed_amount,
+                    initial_yes_bps,
+                    spec_v2,
+                } => Self::create_and_reveal(
+                    &env,
+                    creator,
+                    question_hash,
+                    meta_uri,
+                    category,
+                    close_time,
+                    seed_amount,
+                    initial_yes_bps,
+                    &spec_v2,
+                )?,
+                BatchAction::BuyAndPublishTrace {
+                    trader,
+                    market_id,
+                    outcome,
+                    collateral_in,
+                    min_shares_out,
+                    action: trace_action,
+                    trace_hash,
+                    ipfs_cid,
+                } => Self::buy_and_publish_trace(
+                    &env,
+                    trader,
+                    market_id,
+                    outcome,
+                    collateral_in,
+                    min_shares_out,
+                    trace_action,
+                    trace_hash,
+                    ipfs_cid,
+                )?,
+            };
+            BatchActionExecuted {
+                index: i,
+                result_id,
+            }
+            .publish(&env);
+            outcomes.push_back(BatchActionOutcome {
+                index: i,
+                result: Ok(result_id),
+            });
         }
-        .publish(&env);
-        Ok(trace_ids)
+
+        Ok(BatchResult {
+            outcomes,
+            failed_index: None,
+            error: None,
+        })
     }
 
     // ----- views ----------------------------------------------------------
@@ -395,19 +455,30 @@ impl Router {
         // a caller-supplied hash) is what makes the reveal authoritative.
         let resolution_hash = spec_v2_hash(env, spec_v2);
 
-        let market_id = MarketCoreClient::new(env, &cfg.market_core).create_market(
-            &creator,
-            &question_hash,
-            &resolution_hash,
-            &meta_uri,
-            &category,
-            &close_time,
-            &seed_amount,
-            &initial_yes_bps,
-        );
+        // Deterministic order: create the market, then reveal the spec. Any
+        // downstream failure (invalid seed, closed close_time, resolver
+        // rejection) maps to `DownstreamFailure` and rolls back the earlier
+        // subcall, so a market is never left without its matching reveal.
+        let market_id = MarketCoreClient::new(env, &cfg.market_core)
+            .try_create_market(
+                &creator,
+                &question_hash,
+                &resolution_hash,
+                &meta_uri,
+                &category,
+                &close_time,
+                &seed_amount,
+                &initial_yes_bps,
+            )
+            .map_err(|_| Error::DownstreamFailure)?
+            .map_err(|_| Error::DownstreamFailure)?;
 
-        ResolverClient::new(env, &cfg.resolver).register_spec_v2(&market_id, spec_v2);
+        ResolverClient::new(env, &cfg.resolver)
+            .try_register_spec_v2(&market_id, spec_v2)
+            .map_err(|_| Error::DownstreamFailure)?
+            .map_err(|_| Error::DownstreamFailure)?;
 
+        // Event is emitted only after both subcalls succeeded.
         MarketCreatedAndRevealed {
             market_id,
             creator,

@@ -71,6 +71,24 @@ export interface DispatcherOptions {
   log?: (event: string, fields?: Record<string, unknown>) => void;
 }
 
+/**
+ * A read model derived from canonical events (#389).
+ *
+ * Implementations must be idempotent per source event id so that duplicate
+ * delivery, process restarts, and full rebuilds converge on the same state as
+ * incremental updates. `reset` clears derived state so a full rebuild can
+ * replay canonical events from the beginning.
+ */
+export interface ReadModel {
+  name: string;
+  /** Kinds this model consumes; the dispatcher skips the rest. */
+  kinds: EventKind[];
+  /** Apply one canonical event. Must be idempotent on `event.id`. */
+  apply(event: OracleDeskEvent): Promise<void>;
+  /** Drop all derived state so a full rebuild can replay from scratch. */
+  reset(): Promise<void>;
+}
+
 function json(value: unknown): string {
   return JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
 }
@@ -108,6 +126,25 @@ export class Dispatcher {
       }
     });
     await Promise.all(workers);
+  }
+
+  /**
+   * Rebuilds read models from canonical events (#389).
+   *
+   * Resets each model, then replays the supplied canonical events in order
+   * through the same delivery path as incremental updates, so a full rebuild
+   * produces the same state as incremental ingestion. The processed-id LRU is
+   * cleared first so replay is not suppressed by prior incremental delivery.
+   */
+  async rebuild(models: ReadModel[], canonicalEvents: OracleDeskEvent[]): Promise<void> {
+    for (const m of models) await m.reset();
+    const handlers: EventHandler[] = models.map((m) => ({
+      name: m.name,
+      kinds: m.kinds,
+      handle: (e) => m.apply(e),
+    }));
+    const replay = new Dispatcher({ ...this.o, handlers, lru: new ProcessedLru() });
+    await replay.dispatch(canonicalEvents);
   }
 
   private async deliver(e: OracleDeskEvent): Promise<void> {

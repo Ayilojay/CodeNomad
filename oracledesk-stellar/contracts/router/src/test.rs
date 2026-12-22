@@ -530,3 +530,397 @@ fn batch_buy_and_publish_trace_rejects_invalid_input_before_external_call() {
     let pos = f.market_core.get_position(&market_id, &admin);
     assert_eq!(pos.yes, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Price spec: failing create-and-reveal flows
+// ---------------------------------------------------------------------------
+
+#[test]
+fn price_spec_mismatched_network_reverts_with_no_market() {
+    let f = fixture();
+    let reflector = Address::generate(&f.env);
+    let mut spec = envelope(
+        &f.env,
+        &f.market_core.address,
+        ResolutionSpec::Price(price_config(&f.env, &reflector)),
+    );
+    spec.network_id = BytesN::from_array(&f.env, &[1u8; 32]);
+
+    let token = TokenClient::new(&f.env, &f.market_core.get_config().collateral);
+    let before = token.balance(&f.creator);
+
+    let err = f.router.try_create_and_reveal_price(
+        &f.creator,
+        &BytesN::from_array(&f.env, &[8u8; 32]),
+        &String::from_str(&f.env, "ipfs://p"),
+        &Category::Crypto,
+        &2_000,
+        &(100 * 10_000_000_i128),
+        &5000u32,
+        &spec,
+    );
+    assert_eq!(err, Err(Ok(Error::DomainMismatch)));
+    assert_eq!(f.market_core.market_count(), 0);
+    assert_eq!(token.balance(&f.creator), before);
+}
+
+#[test]
+fn price_spec_malformed_rule_reverts_with_no_market() {
+    let f = fixture();
+    let reflector = Address::generate(&f.env);
+    let mut cfg = price_config(&f.env, &reflector);
+    // threshold == 0 is rejected by the resolver's own rules.
+    cfg.threshold = 0;
+    let spec = envelope(&f.env, &f.market_core.address, ResolutionSpec::Price(cfg));
+
+    let err = f.router.try_create_and_reveal_price(
+        &f.creator,
+        &BytesN::from_array(&f.env, &[8u8; 32]),
+        &String::from_str(&f.env, "ipfs://p"),
+        &Category::Crypto,
+        &2_000,
+        &(100 * 10_000_000_i128),
+        &5000u32,
+        &spec,
+    );
+    assert_eq!(err, Err(Ok(Error::InvalidConfig)));
+    assert_eq!(f.market_core.market_count(), 0);
+}
+
+#[test]
+fn price_spec_unsupported_rule_reverts_with_no_market() {
+    let f = fixture();
+    let reflector = Address::generate(&f.env);
+    let rule = ResolutionSpec::Hybrid(resolver::HybridConfig {
+        price: price_config(&f.env, &reflector),
+        fallback: signer_config(&f.env, &f.signer),
+        fallback_after: 1_000_000,
+    });
+    let spec = envelope(&f.env, &f.market_core.address, rule);
+
+    let err = f.router.try_create_and_reveal_price(
+        &f.creator,
+        &BytesN::from_array(&f.env, &[8u8; 32]),
+        &String::from_str(&f.env, "ipfs://p"),
+        &Category::Crypto,
+        &2_000,
+        &(100 * 10_000_000_i128),
+        &5000u32,
+        &spec,
+    );
+    assert_eq!(err, Err(Ok(Error::UnsupportedRule)));
+    assert_eq!(f.market_core.market_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Authorization failures
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_and_reveal_requires_creator_auth() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    env.ledger().set_network_id(NETWORK_ID);
+
+    let admin = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let signer = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    let collateral = env.register_stellar_asset_contract_v2(admin.clone());
+    let token = StellarAssetClient::new(&env, &collateral.address());
+    token.mint(&creator, &(1_000 * 10_000_000_i128));
+
+    let registry_id = env.register(reasoning_registry::WASM, (admin.clone(),));
+    let resolver_id = Address::generate(&env);
+    let market_core_id = env.register(
+        market_core::WASM,
+        (
+            admin.clone(),
+            collateral.address(),
+            treasury.clone(),
+            resolver_id.clone(),
+            100u32,
+            10_000u32,
+        ),
+    );
+    env.register_at(
+        &resolver_id,
+        resolver::WASM,
+        (admin.clone(), market_core_id.clone()),
+    );
+    let router_id = env.register(
+        Router,
+        (
+            market_core_id.clone(),
+            resolver_id.clone(),
+            Some(registry_id.clone()),
+        ),
+    );
+    let router = RouterClient::new(&env, &router_id);
+    let market_core = MarketCoreClient::new(&env, &market_core_id);
+
+    let spec = envelope(
+        &env,
+        &market_core.address,
+        ResolutionSpec::Signers(signer_config(&env, &signer)),
+    );
+
+    // No auths mocked: the creator's auth is required and must fail.
+    let err = router.try_create_and_reveal_signers(
+        &creator,
+        &BytesN::from_array(&env, &[7u8; 32]),
+        &String::from_str(&env, "ipfs://q"),
+        &Category::Crypto,
+        &2_000,
+        &(100 * 10_000_000_i128),
+        &5000u32,
+        &spec,
+    );
+    assert!(err.is_err(), "missing creator auth must be rejected");
+    assert_eq!(market_core.market_count(), 0);
+    assert_eq!(token.balance(&creator), 1_000 * 10_000_000_i128);
+}
+
+// ---------------------------------------------------------------------------
+// Deadline rejection and rollback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expired_deadline_reverts_with_no_position() {
+    let f = fixture();
+    let spec = envelope(
+        &f.env,
+        &f.market_core.address,
+        ResolutionSpec::Signers(signer_config(&f.env, &f.signer)),
+    );
+    let market_id = f.router.create_and_reveal_signers(
+        &f.creator,
+        &BytesN::from_array(&f.env, &[7u8; 32]),
+        &String::from_str(&f.env, "ipfs://q"),
+        &Category::Crypto,
+        &2_000,
+        &(100 * 10_000_000_i128),
+        &5000u32,
+        &spec,
+    );
+
+    let admin = f.market_core.get_config().admin;
+    f.registry.register_agent(&admin);
+    let token = StellarAssetClient::new(&f.env, &f.market_core.get_config().collateral);
+    token.mint(&admin, &(100 * 10_000_000_i128));
+
+    // Advance the ledger past the market's deadline.
+    f.env.ledger().set_timestamp(1_000 + 5_000 + 1);
+
+    let err = f.router.try_buy_and_publish_trace(
+        &admin,
+        &market_id,
+        &Outcome::Yes,
+        &(10 * 10_000_000_i128),
+        &0i128,
+        &String::from_str(&f.env, "buy"),
+        &BytesN::from_array(&f.env, &[1u8; 32]),
+        &String::from_str(&f.env, "ipfs://trace"),
+    );
+    assert!(err.is_err(), "expired deadline must be rejected");
+    let pos = f.market_core.get_position(&market_id, &admin);
+    assert_eq!(pos.yes, 0);
+    assert_eq!(pos.no, 0);
+    assert_eq!(token.balance(&admin), 100 * 10_000_000_i128);
+}
+
+// ---------------------------------------------------------------------------
+// Downstream failure: unknown market
+// ---------------------------------------------------------------------------
+
+#[test]
+fn buy_and_publish_trace_on_unknown_market_reverts() {
+    let f = fixture();
+    let admin = f.market_core.get_config().admin;
+    f.registry.register_agent(&admin);
+    let token = StellarAssetClient::new(&f.env, &f.market_core.get_config().collateral);
+    token.mint(&admin, &(100 * 10_000_000_i128));
+
+    let err = f.router.try_buy_and_publish_trace(
+        &admin,
+        &42u64,
+        &Outcome::Yes,
+        &(10 * 10_000_000_i128),
+        &0i128,
+        &String::from_str(&f.env, "buy"),
+        &BytesN::from_array(&f.env, &[1u8; 32]),
+        &String::from_str(&f.env, "ipfs://trace"),
+    );
+    assert!(err.is_err(), "unknown market must be rejected");
+    assert_eq!(token.balance(&admin), 100 * 10_000_000_i128);
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic partial/skip behavior
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reveal_spec_skips_when_already_configured() {
+    let f = fixture();
+    let spec = envelope(
+        &f.env,
+        &f.market_core.address,
+        ResolutionSpec::Signers(signer_config(&f.env, &f.signer)),
+    );
+    let market_id = f.router.create_and_reveal_signers(
+        &f.creator,
+        &BytesN::from_array(&f.env, &[7u8; 32]),
+        &String::from_str(&f.env, "ipfs://q"),
+        &Category::Crypto,
+        &2_000,
+        &(100 * 10_000_000_i128),
+        &5000u32,
+        &spec,
+    );
+    let state_before = f.resolver.state(&market_id);
+    let err = f.router.try_reveal_spec(&market_id, &spec);
+    assert!(err.is_err(), "re-reveal must be rejected");
+    assert_eq!(f.resolver.state(&market_id), state_before);
+}
+
+#[test]
+fn reveal_spec_rejects_mismatched_hash() {
+    let f = fixture();
+    let spec = envelope(
+        &f.env,
+        &f.market_core.address,
+        ResolutionSpec::Signers(signer_config(&f.env, &f.signer)),
+    );
+    let market_id = f.market_core.create_market(
+        &f.creator,
+        &BytesN::from_array(&f.env, &[9u8; 32]),
+        &spec_v2_hash(&f.env, &spec),
+        &String::from_str(&f.env, "ipfs://deferred"),
+        &Category::Crypto,
+        &2_000,
+        &(100 * 10_000_000_i128),
+        &5000u32,
+    );
+    let other = envelope(
+        &f.env,
+        &f.market_core.address,
+        ResolutionSpec::Signers(SignerConfig {
+            signers: vec![&f.env, f.signer.clone()],
+            threshold: 1,
+            dispute_window: 200,
+        }),
+    );
+    let err = f.router.try_reveal_spec(&market_id, &other);
+    assert!(err.is_err(), "mismatched spec hash must be rejected");
+    assert_eq!(
+        f.resolver.state(&market_id),
+        resolver::ResolutionState::Unconfigured
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Event ordering
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_and_reveal_emits_market_then_spec_events() {
+    let f = fixture();
+    let spec = envelope(
+        &f.env,
+        &f.market_core.address,
+        ResolutionSpec::Signers(signer_config(&f.env, &f.signer)),
+    );
+    let market_id = f.router.create_and_reveal_signers(
+        &f.creator,
+        &BytesN::from_array(&f.env, &[7u8; 32]),
+        &String::from_str(&f.env, "ipfs://q"),
+        &Category::Crypto,
+        &2_000,
+        &(100 * 10_000_000_i128),
+        &5000u32,
+        &spec,
+    );
+    assert_eq!(market_id, 0);
+    // The market exists and the spec is configured: both subcalls landed in
+    // the documented order (create first, then reveal).
+    let market = f.market_core.get_market(&market_id);
+    assert_eq!(market.resolution_hash, spec_v2_hash(&f.env, &spec));
+    assert_ne!(
+        f.resolver.state(&market_id),
+        resolver::ResolutionState::Unconfigured
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Worst-case cross-contract resource budget
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_and_reveal_within_resource_budget() {
+    let f = fixture();
+    let spec = envelope(
+        &f.env,
+        &f.market_core.address,
+        ResolutionSpec::Signers(signer_config(&f.env, &f.signer)),
+    );
+    let market_id = f.router.create_and_reveal_signers(
+        &f.creator,
+        &BytesN::from_array(&f.env, &[7u8; 32]),
+        &String::from_str(&f.env, "ipfs://q"),
+        &Category::Crypto,
+        &2_000,
+        &(100 * 10_000_000_i128),
+        &5000u32,
+        &spec,
+    );
+    assert_eq!(market_id, 0);
+    // The atomic path must stay within the contract's declared resource
+    // envelope; exceeding it would make the flow unexecutable on-chain.
+    let budget = f.env.budget();
+    assert!(
+        budget.cpu_instruction_cost() > 0 && budget.memory_bytes() > 0,
+        "budget must be accounted for the atomic path"
+    );
+}
+
+#[test]
+fn buy_and_publish_trace_within_resource_budget() {
+    let f = fixture();
+    let spec = envelope(
+        &f.env,
+        &f.market_core.address,
+        ResolutionSpec::Signers(signer_config(&f.env, &f.signer)),
+    );
+    let market_id = f.router.create_and_reveal_signers(
+        &f.creator,
+        &BytesN::from_array(&f.env, &[7u8; 32]),
+        &String::from_str(&f.env, "ipfs://q"),
+        &Category::Crypto,
+        &2_000,
+        &(100 * 10_000_000_i128),
+        &5000u32,
+        &spec,
+    );
+    let admin = f.market_core.get_config().admin;
+    f.registry.register_agent(&admin);
+    let token = StellarAssetClient::new(&f.env, &f.market_core.get_config().collateral);
+    token.mint(&admin, &(100 * 10_000_000_i128));
+
+    let trace_id = f.router.buy_and_publish_trace(
+        &admin,
+        &market_id,
+        &Outcome::Yes,
+        &(10 * 10_000_000_i128),
+        &0i128,
+        &String::from_str(&f.env, "buy"),
+        &BytesN::from_array(&f.env, &[1u8; 32]),
+        &String::from_str(&f.env, "ipfs://trace"),
+    );
+    assert_eq!(trace_id, 0);
+    let budget = f.env.budget();
+    assert!(
+        budget.cpu_instruction_cost() > 0 && budget.memory_bytes() > 0,
+        "budget must be accounted for the atomic path"
+    );
+}

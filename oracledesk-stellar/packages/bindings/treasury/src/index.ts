@@ -101,7 +101,21 @@ export const Errors = {
    * `agent_create_market_and_reveal` was given a malformed resolution
    * envelope or a rule outside the two primary modes (#64).
    */
-  63: {message:"InvalidResolution"}
+  63: {message:"InvalidResolution"},
+  /**
+   * A Blend withdrawal estimate was stale beyond the configured freshness
+   * threshold (#326).
+   */
+  64: {message:"StalePoolData"},
+  /**
+   * The Blend pool cannot return the requested liquidity right now (#326).
+   */
+  65: {message:"InsufficientPoolLiquidity"},
+  /**
+   * A reconciliation run found missing, duplicate or inconsistent records
+   * instead of silently adjusting totals (#320).
+   */
+  66: {message:"ReconciliationMismatch"}
 }
 
 
@@ -346,6 +360,92 @@ export interface SettlementReport {
   already_settled: boolean;
   lp_claimed: i128;
   redeemed: i128;
+}
+
+
+/**
+ * Freshness and liquidity thresholds guarding JIT liquidity against a
+ * stale or unavailable Blend pool (#326).
+ */
+export interface BlendRiskConfig {
+  /**
+ * Maximum age, in seconds, of a Blend withdrawal estimate before it is
+ * treated as stale.
+ */
+max_estimate_age: u64;
+  /**
+ * Minimum share of the requested withdrawal the pool must be able to
+ * return for the operation to proceed, in bps.
+ */
+min_liquidity_bps: u32;
+  /**
+ * Largest single withdrawal allowed against the pool, in collateral units.
+ */
+max_withdrawal: i128;
+}
+
+
+/**
+ * One reconciliation finding: a missing, duplicate or inconsistent record
+ * surfaced instead of silently adjusting totals (#320).
+ */
+export interface ReconciliationFinding {
+  /**
+ * Stable identifier of the offending record (event id, market id, ...).
+ */
+key: string;
+  /**
+ * `missing`, `duplicate` or `inconsistent`.
+ */
+kind: string;
+  /**
+ * Human-readable detail for the operator report.
+ */
+detail: string;
+}
+
+
+/**
+ * Operator-readable reconciliation report comparing replayed canonical
+ * events and on-chain balances against the treasury's recorded totals.
+ */
+export interface ReconciliationReport {
+  /**
+ * Recorded totals the replay was compared against.
+ */
+accounted: i128;
+  /**
+ * Totals rebuilt from canonical events and on-chain balances.
+ */
+replayed: i128;
+  /**
+ * `accounted - replayed`; zero when the run is clean.
+ */
+difference: i128;
+  findings: Array<ReconciliationFinding>;
+  /**
+ * True when the run is clean: no findings and no difference.
+ */
+clean: boolean;
+}
+
+
+/**
+ * Result of migrating a legacy position onto the conservative NAV model.
+ */
+export interface MigrationReport {
+  /**
+ * Whether the position had already been migrated (idempotent retry).
+ */
+already_migrated: boolean;
+  /**
+ * Legacy valuation recorded before migration.
+ */
+legacy_value: i128;
+  /**
+ * Conservative valuation recorded after migration.
+ */
+migrated_value: i128;
 }
 
 
@@ -969,6 +1069,34 @@ export interface Client {
    */
   agent_create_market_and_reveal: ({agent, resolver, question_hash, meta_uri, category, close_time, seed_amount, initial_yes_bps, spec_v2}: {agent: string, resolver: string, question_hash: Buffer, meta_uri: string, category: Category, close_time: u64, seed_amount: i128, initial_yes_bps: u32, spec_v2: ResolutionSpecV2}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
 
+  /**
+   * Construct and simulate a reconcile_nav transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Replays canonical events and on-chain balances from a clean start and
+   * compares them against the recorded totals, surfacing missing, duplicate
+   * or inconsistent records instead of silently adjusting totals (#320).
+   * Idempotent: re-running after an interrupted run yields the same report.
+   */
+  reconcile_nav: (options?: MethodOptions) => Promise<AssembledTransaction<Result<ReconciliationReport>>>
+
+  /**
+   * Construct and simulate a migrate_legacy_position transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Migrates a legacy position in `market_id` onto the conservative
+   * mark-to-market NAV model (#320). Idempotent on retry.
+   */
+  migrate_legacy_position: ({market_id}: {market_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<MigrationReport>>>
+
+  /**
+   * Construct and simulate a get_blend_risk_config transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   */
+  get_blend_risk_config: (options?: MethodOptions) => Promise<AssembledTransaction<Result<BlendRiskConfig>>>
+
+  /**
+   * Construct and simulate a set_blend_risk_config transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Sets the Blend freshness and liquidity thresholds (#326). Tightening
+   * applies at once; loosening waits `config_delay`.
+   */
+  set_blend_risk_config: ({config}: {config: BlendRiskConfig}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
+
 }
 export class Client extends ContractClient {
   static async deploy<T = Client>(
@@ -1251,6 +1379,10 @@ export class Client extends ContractClient {
         execute_price_policy: this.txFromJSON<Result<void>>,
         pending_price_policy: this.txFromJSON<Option<PendingPricePolicy>>,
         legacy_claim_pool_remainder: this.txFromJSON<Result<i128>>,
-        agent_create_market_and_reveal: this.txFromJSON<Result<u64>>
+        agent_create_market_and_reveal: this.txFromJSON<Result<u64>>,
+        reconcile_nav: this.txFromJSON<Result<ReconciliationReport>>,
+        migrate_legacy_position: this.txFromJSON<Result<MigrationReport>>,
+        get_blend_risk_config: this.txFromJSON<Result<BlendRiskConfig>>,
+        set_blend_risk_config: this.txFromJSON<Result<void>>
   }
 }

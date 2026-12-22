@@ -10,5 +10,5 @@
     "forceConsistentCasingInFileNames": true,
     "noEmit": true
   },
-  "include": ["core/**/*.ts", "stellar/**/*.ts", "bin/**/*.ts", "runtime/**/*.ts", "sim/**/*.ts", "test/**/*.ts"]
+  "include": ["accounting/**/*.ts", "core/**/*.ts", "stellar/**/*.ts", "bin/**/*.ts", "runtime/**/*.ts", "sim/**/*.ts", "test/**/*.ts"]
 }

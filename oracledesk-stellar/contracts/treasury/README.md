@@ -108,16 +108,42 @@ states are handled as follows:
   inventory. Its entries disappear once settlement is recorded.
 - **Archived** — archived markets are excluded from the inventory. Archiving a
   market removes its entries from subsequent pages.
+- **Partially unavailable** — if an upstream market read fails or is not yet
+  indexed, that market is reported as unavailable rather than as zero. The
+  page is still returned; the unavailable entry carries an explicit
+  unavailable marker and no fabricated balance or exposure values.
 
 Because these transitions can occur between pages, operators should treat a
 paged enumeration as eventually consistent and re-enumerate after state
 changes when an exact snapshot is required.
+
+### Balances, exposure, and freshness
+
+Each entry reports the position's balance, its exposure, and a freshness
+indicator. These three values are distinct from one another and from zero:
+
+- **Zero** — the upstream read succeeded and the value is genuinely zero.
+- **Unavailable** — the upstream read failed or the market is not indexed; the
+  value is reported as unavailable, never coerced to zero.
+- **Stale** — the last successful read is older than the freshness bound; the
+  value is reported as stale alongside the last known value, and is never
+  presented as fresh.
+
+Operators must not treat an unavailable or stale value as zero exposure when
+computing aggregate risk. Reconcile reported balances, exposure, and freshness
+against contract/RPC fixtures before acting on a page.
 
 ### Interface guarantees
 
 This view is read-only and additive. It does not alter the queued
 configuration lifecycle, the tightening/loosening timing rules, or any
 existing authorization guarantee. No migration is required.
+
+The surface is network- and deployment-scoped: entries are only returned for
+the deployment the call targets, and the view exposes no private signer,
+key, or credential data. It performs no state mutation and requires no
+authorization beyond reading.
+=======
 
 ## Verification
 
@@ -130,5 +156,7 @@ cargo test -p treasury
 The suite covers delay-expiry boundaries, replacement of a pending proposal,
 tightening during a pending loosening, and authorization by the configured
 governance account. It also covers the open-exposure inventory: cursor
-round-trips, stable ordering across pages, page-size clamping, and the
-migrated/settled/archived market cases described above.
+round-trips, stable ordering across pages, page-size clamping, empty and
+high-cardinality inventories, partially unavailable upstream responses, the
+stale-vs-zero distinction, and the migrated/settled/archived market cases
+described above.
