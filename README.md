@@ -209,5 +209,5 @@ breaking change and requires a version bump. The `/health/live` and
 <!-- handsoff-issue-27 -->
 - #27: [treasury] Add a read-only exposure and capital dashboard API
 
-<!-- handsoff-issue-358 -->
-- #358: [agents] Validate the live adapter end to end against local RPC
+<!-- handsoff-issue-297 -->
+- #297: [market-core] Implement proportional multi-LP fee and remainder claims
