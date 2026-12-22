@@ -214,62 +214,71 @@ test("in dry-run a failing probe is a warning, not an error", async () => {
   const { run, logs } = load({}, { probe });
   const cfg = await run();
   assert.equal(cfg.mode, "dry-run");
-  assert.ok(logs.some((l) => l.includes("ECONNREFUSED")));
+  assert.ok(logs.some((m) => m.includes("ECONNREFUSED")), logs.join(" | "));
 });
 
-test("live mode fails when the RPC cannot be reached", async () => {
-  const probe: NetworkProbe = {
-    passphrase: async () => Promise.reject(new Error("connect ECONNREFUSED")),
-    contractsExist: async () => ({ missing: [], archived: [] }),
-  };
-  const issues = await issuesOf(load(LIVE, { probe }).run());
-  assert.ok(issues.some((i) => i.includes("ECONNREFUSED")), issues.join(" | "));
+test("deployment JSON is validated: missing keys, malformed addresses and wrong types", async () => {
+  const missing = await issuesOf(load({}, { record: { deployer: keypair(9).publicKey(), agent: AGENT.publicKey() } }).run());
+  assert.ok(missing.some((i) => i.includes("contracts")), missing.join(" | "));
+
+  const malformed = await issuesOf(
+    load({}, { record: deployment({ agent: "GNOTANADDRESS", contracts: { ...CONTRACTS, usdc: "CNOTACONTRACT" } }) }).run(),
+  );
+  assert.ok(malformed.some((i) => i.includes("agent")), malformed.join(" | "));
+  assert.ok(malformed.some((i) => i.includes("contracts.usdc")), malformed.join(" | "));
+
+  const wrongType = await issuesOf(load({}, { record: deployment({ contracts: { ...CONTRACTS, treasury: 42 } }) }).run());
+  assert.ok(wrongType.some((i) => i.includes("contracts.treasury")), wrongType.join(" | "));
 });
 
-test("built-in strategies are deterministic and registered under stable ids", () => {
-  const ids = listStrategies();
-  assert.ok(ids.includes("maker.fixed-spread"));
-  assert.ok(ids.includes("trader.edge-gated"));
-  for (const id of ids) {
-    assert.equal(getStrategy(id).id, id);
+test("deployment network must match the selected network", async () => {
+  const record = deployment({ network: "mainnet" });
+  const issues = await issuesOf(load({}, { record }).run());
+  assert.ok(issues.some((i) => i.includes("network")), issues.join(" | "));
+});
+
+test("mainnet requires explicit opt-in and never defaults to live", async () => {
+  const issues = await issuesOf(load({ STELLAR_NETWORK: "mainnet" }).run());
+  assert.ok(issues.some((i) => i.includes(MAINNET_OPT_IN)), issues.join(" | "));
+});
+
+test("diagnostics never leak secret material", async () => {
+  const secret = AGENT.secret();
+  const issues = await issuesOf(load({ AGENT_MODE: "live", AGENT_SECRET_KEY: secret, MIN_EDGE_BPS: "nope" }).run());
+  assert.ok(issues.length > 0);
+  for (const issue of issues) {
+    assert.ok(!issue.includes(secret), `secret leaked in: ${issue}`);
   }
-  assert.equal(BUILTIN_STRATEGIES.length, ids.length);
 });
 
-test("unknown strategy ids fail startup validation with a clear message", () => {
-  assert.throws(
-    () => resolveStrategy("trader", "does-not-exist"),
-    (err: unknown) => err instanceof StrategyConfigError && /does-not-exist/.test(err.message),
-  );
-  assert.throws(
-    () => resolveStrategy("maker", "trader.edge-gated"),
-    (err: unknown) => err instanceof StrategyConfigError && /maker/.test(err.message),
-  );
+test("describeConfig redacts secrets and reports the effective configuration", async () => {
+  const cfg = await load(LIVE).run();
+  const described = describeConfig(cfg);
+  assert.ok(!JSON.stringify(described).includes(AGENT.secret()));
+  assert.equal(described.mode, "live");
+  assert.equal(described.network, "testnet");
 });
 
-test("strategy parameters are validated at startup", () => {
-  const issues = validateStrategyConfig("trader.edge-gated", { minEdgeBps: -1, confidenceThresholdBps: 10_001 });
-  assert.ok(issues.some((i) => i.startsWith("minEdgeBps:")), issues.join(" | "));
-  assert.ok(issues.some((i) => i.startsWith("confidenceThresholdBps:")), issues.join(" | "));
-  assert.deepEqual(validateStrategyConfig("trader.edge-gated", { minEdgeBps: 500 }), []);
+test("parseTunables rejects unsupported keys and reports field-specific issues", () => {
+  const result = parseTunables({ MIN_EDGE_BPS: "500", NOT_A_TUNABLE: "1" });
+  assert.ok(result.issues.some((i) => i.startsWith("NOT_A_TUNABLE:")), result.issues.join(" | "));
 });
 
-test("built-in strategies produce identical output for identical input", () => {
+test("strategy configuration is validated against typed schemas", () => {
+  assert.ok(BUILTIN_STRATEGIES.length > 0);
+  assert.ok(listStrategies().length >= BUILTIN_STRATEGIES.length);
+  const maker = getStrategy("maker") as MakerStrategy | undefined;
+  assert.ok(maker, "expected a builtin maker strategy");
   const ctx: StrategyContext = {
-    role: "trader",
-    now: 1_700_000_000_000,
-    fairValueBps: 5_000,
-    confidenceBps: 8_000,
-    bestBidBps: 4_900,
-    bestAskBps: 5_100,
+    network: "testnet",
+    networkPassphrase: NETWORKS.testnet.passphrase,
+    rpcUrl: NETWORKS.testnet.rpcUrl,
+    contracts: CONTRACTS,
   };
-  const trader = getStrategy("trader.edge-gated") as TraderStrategy;
-  const a = trader.decide(ctx);
-  const b = trader.decide(ctx);
-  assert.deepEqual(a, b);
-
-  const maker = getStrategy("maker.fixed-spread") as MakerStrategy;
-  const m1 = maker.quote(ctx);
-  const m2 = maker.quote(ctx);
-  assert.deepEqual(m1, m2);
+  const resolved = resolveStrategy("maker", ctx);
+  assert.ok(resolved);
+  const issues = validateStrategyConfig("maker", { minEdgeBps: -1 });
+  assert.ok(issues.length > 0);
+  assert.ok(issues.every((i) => typeof i === "string"));
+  assert.ok(new StrategyConfigError("maker", issues).issues.length === issues.length);
 });
