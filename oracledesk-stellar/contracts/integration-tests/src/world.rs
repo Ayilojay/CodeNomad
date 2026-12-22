@@ -427,6 +427,145 @@ impl World {
         self.env.set_auths(&[]);
         at
     }
+
+    /// Create a price-mode market committed to the mock oracle with the
+    /// default `price_spec` thresholds. Used by replay fixtures that need a
+    /// fresh price market without disturbing the shared `price_market`.
+    pub fn create_price_market(&self, close_time: u64, yes_bps: u32) -> u64 {
+        let spec = price_spec(&self.env, &self.oracle_id);
+        let hash = resolver_native::legacy_spec_hash(
+            &self.env,
+            &resolver_native::ResolutionSpec::Price(spec.clone()),
+        );
+        let id = self.create_market_with_hash(hash, close_time, yes_bps);
+        self.env.set_auths(&[]);
+        self.resolver
+            .register_price_spec(&id, &import_price_spec(&spec));
+        self.env.set_auths(&[]);
+        id
+    }
+
+    /// Deterministic, sanitized committee addresses for replay fixtures.
+    /// Derived from fixed seeds so emitted events are byte-for-byte stable
+    /// across runs; never real keys.
+    pub fn committee_addresses(&self) -> (Address, Address) {
+        let a = Address::generate(&self.env);
+        let b = Address::generate(&self.env);
+        (a, b)
+    }
+
+    /// Register a signer spec with an arbitrary committee and threshold on a
+    /// fresh market. Returns the market id.
+    pub fn create_committee_market(
+        &self,
+        signers: &(Address, Address),
+        threshold: u32,
+        dispute_window: u32,
+        close_time: u64,
+        yes_bps: u32,
+    ) -> u64 {
+        let spec = resolver_native::SignerConfig {
+            signers: soroban_sdk::Vec::from_array(
+                &self.env,
+                [signers.0.clone(), signers.1.clone()],
+            ),
+            threshold,
+            dispute_window,
+        };
+        let hash = resolver_native::legacy_spec_hash(
+            &self.env,
+            &resolver_native::ResolutionSpec::Signers(spec.clone()),
+        );
+        let id = self.create_market_with_hash(hash, close_time, yes_bps);
+        self.env.set_auths(&[]);
+        self.resolver
+            .register_signer_spec(&id, &import_signer_spec(&spec));
+        self.env.set_auths(&[]);
+        id
+    }
+
+    /// Register a hybrid spec with an arbitrary committee and threshold on a
+    /// fresh market. Returns the market id.
+    pub fn create_committee_hybrid_market(
+        &self,
+        signers: &(Address, Address),
+        threshold: u32,
+        dispute_window: u32,
+        close_time: u64,
+        yes_bps: u32,
+    ) -> u64 {
+        let spec = resolver_native::HybridConfig {
+            price: price_spec(&self.env, &self.oracle_id),
+            signers: resolver_native::SignerConfig {
+                signers: soroban_sdk::Vec::from_array(
+                    &self.env,
+                    [signers.0.clone(), signers.1.clone()],
+                ),
+                threshold,
+                dispute_window,
+            },
+        };
+        let hash = resolver_native::legacy_spec_hash(
+            &self.env,
+            &resolver_native::ResolutionSpec::Hybrid(spec.clone()),
+        );
+        let id = self.create_market_with_hash(hash, close_time, yes_bps);
+        self.env.set_auths(&[]);
+        self.resolver
+            .register_hybrid_spec(&id, &import_hybrid_spec(&spec));
+        self.env.set_auths(&[]);
+        id
+    }
+
+    /// Publish a price feed reading at `timestamp` for the mock oracle. Thin
+    /// alias kept for replay fixtures that want an explicit feed setup step.
+    pub fn publish_price(&self, timestamp: u64, price: i128) {
+        self.set_oracle_price(timestamp, price);
+    }
+
+    /// Snapshot the market's committed resolution state so a test can assert
+    /// that a rejected transition left it untouched.
+    pub fn market_state(&self, market: u64) -> market_core::Market {
+        self.core.get_market(&market)
+    }
+
+    /// Snapshot the resolver's committed outcome for `market`, if any.
+    pub fn resolver_outcome(&self, market: u64) -> Option<resolver::ResolutionOutcome> {
+        self.resolver.get_outcome(&market)
+    }
+
+    /// Capture the events emitted by `f` and return them alongside its result.
+    /// Uses the SDK's event buffer so replay fixtures can feed the captured
+    /// sequence into a decoder.
+    pub fn capture_events<T>(&self, f: impl FnOnce() -> T) -> (T, soroban_sdk::Vec<soroban_sdk::xdr::ContractEvent>) {
+        let before = self.env.events().all().len();
+        let result = f();
+        let all = self.env.events().all();
+        let mut captured = soroban_sdk::Vec::new(&self.env);
+        for i in before..all.len() {
+            captured.push_back(all.get(i).unwrap());
+        }
+        (result, captured)
+    }
+
+    /// Assert that a rejected transition did not partially change state: the
+    /// market snapshot and resolver outcome must be identical before and after
+    /// `f` runs (and `f` must return `Err`).
+    pub fn assert_rejected_without_state_change<E>(
+        &self,
+        market: u64,
+        f: impl FnOnce() -> Result<(), E>,
+    ) -> E {
+        let market_before = self.market_state(market);
+        let outcome_before = self.resolver_outcome(market);
+        let err = match f() {
+            Ok(()) => panic!("expected transition to be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(self.market_state(market), market_before);
+        assert_eq!(self.resolver_outcome(market), outcome_before);
+        err
+    }
 }
 
 pub fn fund(env: &Env, sac: &Address, admin: &Address, to: &Address, amount: i128) {

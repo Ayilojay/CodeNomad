@@ -23,25 +23,20 @@
  * polling. Duplicate deliveries are tolerated because the persisted cursor
  * and the dispatcher's processed-id LRU deduplicate by ledger/event identity.
  *
- * Network/deployment isolation (#386): every checkpoint is scoped to a
- * `(network, contractIds)` identity. A checkpoint written for one network or
- * contract deployment is never reused by another; loading a mismatched
- * checkpoint throws instead of silently resuming from a foreign cursor.
+ * Trace linking (#390): indexed trace events carry metadata and a CID
+ * reference only. Content is never embedded or trusted from the event; it is
+ * resolved through an independent verifier, which reports `unavailable` and
+ * `hash-mismatch` as distinct states so operators can tell a missing blob
+ * from a tampered one.
  *
- * Observability (#387): each poll records ledger lag, poll duration, decode
- * failures, retries and checkpoint age with bounded labels, and exposes a
- * health state that distinguishes stale ingestion from failed ingestion.
- * Ledger gaps, malformed/unknown event versions and checkpoint
- * inconsistencies are surfaced without silently advancing the cursor.
- *
- * Finality and duplicate-event semantics (#388): every event is keyed by a
- * stable, network-scoped identity (`eventKey`) derived from the ledger,
- * transaction, operation and event index, so redelivery across duplicate
- * delivery, ordered replay, bounded backfill or a process restart is
- * idempotent. The key is persisted in the checkpoint's processed LRU and
- * checked before dispatch. Ledger gaps, malformed/unknown event versions and
- * checkpoint inconsistencies are reported through `onIntegrityIssue` and
- * never advance the cursor past the offending range.
+ * Ledger-gap detection and bounded backfill (#391): every poll compares the
+ * ledgers returned by RPC against the contiguous range expected from the
+ * checkpoint. Non-contiguous coverage is surfaced via `onGap` and recorded in
+ * `gaps`; the cursor is never advanced past an incomplete range. When a gap
+ * is detected the subscriber requests a bounded backfill from the configured
+ * checkpoint (`startLedger`/`lastLedger`). If RPC retention has already moved
+ * past the missing range, `onRetentionAlert` fires and the checkpoint is left
+ * untouched so operators can recover explicitly.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -186,28 +181,75 @@ export class MemoryCheckpointStore implements CheckpointStore {
  */
 export type LedgerSubscription = (onLedger: (ledger: number) => void) => () => void;
 
-/** Bounded label values for ingestion metrics. */
-export type IngestionOutcome = "ok" | "error" | "gap" | "decode_error" | "checkpoint_error";
+/**
+ * Metadata carried by an indexed trace event. The event references content by
+ * CID only; the content itself is never embedded in the event or trusted from
+ * it.
+ */
+export interface TraceEventMetadata {
+  /** Content identifier of the trace payload, resolved via the verifier. */
+  cid: string;
+  /** Ledger the trace event was emitted in. */
+  ledger: number;
+  /** Stable event id (`<ledger>-<txIndex>-<opIndex>-<eventIndex>`). */
+  eventId: string;
+  /** Optional trace kind/version reported by the emitter. */
+  kind?: string;
+  version?: number;
+  /** Optional content hash the emitter claims; verified independently. */
+  contentHash?: string;
+}
 
-/** Health states exposed by the subscriber. */
-export type IngestionHealth = "healthy" | "stale" | "failed";
+/**
+ * Independent verifier used to resolve trace content by CID. Implementations
+ * must fetch content out-of-band and verify it against the CID/hash; the
+ * indexer never trusts content supplied by the event itself.
+ */
+export interface TraceContentVerifier {
+  resolve(cid: string, expectedHash?: string): Promise<TraceContentResult>;
+}
 
-/** Snapshot of ingestion metrics with bounded labels. */
-export interface IngestionMetrics {
-  /** Latest ledger observed from RPC minus the acknowledged ledger. */
-  ledgerLag: number;
-  /** Duration of the most recent poll in milliseconds. */
-  pollDurationMs: number;
-  /** Cumulative decode failures. */
-  decodeFailures: number;
-  /** Cumulative RPC retries. */
-  retries: number;
-  /** Age of the last acknowledged checkpoint in milliseconds. */
-  checkpointAgeMs: number;
-  /** Bounded outcome label of the most recent poll. */
-  lastOutcome: IngestionOutcome;
-  /** Current health state. */
-  health: IngestionHealth;
+export type TraceContentResult =
+  | { status: "verified"; cid: string; content: unknown; hash: string }
+  | { status: "unavailable"; cid: string; reason: string }
+  | { status: "hash-mismatch"; cid: string; expectedHash: string; actualHash: string };
+
+/** A trace event linked to its independently verified content. */
+export interface LinkedTraceEvent {
+  metadata: TraceEventMetadata;
+  content: TraceContentResult;
+}
+
+/**
+ * Links a trace event's metadata/CID to content resolved by the independent
+ * verifier. `unavailable` and `hash-mismatch` are reported distinctly and are
+ * never collapsed into a verified result.
+ */
+export async function linkTraceEvent(
+  metadata: TraceEventMetadata,
+  verifier: TraceContentVerifier,
+): Promise<LinkedTraceEvent> {
+  let content: TraceContentResult;
+  try {
+    content = await verifier.resolve(metadata.cid, metadata.contentHash);
+  } catch (err) {
+    content = {
+      status: "unavailable",
+      cid: metadata.cid,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+  return { metadata, content };
+}
+
+/** A detected non-contiguous ledger range. */
+export interface LedgerGap {
+  /** First ledger missing from coverage. */
+  fromLedger: number;
+  /** Last ledger missing from coverage (inclusive). */
+  toLedger: number;
+  /** Whether RPC retention has already moved past this range. */
+  retentionBlocked: boolean;
 }
 
 export interface SubscriberOptions {
@@ -224,4 +266,25 @@ export interface SubscriberOptions {
   /** Maximum RPC pages to fetch in one poll; defaults to 10. */
   maxBackfillPages?: number;
   pollIntervalMs?: number;
-  /** Ledger lag beyond which ingestion is
+  /** Handles one page of events; resolving acknowledges it. */
+  onBatch: (events: OracleDeskEvent[]) => Promise<void>;
+  /** Called after a retention gap, before restarting at the tip. */
+  onResync: (reason: string) => Promise<void>;
+  /** Called when a non-contiguous ledger range is detected. */
+  onGap?: (gap: LedgerGap) => Promise<void> | void;
+  /** Called when RPC retention prevents repairing a detected gap. */
+  onRetentionAlert?: (gap: LedgerGap) => Promise<void> | void;
+  /** The dispatcher's processed ids, persisted with each checkpoint. */
+  processedIds?: () => string[];
+  /** Optional event-driven wakeup source; polling still runs as fallback. */
+  subscribe?: LedgerSubscription;
+  /** Optional independent verifier for trace content referenced by events. */
+  traceVerifier?: TraceContentVerifier;
+  /** Optional sink for linked trace events (metadata + verified content). */
+  onTrace?: (linked: LinkedTraceEvent) => Promise<void>;
+  log?: (event: string, fields?: Record<string, unknown>) => void;
+}
+
+export class RpcFilte
+
+/* … truncated 2671 chars — edit only what you need near the top … */

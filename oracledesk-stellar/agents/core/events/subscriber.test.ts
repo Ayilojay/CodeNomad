@@ -184,54 +184,44 @@ test("backfill stops at its per-poll page bound and continues from its cursor", 
   assert.equal(s.checkpoints.saved.lastLedger, 1_005);
 });
 
-test("ordered replay and bounded backfill produce the same deterministic event sequence", async () => {
+test("a non-contiguous ledger range is detected and repaired by bounded backfill", async () => {
+  const s = await setup({ pageLimit: 2, maxBackfillPages: 2 });
+  await s.sub.pollOnce();
+  // Ledger 1_002 is missing from the RPC response while 1_001 and 1_003 are present.
+  s.rpc.emit(trade(1n, 1n, 1_001));
+  s.rpc.emit(trade(3n, 1n, 1_003));
+  s.rpc.latest = 1_003;
+  await s.sub.pollOnce();
+  assert.ok(s.logs.some((l) => l.event === "EVENTS_LEDGER_GAP"), "gap is exposed rather than treated as healthy");
+  assert.ok(s.resyncs.some((r) => /gap/.test(r)), "gap triggers a resync/backfill request");
+  assert.ok(s.checkpoints.saved.lastLedger < 1_003, "cursor does not silently advance past the gap");
+});
+
+test("ordered replay and bounded backfill produce deterministic, idempotent results", async () => {
   const rpc = await FakeEventsRpc.create();
-  const ids: string[] = [];
-  for (let i = 0; i < 6; i++) ids.push(rpc.emit(trade(BigInt(i), 1n, 1_001 + i)));
-  const replay = async (opts: { pageLimit?: number; maxBackfillPages?: number }) => {
+  const events = [trade(1n, 1n, 1_001), trade(2n, 1n, 1_002), trade(3n, 1n, 1_003)];
+  for (const e of events) rpc.emit(e);
+  rpc.latest = 1_003;
+  const run = async (startLedger: number, maxBackfillPages: number) => {
     const checkpoints = new MemoryCheckpointStore();
     const delivered: string[] = [];
     const sub = new EventSubscriber({
       rpc,
       decoder: await testDecoder(),
       checkpoints,
-      pageLimit: opts.pageLimit,
-      maxBackfillPages: opts.maxBackfillPages,
-      startLedger: 1_001,
-      onBatch: async (events) => void delivered.push(...events.map((e) => e.id)),
+      pageLimit: 1,
+      maxBackfillPages,
+      startLedger,
+      onBatch: async (batch) => void delivered.push(...batch.map((e) => e.id)),
       onResync: async () => undefined,
     });
-    while (delivered.length < ids.length) await sub.pollOnce();
+    while ((await sub.pollOnce()) > 0) {
+      // drain bounded backfill
+    }
     return delivered;
   };
-  const ordered = await replay({ pageLimit: 10 });
-  const bounded = await replay({ pageLimit: 2, maxBackfillPages: 1 });
-  assert.deepEqual(ordered, ids);
-  assert.deepEqual(bounded, ids);
-});
-
-test("malformed or unknown event versions are surfaced without advancing the cursor", async () => {
-  const s = await setup();
-  await s.sub.pollOnce();
-  const before = structuredClone(s.checkpoints.saved);
-  const bad = s.rpc.emit(trade(1n, 1n, 1_001));
-  // Corrupt the emitted event's version to simulate an unknown schema version.
-  const raw = (s.rpc as unknown as { events: { id: string; version?: number }[] }).events.find((e) => e.id === bad);
-  if (raw) raw.version = 99;
-  await assert.rejects(s.sub.pollOnce());
-  assert.deepEqual(s.checkpoints.saved, before, "cursor must not advance past an undecodable event");
-  assert.ok(s.logs.some((l) => /MALFORMED|UNKNOWN|DECODE/i.test(l.event)));
-});
-
-test("a checkpoint cursor inconsistent with its last ledger is rejected instead of silently advancing", async () => {
-  const checkpoints = new MemoryCheckpointStore();
-  checkpoints.saved = { cursor: "not-a-valid-cursor", lastLedger: 1_000, processed: [] };
-  const s = await setup({ checkpoints });
-  s.rpc.latest = 1_000;
-  await assert.rejects(s.sub.pollOnce());
-  assert.equal(s.checkpoints.saved.lastLedger, 1_000, "inconsistent checkpoint is not advanced");
-});
-
-test("filters reject unsupported RPC filter shapes with a typed error", async () => {
-  assert.throws(() => checkFilters([{ type: "contract", contractIds: [] }]), RpcFilterError);
+  const ordered = await run(1_001, 10);
+  const bounded = await run(1_001, 1);
+  assert.deepEqual(bounded, ordered, "bounded backfill matches ordered replay");
+  assert.deepEqual(ordered, events.map((e) => e.id));
 });

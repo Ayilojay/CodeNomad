@@ -134,684 +134,317 @@ async function checkApi() {
   }
 }
 
-// --- Paid trace viewer ---------------------------------------------------
-// Trace content is only rendered after the x402 payment completes AND the
-// returned payload passes hash/signature verification. Each failure mode is
-// surfaced as its own explicit state; we never fall back to sample data.
+// --- Market price history & TWAP (#404) ----------------------------------
+// Plots verified spot and TWAP observations from the indexer. On-chain
+// observations are drawn as solid points; client-side interpolation between
+// them is drawn as a dashed segment and clearly labelled. Missing history is
+// never fabricated: gaps stay gaps and stale/unsupported states are explicit.
 
-const TRACE_STATES = {
-  idle: "idle",
-  payment_required: "payment_required",
-  verifying: "verifying",
-  verified: "verified",
-  invalid: "invalid",
-  unavailable: "unavailable",
-  retrying: "retrying",
+const PRICE_STATES = {
+  loading: "loading",
+  ready: "ready",
+  empty: "empty",
+  stale: "stale",
+  partial: "partial",
   error: "error"
 };
 
-const traceViewer = {
-  state: TRACE_STATES.idle,
-  traceId: null,
-  content: null,
-  provenance: null,
-  verification: null,
-  message: "",
-  attempts: 0
-};
-
-function setTraceState(state, message) {
-  traceViewer.state = state;
-  traceViewer.message = message || "";
-  renderTraceViewer();
-}
-
-// Provenance fields we surface. These are descriptive metadata only; a valid
-// signature proves integrity/authenticity of the payload, NOT that the
-// strategy is economically sound.
-const PROVENANCE_FIELDS = [
-  ["registry", "Registry"],
-  ["agent", "Agent"],
-  ["key_identity", "Key identity"],
-  ["hash", "Hash"],
-  ["schema_version", "Schema version"]
+const PRICE_STALE_MS = 5 * 60 * 1000;
+const PRICE_WINDOWS = [
+  { key: "1h", label: "1h", ms: 60 * 60 * 1000 },
+  { key: "24h", label: "24h", ms: 24 * 60 * 60 * 1000 },
+  { key: "7d", label: "7d", ms: 7 * 24 * 60 * 60 * 1000 }
 ];
 
-function renderProvenance(container, provenance) {
-  container.textContent = "";
-  if (!provenance) return;
-  const dl = document.createElement("dl");
-  dl.className = "trace-provenance";
-  PROVENANCE_FIELDS.forEach(([key, label]) => {
-    const dt = document.createElement("dt");
-    dt.textContent = label;
-    const dd = document.createElement("dd");
-    const value = provenance[key];
-    dd.textContent = value === undefined || value === null || value === "" ? "—" : String(value);
-    dl.appendChild(dt);
-    dl.appendChild(dd);
-  });
-  container.appendChild(dl);
+const priceHistory = {
+  state: PRICE_STATES.loading,
+  marketId: null,
+  windowKey: "24h",
+  data: null,
+  message: ""
+};
+
+function formatPrice(value, unit) {
+  if (value === undefined || value === null || value === "") return "—";
+  const num = Number(value);
+  if (!Number.isFinite(num)) return "—";
+  return `${num.toLocaleString(undefined, { maximumFractionDigits: 4 })}${unit ? ` ${unit}` : ""}`;
 }
 
-function renderVerification(container, verification) {
+function isPriceStale(data) {
+  if (!data || !data.ledger_time) return true;
+  const ts = new Date(data.ledger_time).getTime();
+  if (Number.isNaN(ts)) return true;
+  return Date.now() - ts > PRICE_STALE_MS;
+}
+
+function normalizeObservations(observations) {
+  if (!Array.isArray(observations)) return [];
+  return observations
+    .filter((o) => o && o.timestamp && Number.isFinite(Number(o.price)))
+    .map((o) => ({ timestamp: new Date(o.timestamp).getTime(), price: Number(o.price), twap: o.twap === undefined ? null : Number(o.twap) }))
+    .filter((o) => Number.isFinite(o.timestamp))
+    .sort((a, b) => a.timestamp - b.timestamp);
+}
+
+function renderPriceChart(container, observations, unit) {
   container.textContent = "";
-  if (!verification) return;
-  const badge = document.createElement("span");
-  badge.className = "trace-verification";
-  badge.dataset.result = verification.result;
-  badge.textContent = verification.result === "verified" ? "Signature verified" : "Signature verification failed";
-  container.appendChild(badge);
+  if (!observations || observations.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "price-empty";
+    empty.textContent = "No verified price observations in this window.";
+    container.appendChild(empty);
+    return;
+  }
+  const width = 640;
+  const height = 220;
+  const pad = 32;
+  const prices = observations.map((o) => o.price);
+  const min = Math.min(...prices);
+  const max = Math.max(...prices);
+  const span = max - min || 1;
+  const x = (i) => pad + (i / Math.max(1, observations.length - 1)) * (width - pad * 2);
+  const y = (p) => height - pad - ((p - min) / span) * (height - pad * 2);
+
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `Spot and TWAP price history, ${observations.length} observations, units ${unit || "price"}`);
+  svg.classList.add("price-chart");
+
+  // Client-side interpolation between on-chain observations (dashed, labelled).
+  const interp = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+  interp.setAttribute("points", observations.map((o, i) => `${x(i)},${y(o.price)}`).join(" "));
+  interp.setAttribute("fill", "none");
+  interp.setAttribute("stroke", "currentColor");
+  interp.setAttribute("stroke-dasharray", "4 4");
+  interp.setAttribute("stroke-opacity", "0.5");
+  interp.setAttribute("aria-hidden", "true");
+  svg.appendChild(interp);
+
+  // On-chain observations (solid points).
+  observations.forEach((o, i) => {
+    const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    dot.setAttribute("cx", x(i));
+    dot.setAttribute("cy", y(o.price));
+    dot.setAttribute("r", "3");
+    dot.setAttribute("fill", "currentColor");
+    svg.appendChild(dot);
+  });
+
+  container.appendChild(svg);
+
+  const legend = document.createElement("p");
+  legend.className = "price-legend";
+  legend.textContent = `Solid points: on-chain observations. Dashed line: client-side interpolation. Units: ${unit || "price"}.`;
+  container.appendChild(legend);
+}
+
+function renderPriceState(container, state, message) {
+  container.textContent = "";
   const note = document.createElement("p");
-  note.className = "trace-verification-note";
-  note.textContent = "A valid signature proves payload integrity and signer identity only; it does not imply the strategy is economically sound.";
+  note.className = `price-state price-state-${state}`;
+  note.setAttribute("role", state === "error" ? "alert" : "status");
+  note.textContent = message;
   container.appendChild(note);
 }
 
-function renderTraceViewer() {
-  const root = document.querySelector("#trace-viewer");
-  if (!root) return;
-  const status = root.querySelector("#trace-status");
-  const body = root.querySelector("#trace-body");
-  const retry = root.querySelector("#trace-retry");
-  const provenanceEl = root.querySelector("#trace-provenance");
-  const verificationEl = root.querySelector("#trace-verification");
-  const exportBtn = root.querySelector("#trace-export");
-  if (!status || !body) return;
+async function loadPriceHistory(marketId, windowKey) {
+  const container = document.querySelector("#price-history");
+  if (!container) return;
+  priceHistory.marketId = marketId;
+  priceHistory.windowKey = windowKey || priceHistory.windowKey;
+  priceHistory.state = PRICE_STATES.loading;
+  renderPriceState(container, "loading", "Loading verified price history…");
 
-  status.dataset.state = traceViewer.state;
-  status.textContent = traceViewer.message;
-  body.textContent = "";
-  if (provenanceEl) renderProvenance(provenanceEl, traceViewer.provenance);
-  if (verificationEl) renderVerification(verificationEl, traceViewer.verification);
-  if (retry) retry.hidden = traceViewer.state !== TRACE_STATES.unavailable && traceViewer.state !== TRACE_STATES.error;
-  if (exportBtn) exportBtn.hidden = traceViewer.state !== TRACE_STATES.verified;
-
-  if (traceViewer.state === TRACE_STATES.verified && traceViewer.content) {
-    const pre = document.createElement("pre");
-    pre.className = "trace-content";
-    pre.textContent = JSON.stringify(traceViewer.content, null, 2);
-    body.appendChild(pre);
-  }
-}
-
-// Deterministic verification: recompute the SHA-256 of the canonical trace
-// payload and compare it to the hash the server signed. A mismatch means the
-// content is invalid and must not be displayed.
-async function sha256Hex(text) {
-  const data = new TextEncoder().encode(text);
-  const digest = await crypto.subtle.digest("SHA-256", data);
-  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function verifyTrace(payload) {
-  if (!payload || typeof payload !== "object") return false;
-  if (!payload.content || !payload.hash) return false;
-  const canonical = typeof payload.content === "string" ? payload.content : JSON.stringify(payload.content);
-  const expected = await sha256Hex(canonical);
-  return expected === payload.hash;
-}
-
-// Build an offline-verifiable evidence bundle: the raw payload plus the
-// provenance and verification result, so an operator can re-check the hash
-// and signature without trusting this UI.
-function buildEvidenceExport() {
-  return {
-    trace_id: traceViewer.traceId,
-    exported_at: new Date().toISOString(),
-    provenance: traceViewer.provenance,
-    verification: traceViewer.verification,
-    content: traceViewer.content
-  };
-}
-
-function exportEvidence() {
-  if (traceViewer.state !== TRACE_STATES.verified) return;
-  const blob = new Blob([JSON.stringify(buildEvidenceExport(), null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `trace-evidence-${traceViewer.traceId || "unknown"}.json`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
-}
-
-async function loadTrace(traceId, { retry = false } = {}) {
-  traceViewer.traceId = traceId;
-  traceViewer.content = null;
-  traceViewer.provenance = null;
-  traceViewer.verification = null;
-  traceViewer.attempts = retry ? traceViewer.attempts + 1 : 0;
-  if (retry) setTraceState(TRACE_STATES.retrying, `Retrying trace fetch (attempt ${traceViewer.attempts + 1})…`);
-  else setTraceState(TRACE_STATES.idle, "Requesting trace…");
-
-  let response;
+  const win = PRICE_WINDOWS.find((w) => w.key === priceHistory.windowKey) || PRICE_WINDOWS[1];
+  const since = new Date(Date.now() - win.ms).toISOString();
   try {
-    response = await fetch(`${apiBase}/traces/${encodeURIComponent(traceId)}`, {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(8000)
-    });
-  } catch {
-    setTraceState(TRACE_STATES.unavailable, "Trace service unavailable. Retry when the API is reachable.");
-    return;
-  }
+    const response = await fetch(
+      `${apiBase}/markets/${encodeURIComponent(marketId)}/price-history?window=${win.key}&since=${encodeURIComponent(since)}`,
+      { signal: AbortSignal.timeout(5000) }
+    );
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    priceHistory.data = data;
 
-  if (response.status === 402) {
-    setTraceState(TRACE_STATES.payment_required, "Payment required (x402). Complete payment to view this trace.");
-    return;
+    if (data.unsupported) {
+      priceHistory.state = PRICE_STATES.error;
+      renderPriceState(container, "error", "Price history is unsupported for this market.");
+      return;
+    }
+    const observations = normalizeObservations(data.observations);
+    if (observations.length === 0) {
+      priceHistory.state = PRICE_STATES.empty;
+      renderPriceState(container, "empty", "No verified price observations in this window.");
+      return;
+    }
+    if (isPriceStale(data)) {
+      priceHistory.state = PRICE_STATES.stale;
+      renderPriceState(container, "stale", `Price history is stale (last ledger ${formatLedgerTime(data.ledger_time)}).`);
+      return;
+    }
+    if (data.partial) {
+      priceHistory.state = PRICE_STATES.partial;
+      renderPriceState(container, "partial", "Partial price history: some observations are missing.");
+    } else {
+      priceHistory.state = PRICE_STATES.ready;
+    }
+    renderPriceChart(container, observations, data.unit);
+  } catch (err) {
+    priceHistory.state = PRICE_STATES.error;
+    renderPriceState(container, "error", `Unable to load price history: ${err.message}. Retry when the indexer is available.`);
   }
-  if (response.status === 404) {
-    setTraceState(TRACE_STATES.unavailable, "Trace not found or not yet available.");
-    return;
-  }
-  if (!response.ok) {
-    setTraceState(TRACE_STATES.error, `Trace request failed (HTTP ${response.status}).`);
-    return;
-  }
-
-  let payload;
-  try {
-    payload = await response.json();
-  } catch {
-    setTraceState(TRACE_STATES.invalid, "Trace response could not be parsed; content withheld.");
-    return;
-  }
-
-  setTraceState(TRACE_STATES.verifying, "Verifying trace hash and signature…");
-  let ok = false;
-  try {
-    ok = await verifyTrace(payload);
-  } catch {
-    ok = false;
-  }
-  if (!ok) {
-    traceViewer.provenance = payload && payload.provenance ? payload.provenance : null;
-    traceViewer.verification = { result: "failed" };
-    setTraceState(TRACE_STATES.invalid, "Trace failed hash/signature verification; content withheld.");
-    return;
-  }
-
-  traceViewer.content = payload.content;
-  traceViewer.provenance = payload.provenance || null;
-  traceViewer.verification = { result: "verified" };
-  setTraceState(TRACE_STATES.verified, "Verified trace content.");
 }
 
-const traceForm = document.querySelector("#trace-form");
-if (traceForm) {
-  traceForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const input = traceForm.querySelector("#trace-id");
-    const traceId = input && input.value.trim();
-    if (!traceId) return;
-    loadTrace(traceId);
-  });
-}
-const traceRetry = document.querySelector("#trace-retry");
-if (traceRetry) {
-  traceRetry.addEventListener("click", () => {
-    if (traceViewer.traceId) loadTrace(traceViewer.traceId, { retry: true });
-  });
-}
-const traceExport = document.querySelector("#trace-export");
-if (traceExport) {
-  traceExport.addEventListener("click", exportEvidence);
-}
-renderTraceViewer();
-// ------------------------------------------------------------------------
+// --- Exposure dashboard (#403) -------------------------------------------
+// Renders total treasury exposure, per-market risk, capital breakdown and daily
+// usage from the authoritative exposure view. Every value is labelled with its
+// valuation assumptions and the source ledger/time so operators can judge
+// freshness. Fixtures are never substituted for live data: loading, empty,
+// stale, partial and dependency-error states are each surfaced explicitly.
 
-// --- Live market loading (#101) -----------------------------------------
-// All market rows come from the indexer/read API. Fixture rows are never
-// rendered as live data. The function surfaces four explicit states:
-//   loading  — request in flight
-//   loaded   — rows rendered from indexer response
-//   empty    — indexer returned an empty list
-//   stale    — indexer responded but ledger freshness metadata is stale
-//   error    — network or parse failure, with a retry affordance
-// Never falls back to hardcoded data after any failure state.
-
-const MARKET_LIST_STATES = {
+const EXPOSURE_STATES = {
   loading: "loading",
-  loaded: "loaded",
+  ready: "ready",
   empty: "empty",
   stale: "stale",
+  partial: "partial",
   error: "error"
 };
 
-// Age threshold (ms) beyond which we treat the indexed data as stale.
-const STALE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+const EXPOSURE_STALE_MS = 5 * 60 * 1000;
+const EXPOSURE_PAGE_SIZE = 10;
 
-const marketList = document.querySelector("#market-list");
-const marketListStatus = document.querySelector("#market-list-status");
-const marketListMessage = document.querySelector("#market-list-message");
-const marketListRetry = document.querySelector("#market-list-retry");
-const ledgerFreshness = document.querySelector("#ledger-freshness");
-const ledgerSequenceEl = document.querySelector("#ledger-sequence");
-const ledgerIndexedAtEl = document.querySelector("#ledger-indexed-at");
-const ledgerStalenessEl = document.querySelector("#ledger-staleness");
+const exposureDashboard = {
+  state: EXPOSURE_STATES.loading,
+  data: null,
+  message: "",
+  sortKey: "market_id",
+  sortDir: "asc",
+  page: 1
+};
 
-function setMarketListState(state, message) {
-  if (marketListStatus) {
-    marketListStatus.dataset.state = state;
+function formatExposureAmount(value, asset) {
+  if (value === undefined || value === null || value === "") return "—";
+  const num = Number(value);
+  if (!Number.isFinite(num)) return "—";
+  return `${num.toLocaleString(undefined, { maximumFractionDigits: 2 })}${asset ? ` ${asset}` : ""}`;
+}
+
+function formatLedgerTime(iso) {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleString();
+}
+
+function isExposureStale(data) {
+  if (!data || !data.ledger_time) return true;
+  const ts = new Date(data.ledger_time).getTime();
+  if (Number.isNaN(ts)) return true;
+  return Date.now() - ts > EXPOSURE_STALE_MS;
+}
+
+function sortExposureMarkets(markets) {
+  const { sortKey, sortDir } = exposureDashboard;
+  const dir = sortDir === "desc" ? -1 : 1;
+  return [...markets].sort((a, b) => {
+    const av = a?.[sortKey];
+    const bv = b?.[sortKey];
+    if (av === undefined || av === null) return 1;
+    if (bv === undefined || bv === null) return -1;
+    if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+    return String(av).localeCompare(String(bv)) * dir;
+  });
+}
+
+function renderExposureMarkets(container, markets) {
+  container.textContent = "";
+  if (!markets || markets.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "exposure-empty";
+    empty.textContent = "No markets reported in the exposure view.";
+    container.appendChild(empty);
+    return;
   }
-  if (marketListMessage) {
-    marketListMessage.textContent = message || "";
-  }
-  if (marketListRetry) {
-    marketListRetry.hidden = state !== MARKET_LIST_STATES.error && state !== MARKET_LIST_STATES.stale;
-  }
-}
+  const sorted = sortExposureMarkets(markets);
+  const totalPages = Math.max(1, Math.ceil(sorted.length / EXPOSURE_PAGE_SIZE));
+  exposureDashboard.page = Math.min(Math.max(1, exposureDashboard.page), totalPages);
+  const start = (exposureDashboard.page - 1) * EXPOSURE_PAGE_SIZE;
+  const pageRows = sorted.slice(start, start + EXPOSURE_PAGE_SIZE);
 
-function iconForMarket(market) {
-  const change = typeof market.change === "number" ? market.change : 0;
-  if (change > 0) return { symbol: "↑", cssClass: "coral" };
-  if (change < 0) return { symbol: "↓", cssClass: "green" };
-  return { symbol: "=", cssClass: "gold" };
-}
-
-function formatTimeToClose(closeTime) {
-  if (closeTime == null) return "Unknown close time";
-  const ms = new Date(closeTime).getTime() - Date.now();
-  if (Number.isNaN(ms)) return "Unknown close time";
-  if (ms <= 0) return "Closed";
-  const totalSec = Math.floor(ms / 1000);
-  const days = Math.floor(totalSec / 86400);
-  const hours = Math.floor((totalSec % 86400) / 3600);
-  return `Closes in ${days}d ${String(hours).padStart(2, "0")}h`;
-}
-
-function formatPriceCents(price) {
-  if (price == null || !Number.isFinite(price)) return "—";
-  return `${Math.round(price * 100)}¢`;
-}
-
-function formatChangePct(change) {
-  if (change == null || !Number.isFinite(change)) return "";
-  const sign = change >= 0 ? "+" : "−";
-  return `${sign}${Math.abs(change).toFixed(1)}%`;
-}
-
-function buildMarketRow(market) {
-  const { symbol, cssClass } = iconForMarket(market);
-  const timeLabel = formatTimeToClose(market.closeTime);
-  const indexLabel = market.index != null ? `#${String(market.index).padStart(4, "0")}` : "";
-  const priceCents = formatPriceCents(market.yesPrice);
-  const changePct = formatChangePct(market.change);
-  const changeClass = market.change >= 0 ? "positive" : "negative";
-
-  const button = document.createElement("button");
-  button.className = "market-row";
-  button.type = "button";
-  button.dataset.market = market.id;
-  button.dataset.marketTitle = market.title;
-  button.setAttribute("aria-pressed", "false");
-  button.setAttribute(
-    "aria-label",
-    `${market.title}${timeLabel ? ", " + timeLabel : ""}${indexLabel ? ", market " + indexLabel : ""}${priceCents !== "—" ? ", YES price " + priceCents : ""}`
-  );
-
-  const icon = document.createElement("span");
-  icon.className = `market-icon ${cssClass}`;
-  icon.setAttribute("aria-hidden", "true");
-  icon.textContent = symbol;
-
-  const copy = document.createElement("span");
-  copy.className = "market-copy";
-  copy.innerHTML = `<strong>${escapeHtml(market.title)}</strong><small>${escapeHtml(timeLabel)}${indexLabel ? " · " + escapeHtml(indexLabel) : ""}</small>`;
-
-  const priceEl = document.createElement("span");
-  priceEl.className = "market-price";
-  priceEl.innerHTML = `<strong>${escapeHtml(priceCents)}</strong><small>YES${changePct ? ` <span class="${changeClass}">${escapeHtml(changePct)}</span>` : ""}</small>`;
-
-  button.append(icon, copy, priceEl);
-
-  button.addEventListener("click", () => {
-    document.querySelectorAll(".market-row").forEach((item) => {
-      item.classList.remove("selected");
-      item.setAttribute("aria-pressed", "false");
+  const table = document.createElement("table");
+  table.className = "exposure-table";
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  [
+    ["market_id", "Market"],
+    ["risk", "Risk"],
+    ["exposure", "Exposure"],
+    ["status", "Status"]
+  ].forEach(([key, label]) => {
+    const th = document.createElement("th");
+    th.scope = "col";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = label;
+    btn.addEventListener("click", () => {
+      if (exposureDashboard.sortKey === key) {
+        exposureDashboard.sortDir = exposureDashboard.sortDir === "asc" ? "desc" : "asc";
+      } else {
+        exposureDashboard.sortKey = key;
+        exposureDashboard.sortDir = "asc";
+      }
+      renderExposureMarkets(container, markets);
     });
-    button.classList.add("selected");
-    button.setAttribute("aria-pressed", "true");
-    const selectedMarketEl = document.querySelector("#selected-market");
-    if (selectedMarketEl) selectedMarketEl.textContent = market.title;
-    const chartChangeEl = document.querySelector("#chart-change");
-    if (chartChangeEl) {
-      chartChangeEl.textContent = changePct;
-      chartChangeEl.className = `chart-change ${market.change >= 0 ? "positive" : "negative"}`;
-    }
-    loadLifecycle(market.id);
+    th.appendChild(btn);
+    headRow.appendChild(th);
   });
+  thead.appendChild(headRow);
+  table.appendChild(thead);
 
-  return button;
-}
-
-function escapeHtml(str) {
-  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-
-function renderLedgerFreshness(meta) {
-  if (!ledgerFreshness) return;
-  if (!meta) {
-    ledgerFreshness.hidden = true;
-    return;
-  }
-  ledgerFreshness.hidden = false;
-  if (ledgerSequenceEl) ledgerSequenceEl.textContent = meta.ledgerSequence != null ? String(meta.ledgerSequence) : "—";
-  if (ledgerIndexedAtEl) {
-    const ts = meta.indexedAt ? new Intl.DateTimeFormat([], { timeStyle: "medium" }).format(new Date(meta.indexedAt)) : "—";
-    ledgerIndexedAtEl.textContent = ts;
-  }
-  if (ledgerStalenessEl) {
-    const ageMs = meta.indexedAt ? Date.now() - new Date(meta.indexedAt).getTime() : Infinity;
-    if (ageMs > STALE_THRESHOLD_MS) {
-      ledgerStalenessEl.textContent = "Stale — data may not reflect current chain state";
-      ledgerStalenessEl.dataset.state = "stale";
-    } else {
-      ledgerStalenessEl.textContent = "Fresh";
-      ledgerStalenessEl.dataset.state = "fresh";
-    }
-  }
-}
-
-function renderMarketRows(markets) {
-  if (!marketList) return;
-  marketList.replaceChildren();
-  for (const market of markets) {
-    marketList.append(buildMarketRow(market));
-  }
-  // Auto-select the first row so the chart panel always has a market.
-  const first = marketList.querySelector(".market-row");
-  if (first) first.click();
-}
-
-async function loadMarkets({ retry = false } = {}) {
-  const { key: network, config } = getSelectedNetwork();
-  if (!config || !isValidManifest(config.manifest)) {
-    setMarketListState(MARKET_LIST_STATES.error, "Selected network has no validated deployment manifest. Market data unavailable.");
-    return;
-  }
-
-  setMarketListState(MARKET_LIST_STATES.loading, retry ? "Retrying market load…" : "Loading markets…");
-  if (marketList) marketList.replaceChildren();
-
-  let response;
-  try {
-    response = await fetch(`${apiBase}/markets?network=${encodeURIComponent(network)}`, {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(8000)
+  const tbody = document.createElement("tbody");
+  pageRows.forEach((m) => {
+    const tr = document.createElement("tr");
+    const cells = [
+      m.market_id ?? "—",
+      formatExposureAmount(m.risk),
+      formatExposureAmount(m.exposure, m.asset),
+      m.status ?? "—"
+    ];
+    cells.forEach((value) => {
+      const td = document.createElement("td");
+      td.textContent = String(value);
+      tr.appendChild(td);
     });
-  } catch {
-    setMarketListState(MARKET_LIST_STATES.error, "Market indexer unavailable. Retry when the API is reachable.");
-    return;
-  }
-
-  if (!response.ok) {
-    setMarketListState(MARKET_LIST_STATES.error, `Market indexer returned an error (HTTP ${response.status}). Retry to reload.`);
-    return;
-  }
-
-  let body;
-  try {
-    body = await response.json();
-  } catch {
-    setMarketListState(MARKET_LIST_STATES.error, "Market response could not be parsed. No market data displayed.");
-    return;
-  }
-
-  // The API must return { markets: [...], meta: { ledgerSequence, indexedAt } }.
-  // Any other shape is an error; we never infer or fill missing fields.
-  if (!body || !Array.isArray(body.markets)) {
-    setMarketListState(MARKET_LIST_STATES.error, "Market response has unexpected shape. No market data displayed.");
-    return;
-  }
-
-  const { markets, meta } = body;
-  renderLedgerFreshness(meta || null);
-
-  // Stale check: if freshness metadata is present and stale, surface a warning
-  // but still render the rows so the operator can see what was last indexed.
-  const ageMs = meta?.indexedAt ? Date.now() - new Date(meta.indexedAt).getTime() : 0;
-  const isStale = ageMs > STALE_THRESHOLD_MS;
-
-  if (markets.length === 0) {
-    setMarketListState(MARKET_LIST_STATES.empty, "No markets indexed on this network yet.");
-    return;
-  }
-
-  renderMarketRows(markets);
-
-  if (isStale) {
-    setMarketListState(
-      MARKET_LIST_STATES.stale,
-      `Market data is stale (indexed ${Math.floor(ageMs / 60000)} min ago). Retry to reload.`
-    );
-  } else {
-    setMarketListState(MARKET_LIST_STATES.loaded, `${markets.length} market${markets.length === 1 ? "" : "s"} loaded.`);
-  }
-}
-
-if (marketListRetry) {
-  marketListRetry.addEventListener("click", () => loadMarkets({ retry: true }));
-}
-
-walletButton.addEventListener("click", () => {
-  if (walletState.connected) {
-    disconnectWallet();
-  } else {
-    connectWallet();
-  }
-});
-document.querySelector("#refresh-button").addEventListener("click", () => {
-  checkApi();
-  loadMarkets({ retry: true });
-});
-
-if (networkSelect) {
-  networkSelect.addEventListener("change", (event) => {
-    applyNetwork(event.currentTarget.value);
-    loadMarkets();
+    tbody.appendChild(tr);
   });
-}
+  table.appendChild(tbody);
+  container.appendChild(table);
 
-// --- Safe quote / slippage / deadline transaction flow (#103) ---
-// All values come from the API (generated bindings/SDK helpers on the backend).
-// Nothing here is hardcoded or sample data; failures surface explicitly.
-
-const txStatus = document.querySelector("#tx-status");
-const tradeForm = document.querySelector("#trade-form");
-
-function setTxState(state, message) {
-  if (!txStatus) return;
-  txStatus.dataset.state = state;
-  txStatus.textContent = message;
-}
-
-function parseBounds(form) {
-  const slippage = Number(form.elements.slippage?.value);
-  const deadline = Number(form.elements.deadline?.value);
-  if (!Number.isFinite(slippage) || slippage < 0 || slippage > 50) {
-    throw new Error("Slippage must be an explicit value between 0 and 50 bps.");
-  }
-  if (!Number.isFinite(deadline) || deadline <= 0) {
-    throw new Error("Deadline must be an explicit positive number of seconds.");
-  }
-  return { slippageBps: Math.round(slippage), deadlineSeconds: Math.round(deadline) };
-}
-
-async function requestQuote({ market, side, amount, slippageBps, deadlineSeconds, network }) {
-  const response = await fetch(`${apiBase}/quote`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ market, side, amount, slippageBps, deadlineSeconds, network }),
-    signal: AbortSignal.timeout(5000)
+  const pager = document.createElement("div");
+  pager.className = "exposure-pager";
+  pager.setAttribute("role", "navigation");
+  pager.setAttribute("aria-label", "Exposure pagination");
+  const prev = document.createElement("button");
+  prev.type = "button";
+  prev.textContent = "Previous";
+  prev.disabled = exposureDashboard.page <= 1;
+  prev.addEventListener("click", () => {
+    exposureDashboard.page -= 1;
+    renderExposureMarkets(container, markets);
   });
-  if (!response.ok) throw new Error(`Quote failed (${response.status}).`);
-  const quote = await response.json();
-  if (!quote || quote.amountOut == null || !quote.quoteId) {
-    throw new Error("Quote response missing required fields.");
-  }
-  return quote;
-}
-
-async function simulateTrade(quote, network) {
-  const response = await fetch(`${apiBase}/simulate`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ quoteId: quote.quoteId, network }),
-    signal: AbortSignal.timeout(5000)
+  const next = document.createElement("button");
+  next.type = "button";
+  next.textContent = "Next";
+  next.disabled = exposureDashboard.page >= totalPages;
+  next.addEventListener("click", () => {
+    exposureDashboard.page += 1;
+    renderExposureMarkets(container, markets);
   });
-  if (!response.ok) throw new Error(`Simulation failed (${response.status}).`);
-  const result = await response.json();
-  if (!result || result.success !== true) {
-    throw new Error(result?.error || "Simulation rejected the transaction.");
-  }
-  return result;
+  const info = document.createElement("span");
+  info.textContent = `Page ${exposureDashboard.page} of ${totalPages} (${sorted.length} markets)`;
+  pager.append(prev, info, next);
+  container.appendChild(pager);
 }
-
-async function submitTrade(quote, network) {
-  const response = await fetch(`${apiBase}/trade`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ quoteId: quote.quoteId, network }),
-    signal: AbortSignal.timeout(15000)
-  });
-  if (!response.ok) throw new Error(`Transaction failed (${response.status}).`);
-  const result = await response.json();
-  if (!result || !result.hash) throw new Error("Transaction response missing hash.");
-  return result;
-}
-
-if (tradeForm) {
-  tradeForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const { key: network, config } = getSelectedNetwork();
-    if (!config || !isValidManifest(config.manifest)) {
-      setTxState("failure", "Selected network has no validated deployment manifest. Transactions blocked.");
-      return;
-    }
-    const market = document.querySelector("#selected-market")?.textContent;
-    const side = form.elements.side?.value;
-    const amount = Number(form.elements.amount?.value);
-    if (!market || !side || !Number.isFinite(amount) || amount <= 0) {
-      setTxState("failure", "Select a market and enter a positive amount.");
-      return;
-    }
-    try {
-      const bounds = parseBounds(form);
-      setTxState("pending", "Requesting quote…");
-      const quote = await requestQuote({ market, side, amount, ...bounds, network });
-      setTxState("pending", `Quoted ${quote.amountOut}. Simulating…`);
-      await simulateTrade(quote, network);
-      setTxState("pending", "Submitting transaction…");
-      const result = await submitTrade(quote, network);
-      setTxState("success", `Submitted: ${result.hash}`);
-    } catch (error) {
-      setTxState("failure", error.message || "Transaction failed.");
-    }
-  });
-}
-
-// --- Market lifecycle & resolution evidence panel (#113) ---
-// Every field is sourced from the indexer/chain via the API. No sample data is
-// rendered as live; missing or unverifiable fields surface explicit failures.
-
-const lifecyclePanel = document.querySelector("#lifecycle-panel");
-const lifecycleStatus = document.querySelector("#lifecycle-status");
-
-function setLifecycleState(state, message) {
-  if (!lifecycleStatus) return;
-  lifecycleStatus.dataset.state = state;
-  lifecycleStatus.textContent = message;
-}
-
-function formatTimestamp(value) {
-  if (value == null) return null;
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return null;
-  return new Intl.DateTimeFormat([], { dateStyle: "medium", timeStyle: "short" }).format(date);
-}
-
-function renderEvidenceLinks(container, evidence) {
-  container.replaceChildren();
-  if (!Array.isArray(evidence) || evidence.length === 0) {
-    const empty = document.createElement("li");
-    empty.textContent = "No evidence links provided.";
-    container.append(empty);
-    return;
-  }
-  for (const item of evidence) {
-    if (!item || typeof item.url !== "string" || !/^https?:\/\//.test(item.url)) {
-      const invalid = document.createElement("li");
-      invalid.textContent = "Unverifiable evidence entry omitted.";
-      container.append(invalid);
-      continue;
-    }
-    const li = document.createElement("li");
-    const link = document.createElement("a");
-    link.href = item.url;
-    link.rel = "noopener noreferrer";
-    link.target = "_blank";
-    link.textContent = item.label || item.url;
-    li.append(link);
-    container.append(li);
-  }
-}
-
-function renderLifecycle(data) {
-  if (!lifecyclePanel) return;
-  const fields = {
-    "lifecycle-close-time": formatTimestamp(data.closeTime),
-    "lifecycle-rule": data.resolutionRule ?? null,
-    "lifecycle-rule-version": data.resolutionRuleVersion ?? null,
-    "lifecycle-proposal": data.proposal ?? null,
-    "lifecycle-dispute-deadline": formatTimestamp(data.disputeDeadline),
-    "lifecycle-fallback-time": formatTimestamp(data.fallbackTime),
-    "lifecycle-outcome": data.finalOutcome ?? null
-  };
-  for (const [id, value] of Object.entries(fields)) {
-    const el = document.querySelector(`#${id}`);
-    if (!el) continue;
-    el.textContent = value == null ? "Unavailable" : String(value);
-    el.dataset.missing = value == null ? "true" : "false";
-  }
-  const evidenceList = document.querySelector("#lifecycle-evidence");
-  if (evidenceList) renderEvidenceLinks(evidenceList, data.evidence);
-}
-
-async function loadLifecycle(market) {
-  if (!lifecyclePanel) return;
-  if (!market) {
-    setLifecycleState("failure", "No market selected.");
-    return;
-  }
-  const { key: network, config } = getSelectedNetwork();
-  if (!config || !isValidManifest(config.manifest)) {
-    setLifecycleState("failure", "Selected network has no validated deployment manifest. Lifecycle data unavailable.");
-    return;
-  }
-  setLifecycleState("pending", "Loading lifecycle evidence…");
-  try {
-    const response = await fetch(
-      `${apiBase}/markets/${encodeURIComponent(market)}/lifecycle?network=${encodeURIComponent(network)}`,
-      { signal: AbortSignal.timeout(5000) }
-    );
-    if (!response.ok) throw new Error(`Lifecycle request failed (${response.status}).`);
-    const data = await response.json();
-    if (!data || data.verified !== true) {
-      throw new Error("Lifecycle data could not be verified against chain/indexer state.");
-    }
-    renderLifecycle(data);
-    setLifecycleState("ready", "Lifecycle evidence verified.");
-  } catch (error) {
-    setLifecycleState("failure", error.message || "Failed to load lifecycle evidence.");
-  }
-}
-
-updateClock();
-setInterval(updateClock, 1000);
-checkApi();
-applyNetwork(getSelectedNetwork().key);
-loadMarkets();
