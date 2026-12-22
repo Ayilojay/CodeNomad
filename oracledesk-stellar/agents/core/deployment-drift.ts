@@ -573,3 +573,5 @@ export interface DriftCheckOptions {
  * Returns a full `DriftReport`; never throws.
  *
  * The network passphrase is not re-verified here (that is `l
+
+/* … truncated 4510 chars — edit only what you need near the top … */

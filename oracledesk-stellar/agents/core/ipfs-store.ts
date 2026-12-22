@@ -239,43 +239,64 @@ export class TraceAvailabilityChecker {
   }
 
   /**
-   * Probes every configured gateway for `cid` and verifies served bytes
-   * against `traceHash`. Never throws for gateway failures; those are
-   * reported as `missing`/`tampered` probes.
+   * Probes every configured gateway for `ref.cid` and verifies the served
+   * bytes against `ref.traceHash`. Never throws for gateway failures: each
+   * outcome is captured in the returned evidence so callers can report it.
    */
-  async check(cid: string, traceHash: string, signal?: AbortSignal): Promise<TraceAvailabilityEvidence> {
-    const probes: GatewayProbeResult[] = [];
-    for (const gateway of this.gateways) {
-      probes.push(await this.probeGateway(gateway, cid, traceHash, signal));
-    }
+  async check(ref: { cid: string; traceHash: string }): Promise<TraceAvailabilityEvidence> {
+    const expected = ref.traceHash.toLowerCase();
+    const probes = await Promise.all(
+      this.gateways.map((gateway) => this.probe(gateway, ref.cid, expected)),
+    );
     const available = probes.some((p) => p.status === "available");
     const tampered = probes.some((p) => p.status === "tampered");
-    return { cid, traceHash, available, tampered, probes, checkedAt: new Date().toISOString() };
+    return {
+      cid: ref.cid,
+      traceHash: ref.traceHash,
+      available,
+      tampered,
+      probes,
+      checkedAt: new Date().toISOString(),
+    };
   }
 
-  private async probeGateway(
-    gateway: string,
-    cid: string,
-    traceHash: string,
-    signal?: AbortSignal,
-  ): Promise<GatewayProbeResult> {
+  /**
+   * Samples a batch of trace references and returns evidence for each. Order
+   * is preserved so callers can correlate results with their input list.
+   */
+  async sample(refs: Array<{ cid: string; traceHash: string }>): Promise<TraceAvailabilityEvidence[]> {
+    const out: TraceAvailabilityEvidence[] = [];
+    for (const ref of refs) {
+      out.push(await this.check(ref));
+    }
+    return out;
+  }
+  const sorted = [...entries].sort((a, b) => (a.cid < b.cid ? -1 : a.cid > b.cid ? 1 : 0));
+  const manifestHash = createHash("sha256").update(canonicalEntries(entries)).digest("hex");
+  return { version: 1, createdAt, entries: sorted, manifestHash };
+}
+
+  private async probe(gateway: string, cid: string, expectedHash: string): Promise<GatewayProbeResult> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    const onAbort = () => controller.abort();
-    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const res = await this.fetchImpl(gatewayUrl(gateway, cid), { signal: controller.signal });
       if (!res.ok) {
-        return { gateway, status: "missing", httpStatus: res.status, reason: `HTTP ${res.status}` };
+        return {
+          gateway,
+          status: "missing",
+          httpStatus: res.status,
+          reason: `gateway responded ${res.status}`,
+        };
       }
       const bytes = new Uint8Array(await res.arrayBuffer());
       const digestHex = createHash("sha256").update(bytes).digest("hex");
-      if (digestHex !== traceHash.toLowerCase()) {
+      if (digestHex !== expectedHash) {
         return {
           gateway,
           status: "tampered",
           httpStatus: res.status,
-          reason: `served bytes hash to ${digestHex}, expected ${traceHash}`,
+          reason: `served bytes hash to ${digestHex}, expected ${expectedHash}`,
         };
       }
       return { gateway, status: "available", httpStatus: res.status };
@@ -283,116 +304,6 @@ export class TraceAvailabilityChecker {
       return { gateway, status: "missing", reason: errorText(err) };
     } finally {
       clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    }
-  }
-}
-
-/**
- * One entry in a verifiable archive manifest: the durable, content-addressed
- * record of a published trace or Merkle batch. `cid` and `traceHash` are the
- * on-chain identity; `bytes` is optional inline content so an archive can be
- * restored without any gateway.
- */
-export interface ArchiveManifestEntry {
-  /** CIDv1 raw multihash of the content. */
-  cid: string;
-  /** `sha256(bytes)` published on-chain as `trace_hash`. */
-  traceHash: string;
-  /** Byte length of the content, for oversized-reference checks. */
-  size: number;
-  /** Optional chain link: the ledger/event index this entry was derived from. */
-  chainLink?: { ledger: number; eventIndex: number };
-  /** Optional Merkle batch root this entry belongs to. */
-  batchRoot?: string;
-  /** Optional Merkle proof (sibling hashes, hex) for batch membership. */
-  merkleProof?: string[];
-  /** Optional inline content (base64) enabling gateway-free restore. */
-  contentBase64?: string;
-}
-
-/**
- * A verifiable archive manifest for a set of trace batches. The manifest is
- * deterministic: entries are sorted by `cid`, and `manifestHash` is the
- * sha256 of the canonical JSON of the sorted entries, so two archives of the
- * same content produce identical hashes.
- */
-export interface ArchiveManifest {
-  version: 1;
-  createdAt: string;
-  entries: ArchiveManifestEntry[];
-  /** sha256 of canonical JSON of `entries` (sorted by cid). */
-  manifestHash: string;
-}
-
-function canonicalEntries(entries: ArchiveManifestEntry[]): string {
-  const sorted = [...entries].sort((a, b) => (a.cid < b.cid ? -1 : a.cid > b.cid ? 1 : 0));
-  return JSON.stringify(sorted);
-}
-
-/**
- * Builds a deterministic, verifiable archive manifest from entries. Rejects
- * malformed or oversized content references so a bad entry can never produce
- * a manifest that claims to archive content it cannot verify.
- */
-export async function buildArchiveManifest(
-  entries: ArchiveManifestEntry[],
-  createdAt: string = new Date().toISOString(),
-): Promise<ArchiveManifest> {
-  for (const e of entries) {
-    if (!e.cid || !e.traceHash) {
-      throw new TraceStoreIntegrityError("archive entry requires cid and traceHash");
-    }
-    if (e.size < 0 || e.size > MAX_TRACE_BYTES) {
-      throw new TraceStoreIntegrityError(`archive entry size ${e.size} out of bounds`);
-    }
-    if (e.contentBase64 !== undefined) {
-      const bytes = Buffer.from(e.contentBase64, "base64");
-      if (bytes.length > MAX_TRACE_BYTES) {
-        throw new TraceStoreIntegrityError("archive entry content exceeds MAX_TRACE_BYTES");
-      }
-      const digestHex = createHash("sha256").update(bytes).digest("hex");
-      if (digestHex !== e.traceHash.toLowerCase()) {
-        throw new TraceStoreIntegrityError(
-          `archive entry content hash ${digestHex} does not match traceHash ${e.traceHash}`,
-        );
-      }
-      const { cid } = await rawCidForBytes(bytes);
-      if (!sameCid(cid, e.cid)) {
-        throw new TraceStoreIntegrityError(`archive entry cid ${e.cid} does not match content cid ${cid}`);
-      }
-    }
-  }
-  const sorted = [...entries].sort((a, b) => (a.cid < b.cid ? -1 : a.cid > b.cid ? 1 : 0));
-  const manifestHash = createHash("sha256").update(canonicalEntries(entries)).digest("hex");
-  return { version: 1, createdAt, entries: sorted, manifestHash };
-}
-
-/**
- * Verifies an archive manifest: recomputes `manifestHash` and, for every entry
- * with inline content, re-checks the content hash and CID. Returns the list of
- * problems; an empty list means the manifest is internally consistent.
- */
-export async function verifyArchiveManifest(manifest: ArchiveManifest): Promise<string[]> {
-  const problems: string[] = [];
-  const expectedHash = createHash("sha256").update(canonicalEntries(manifest.entries)).digest("hex");
-  if (expectedHash !== manifest.manifestHash) {
-    problems.push(`manifestHash mismatch: expected ${expectedHash}, got ${manifest.manifestHash}`);
-  }
-  for (const e of manifest.entries) {
-    if (e.size < 0 || e.size > MAX_TRACE_BYTES) {
-      problems.push(`entry ${e.cid}: size ${e.size} out of bounds`);
-    }
-    if (e.contentBase64 !== undefined) {
-      const bytes = Buffer.from(e.contentBase64, "base64");
-      const digestHex = createHash("sha256").update(bytes).digest("hex");
-      if (digestHex !== e.traceHash.toLowerCase()) {
-        problems.push(`entry ${e.cid}: content hash ${digestHex} != traceHash ${e.traceHash}`);
-      }
-      const { cid } = await rawCidForBytes(bytes);
-      if (!sameCid(cid, e.cid)) {
-        problems.push(`entry ${e.cid}: content cid ${cid} != cid ${e.cid}`);
-      }
     }
   }
   return problems;
@@ -431,6 +342,21 @@ export async function recoverTraceContent(
     };
   }
   return resolveVerifiedTraceContent(verifier, { cid: entry.cid, traceHash: entry.traceHash }, signal);
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Reports availability failures from a batch of evidence without mutating any
+ * registry data. Returns the subset of evidence that is not fully available
+ * (missing on all gateways or tampered on any gateway).
+ */
+export function reportAvailabilityFailures(
+  evidence: TraceAvailabilityEvidence[],
+): TraceAvailabilityEvidence[] {
+  return evidence.filter((e) => !e.available || e.tampered);
 }
 
 function errorText(err: unknown): string {

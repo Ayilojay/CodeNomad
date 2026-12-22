@@ -7,6 +7,8 @@
   "scripts": {
     "start": "node server.mjs",
     "test": "node --test markets.test.mjs",
+    "test:browser": "node --test browser.test.mjs",
+    "test:ci": "node --test markets.test.mjs browser.test.mjs",
     "lint": "eslint .",
     "format": "prettier --check .",
     "format:write": "prettier --write ."

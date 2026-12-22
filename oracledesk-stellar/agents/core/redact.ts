@@ -226,3 +226,5 @@ export function normalizeObservations(
  *   payer must reconcile on-chain state before re-attempting payment.
  * - Sensitive internals (stack traces, internal identifiers, secrets, raw
  *   upstream payloads) are redacted from the pay
+
+/* … truncated 2235 chars — edit only what you need near the top … */
