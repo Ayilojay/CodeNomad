@@ -6,8 +6,8 @@
   "scripts": {
     "build": "tsc --noEmit",
     "start": "tsx server.ts",
-    "test": "tsx --test *.test.ts",
-    "coverage": "c8 --all --src . --reporter=lcovonly --reporter=text-summary --report-dir ../coverage/x402 --exclude '**/*.test.ts' --exclude 'node_modules/**' --exclude 'dist/**' --exclude '**/*.d.ts' tsx --test *.test.ts"
+    "test": "tsx --test --test-concurrency=1 *.test.ts",
+    "coverage": "c8 --all --src . --reporter=lcovonly --reporter=text-summary --report-dir ../coverage/x402 --exclude '**/*.test.ts' --exclude 'node_modules/**' --exclude 'dist/**' --exclude '**/*.d.ts' tsx --test --test-concurrency=1 *.test.ts"
   },
   "dependencies": {
     "@oracledesk/bindings-reasoning-registry": "file:../packages/bindings/reasoning-registry",

@@ -152,6 +152,192 @@ function defaultFactories(scope: { treasury?: string }): Record<string, TaskFact
 }
 
 // ---------------------------------------------------------------------------
+// Versioned runtime state files (issue #363)
+// ---------------------------------------------------------------------------
+
+/**
+ * Current on-disk state schema version. Bump this and add a sequential
+ * migration entry in STATE_MIGRATIONS whenever the persisted shape changes.
+ */
+export const STATE_SCHEMA_VERSION = 2;
+
+/** Number of previous state snapshots retained alongside the live file. */
+export const STATE_BACKUP_RETENTION = 3;
+
+/**
+ * A persisted intent that has not yet been resolved on-chain. `status`
+ * "submitted" means the submit result was ambiguous (timeout / RPC error) and
+ * must be reconciled before any new work is attempted; it is never blindly
+ * re-submitted.
+ */
+export interface PersistedIntent {
+  id: string;
+  status: "pending" | "submitted" | "confirmed" | "failed";
+  submittedAt?: number;
+  txHash?: string;
+}
+
+export interface RuntimeStateFile {
+  version: number;
+  intents: PersistedIntent[];
+  /** Free-form task bookkeeping (bounded, non-secret). */
+  tasks?: Record<string, unknown>;
+}
+
+export class StateVersionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StateVersionError";
+  }
+}
+
+type StateMigration = (raw: Record<string, unknown>) => Record<string, unknown>;
+
+/**
+ * Sequential migrations keyed by the version they upgrade FROM. Each step
+ * receives the previous shape and returns the next shape; the runner applies
+ * them in order until STATE_SCHEMA_VERSION is reached.
+ */
+export const STATE_MIGRATIONS: Record<number, StateMigration> = {
+  // v1 -> v2: intents were stored as a bare array of ids; promote to objects.
+  1: (raw) => {
+    const legacy = Array.isArray(raw.intents) ? raw.intents : [];
+    const intents: PersistedIntent[] = legacy.map((entry) => {
+      if (typeof entry === "string") return { id: entry, status: "pending" };
+      const obj = (entry ?? {}) as Record<string, unknown>;
+      return {
+        id: String(obj.id ?? ""),
+        status: (obj.status as PersistedIntent["status"]) ?? "pending",
+        submittedAt: typeof obj.submittedAt === "number" ? obj.submittedAt : undefined,
+        txHash: typeof obj.txHash === "string" ? obj.txHash : undefined,
+      };
+    });
+    return { ...raw, version: 2, intents };
+  },
+};
+
+function validateStateShape(raw: unknown): RuntimeStateFile {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new StateVersionError("state file is not a JSON object");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.version !== "number" || !Number.isInteger(obj.version) || obj.version < 1) {
+    throw new StateVersionError("state file is missing a valid integer version");
+  }
+  if (!Array.isArray(obj.intents)) {
+    throw new StateVersionError("state file is missing an intents array");
+  }
+  for (const intent of obj.intents) {
+    if (typeof intent !== "object" || intent === null) {
+      throw new StateVersionError("state file contains a malformed intent");
+    }
+    const i = intent as Record<string, unknown>;
+    if (typeof i.id !== "string" || i.id.length === 0) {
+      throw new StateVersionError("state file contains an intent without an id");
+    }
+    if (i.status !== "pending" && i.status !== "submitted" && i.status !== "confirmed" && i.status !== "failed") {
+      throw new StateVersionError(`state file contains an intent with unknown status ${String(i.status)}`);
+    }
+  }
+  return obj as unknown as RuntimeStateFile;
+}
+
+/**
+ * Parses and migrates a raw state file to the current schema version.
+ *
+ * Fails closed: a version newer than STATE_SCHEMA_VERSION (an unknown future
+ * version) or a corrupted/unparseable file throws StateVersionError so the
+ * caller never overwrites unresolved intents with a downgraded shape.
+ */
+export function migrateStateFile(rawText: string): RuntimeStateFile {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new StateVersionError("state file is not valid JSON");
+  }
+  let state = validateStateShape(parsed);
+  if (state.version > STATE_SCHEMA_VERSION) {
+    throw new StateVersionError(
+      `state file version ${state.version} is newer than supported version ${STATE_SCHEMA_VERSION}; refusing to overwrite`,
+    );
+  }
+  while (state.version < STATE_SCHEMA_VERSION) {
+    const step = STATE_MIGRATIONS[state.version];
+    if (!step) {
+      throw new StateVersionError(`no migration registered from state version ${state.version}`);
+    }
+    state = validateStateShape(step(state as unknown as Record<string, unknown>));
+  }
+  return state;
+}
+
+/**
+ * Atomically replaces the state file: writes a temp file in the same directory
+ * then renames it over the target, so a crash mid-write never leaves a
+ * truncated state file. Previous snapshots are retained up to
+ * STATE_BACKUP_RETENTION.
+ */
+export function writeStateFileAtomic(path: string, state: RuntimeStateFile, now: number = Date.now()): void {
+  const dir = path.slice(0, path.lastIndexOf("/") + 1) || "./";
+  const base = path.slice(path.lastIndexOf("/") + 1);
+  const tmp = `${dir}.${base}.tmp-${process.pid}-${now}`;
+  writeFileSync(tmp, JSON.stringify(state, null, 2));
+  try {
+    // Retain a timestamped backup of the previous file before replacing it.
+    try {
+      const previous = readFileSync(path, "utf8");
+      writeFileSync(`${dir}${base}.bak-${now}`, previous);
+    } catch {
+      // No previous file (first write) — nothing to back up.
+    }
+    renameSync(tmp, path);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // best effort cleanup
+    }
+    throw err;
+  }
+  pruneStateBackups(dir, base);
+}
+
+function pruneStateBackups(dir: string, base: string): void {
+  try {
+    const prefix = `${base}.bak-`;
+    const backups = readdirSync(dir)
+      .filter((name) => name.startsWith(prefix))
+      .sort()
+      .reverse();
+    for (const stale of backups.slice(STATE_BACKUP_RETENTION)) {
+      try {
+        unlinkSync(`${dir}${stale}`);
+      } catch {
+        // best effort retention
+      }
+    }
+  } catch {
+    // directory listing failure must not fail the write
+  }
+}
+
+/**
+ * Reconciles persisted intents on restart before any new work is scheduled.
+ * Intents whose submit result was ambiguous (status "submitted") are reported
+ * as uncertain and are never blindly re-submitted; the caller must resolve
+ * them against chain state first.
+ */
+export function reconcilePersistedIntents(state: RuntimeStateFile): {
+  unresolved: PersistedIntent[];
+  uncertain: PersistedIntent[];
+} {
+  const unresolved = state.intents.filter((i) => i.status === "pending" || i.status === "submitted");
+  const uncertain = state.intents.filter((i) => i.status === "submitted");
+  return { unresolved, uncertain };
+}
+
+// ---------------------------------------------------------------------------
 // Remote signing service operational controls (issue #68)
 // ---------------------------------------------------------------------------
 
@@ -193,214 +379,4 @@ export interface SigningResult {
 export interface SigningServiceOverrides {
   /** Verifies a bearer token. Default: deny everything (no token configured). */
   authenticate?: (token: string | undefined) => boolean | Promise<boolean>;
-  /** Performs the actual signing. Default: rejects (no signer wired). */
-  sign?: (payload: string) => Promise<string>;
-  /** Durable audit sink. Default: in-memory (tests only). */
-  audit?: SigningAuditSink;
-  /** Max payload bytes (default 8 KiB). */
-  maxBytes?: number;
-  /** Request timeout in ms (default 5s). */
-  timeoutMs?: number;
-  /** Replay window size (default 1024 ids). */
-  replayWindow?: number;
-  /** Clock injection for tests. */
-  now?: () => number;
-}
-
-/** In-memory audit sink used only when no durable sink is provided. */
-class MemoryAuditSink implements SigningAuditSink {
-  readonly entries: SigningAuditEntry[] = [];
-  async record(entry: SigningAuditEntry): Promise<void> {
-    this.entries.push(entry);
-  }
-}
-
-/** Bounded FIFO set for replay detection. */
-class ReplayWindow {
-  private readonly seen = new Set<string>();
-  private readonly order: string[] = [];
-  constructor(private readonly capacity: number) {}
-  /** Returns true if the id was already seen (replay). */
-  check(id: string): boolean {
-    if (this.seen.has(id)) return true;
-    this.seen.add(id);
-    this.order.push(id);
-    while (this.order.length > this.capacity) {
-      const evicted = this.order.shift();
-      if (evicted !== undefined) this.seen.delete(evicted);
-    }
-    return false;
-  }
-}
-
-export interface SigningService {
-  handle(req: SigningRequest): Promise<SigningResult>;
-  ready(): boolean;
-}
-
-/** Builds a hardened signing service. Default-deny: without an authenticate
- * hook every request is rejected; without a sign hook signing is refused. */
-export function createSigningService(o: SigningServiceOverrides = {}): SigningService {
-  const maxBytes = o.maxBytes ?? 8 * 1024;
-  const timeoutMs = o.timeoutMs ?? 5_000;
-  const replay = new ReplayWindow(o.replayWindow ?? 1024);
-  const audit = o.audit ?? new MemoryAuditSink();
-  const now = o.now ?? (() => Date.now());
-  let auditHealthy = true;
-
-  async function record(entry: SigningAuditEntry): Promise<boolean> {
-    try {
-      await audit.record(entry);
-      auditHealthy = true;
-      return true;
-    } catch {
-      auditHealthy = false;
-      return false;
-    }
-  }
-
-  async function reject(requestId: string, reason: SigningResult["reason"]): Promise<SigningResult> {
-    const ok = await record({ requestId, operation: "sign", outcome: "rejected", reason, at: now() });
-    return { ok: false, reason: ok ? reason : "audit" };
-  }
-
-  return {
-    ready(): boolean {
-      return auditHealthy;
-    },
-    async handle(req: SigningRequest): Promise<SigningResult> {
-      // 1. Authentication (default-deny).
-      let authed = false;
-      if (o.authenticate) {
-        try {
-          authed = await o.authenticate(req.token);
-        } catch {
-          authed = false;
-        }
-      }
-      if (!authed) return reject(req.requestId, "auth");
-
-      // 2. Bounded request size.
-      const bytes = Buffer.byteLength(req.payload, "utf8");
-      if (bytes > maxBytes) return reject(req.requestId, "size");
-
-      // 3. Replay rejection.
-      if (replay.check(req.requestId)) return reject(req.requestId, "replay");
-
-      // 4. Bounded request time.
-      if (!o.sign) return reject(req.requestId, "auth");
-      let timer: NodeJS.Timeout | undefined;
-      const timeout = new Promise<never>((_, fail) => {
-        timer = setTimeout(() => fail(new Error("timeout")), timeoutMs);
-      });
-      let signature: string;
-      try {
-        signature = await Promise.race([o.sign(req.payload), timeout]);
-      } catch {
-        return reject(req.requestId, "timeout");
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-
-      // 5. Durable audit; fail closed if the record cannot be stored.
-      const ok = await record({ requestId: req.requestId, operation: "sign", outcome: "accepted", at: now() });
-      if (!ok) return { ok: false, reason: "audit" };
-      return { ok: true, signature };
-    },
-  };
-}
-
-/** Runs agentd and resolves with its exit code (never calls process.exit). */
-export async function runAgentd(argv: string[], baseEnv: NodeJS.ProcessEnv, o: AgentdOverrides = {}): Promise<number> {
-  const log = o.log ?? jsonLogger();
-  const metrics = o.metrics ?? emptyMetrics();
-  let runtime!: Runtime;
-  let args!: AgentdArgs;
-  try {
-    args = parseArgs(argv);
-    const overrides = args.config ? (JSON.parse(readFileSync(args.config, "utf8")) as Record<string, unknown>) : {};
-    const env: NodeJS.ProcessEnv = { ...baseEnv, ...Object.fromEntries(Object.entries(overrides).map(([k, v]) => [k, String(v)])) };
-    const mode = parseAgentMode(env);
-    const real: { treasury?: string } = {};
-    const factories = o.taskFactories ?? defaultFactories(real);
-    const tasks = await Promise.all(
-      args.tasks.map((name) => {
-        const make = factories[name];
-        if (!make) throw new ConfigError(`unknown task ${name} (known: ${Object.keys(factories).join(", ")})`);
-        return make(env);
-      }),
-    );
-    const scope = o.taskFactories ? "agentd" : real.treasury ?? "agentd";
-    runtime = new Runtime({
-      tasks,
-      state: o.state ?? (await createStateStore(mode, env, scope)),
-      lease: o.lease ?? createLease(env),
-      log,
-      ...runtimeOptions(env),
-    });
-    log.info("AGENTD_CONFIG", { mode, once: args.once, tasks: args.tasks });
-  } catch (err) {
-    log.error("AGENTD_BAD_CONFIG", { err });
-    return EXIT_CONFIG;
-  }
-
-  try {
-    if (args.once) {
-      await runtime.runOnce();
-      emitMetrics(log, metrics);
-      return runtime.exitCode;
-    }
-    if (o.handleSignals !== false) installSignalHandlers(runtime, log, metrics);
-    await runtime.start();
-    emitMetrics(log, metrics);
-    return runtime.exitCode;
-  } catch (err) {
-    if (err instanceof LeaseHeldError) {
-      log.error("LEASE_HELD", { holder: err.holder });
-      return EXIT_TEMPFAIL;
-    }
-    log.error("AGENTD_FAILED", { err });
-    return 1;
-  }
-}
-
-/** Emits the bounded-cardinality metrics snapshot as a single log line. */
-export function emitMetrics(log: Logger, metrics: TaskMetrics): void {
-  log.info("AGENTD_METRICS", {
-    runs: metrics.runs,
-    successes: metrics.successes,
-    failures: metrics.failures,
-    circuitOpen: metrics.circuitOpen,
-    submissionsAttempted: metrics.submissionsAttempted,
-    submissionsAccepted: metrics.submissionsAccepted,
-    traceBacklog: metrics.traceBacklog,
-    schedulerDelayMs: metrics.schedulerDelayMs,
-  });
-}
-
-function installSignalHandlers(runtime: Runtime, log: Logger, metrics: TaskMetrics): void {
-  let interrupts = 0;
-  const onSignal = (signal: NodeJS.Signals) => {
-    if (signal === "SIGINT" && ++interrupts > 1) {
-      log.error("FORCED_EXIT", { signal, inFlight: runtime.inFlightCount });
-      process.exit(130);
-    }
-    log.info("SIGNAL", { signal });
-    void runtime.stop(signal).finally(() => emitMetrics(log, metrics));
-  };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
-}
-
-const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
-  runAgentd(process.argv.slice(2), process.env).then(
-    (code) => {
-      process.exitCode = code;
-    },
-    (err) => {
-      console.error(redactString(err instanceof Error ? err.message : String(err)));
-      process.exitCode = 1;
-    },
-  );
-}
+  /** Performs the actual signing. Default: rejects (no signer w

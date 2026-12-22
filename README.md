@@ -204,6 +204,27 @@ breaking change and requires a version bump. The `/health/live` and
 `/health/ready` routes are additive: `/health` retains its existing
 `{ status, version }` shape, so existing liveness consumers are unaffected.
 
+### Compatibility and deprecation policy
+
+- **Versioning.** The contract version is carried in `info.version` of
+  `docs/openapi.yaml` and in the `x402Version` field of payment challenges. The
+  major version is bumped only for breaking changes; minor versions may add
+  optional fields, new routes, or new error codes.
+- **Non-breaking changes.** Adding optional request/response fields, adding new
+  routes, and adding new enum values to response-only fields are non-breaking.
+- **Breaking changes.** Removing or renaming fields, tightening validation
+  constraints (e.g. narrowing `limit` bounds), changing error `code` values, or
+  changing required fields are breaking and require a major version bump.
+- **Deprecation.** Deprecated routes or fields are marked `deprecated: true` in
+  the OpenAPI contract and documented here with a removal target version. They
+  remain functional for at least one minor release before removal.
+- **Unsupported versions.** Requests carrying an unsupported `x402Version` are
+  rejected with `400` and the standard error envelope
+  (`{ "error": { "code": "invalid_request", ... } }`).
+- **CI enforcement.** Contract validation and compatibility checks run in CI
+  against deterministic fixtures with no network access. Breaking changes fail
+  the check unless accompanied by a version bump.
+
 ## Handsoff notes
 
 <!-- handsoff-issue-37 -->
@@ -214,3 +235,6 @@ breaking change and requires a version bump. The `/health/live` and
 
 <!-- handsoff-issue-27 -->
 - #27: [treasury] Add a read-only exposure and capital dashboard API
+
+<!-- handsoff-issue-297 -->
+- #297: [market-core] Implement proportional multi-LP fee and remainder claims

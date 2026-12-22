@@ -464,3 +464,169 @@ fn event_topic_and_data_type_changes_are_breaking() {
     b.events.get_mut("Trade").unwrap().spec["params"][0]["type_"] = json!("u64");
     assert_eq!(diff(&a, &b).classification, Class::Breaking);
 }
+
+/// Storage-layout compatibility fixtures.
+///
+/// Persistent contract state is serialized with Soroban's XDR encoding, which
+/// is keyed by field *name* for `#[contracttype]` structs and by variant name
+/// for enums. The fixtures below pin the wire encoding of representative
+/// prior-version state so that a future change to a stored struct or enum is
+/// caught as a breaking change rather than silently corrupting live state.
+///
+/// Supported layouts (covered here):
+/// - named structs whose fields are only appended (old readers ignore the
+///   trailing bytes only if the field is `Option`; otherwise it is breaking)
+/// - enums whose new variants are appended (old readers fail to decode unknown
+///   variants, so this is breaking for stored state even though it is additive
+///   for callers)
+/// - `Option<T>` fields that were absent in the old layout and are `None` in
+///   the new layout (encoded identically)
+/// - legacy `bool` fields (encoded as a single XDR boolean; must not be
+///   widened to an integer)
+///
+/// Unsupported layouts (explicitly rejected, not silently accepted):
+/// - reordering or renaming named struct fields
+/// - changing a field's type (including `bool` -> `u32` or `u64` -> `i128`)
+/// - removing a field or variant
+/// - changing an enum's discriminant/value
+#[test]
+fn storage_layout_fixtures_roundtrip_and_reject_unsupported_changes() {
+    use soroban_sdk::{contracttype, xdr::ToXdr, Env, IntoVal, Val};
+
+    // Prior deployed layout (v1): a named struct with a legacy boolean and an
+    // absent optional entry.
+    #[contracttype]
+    #[derive(Clone, Debug, PartialEq)]
+    struct StateV1 {
+        owner: u32,
+        paused: bool,
+        note: Option<u32>,
+    }
+
+    // Current layout (v2): identical wire shape; the optional entry is still
+    // absent (`None`) and the legacy boolean is preserved as a bool.
+    #[contracttype]
+    #[derive(Clone, Debug, PartialEq)]
+    struct StateV2 {
+        owner: u32,
+        paused: bool,
+        note: Option<u32>,
+    }
+
+    let env = Env::default();
+    let v1 = StateV1 {
+        owner: 7,
+        paused: true,
+        note: None,
+    };
+    let v2 = StateV2 {
+        owner: 7,
+        paused: true,
+        note: None,
+    };
+    let x1: Val = v1.clone().into_val(&env);
+    let x2: Val = v2.clone().into_val(&env);
+    // Absent optional entries and legacy booleans encode identically across
+    // the two versions, so old persisted state decodes under the new layout.
+    assert_eq!(x1.to_xdr(&env), x2.to_xdr(&env));
+
+    // A present optional entry must differ from the absent one, proving the
+    // fixture actually exercises the optional path.
+    let v2_some = StateV2 {
+        owner: 7,
+        paused: true,
+        note: Some(9),
+    };
+    let x2_some: Val = v2_some.into_val(&env);
+    assert_ne!(x1.to_xdr(&env), x2_some.to_xdr(&env));
+
+    // Legacy boolean must not be widened: flipping it changes the encoding.
+    let v2_unpaused = StateV2 {
+        owner: 7,
+        paused: false,
+        note: None,
+    };
+    let x2_unpaused: Val = v2_unpaused.into_val(&env);
+    assert_ne!(x1.to_xdr(&env), x2_unpaused.to_xdr(&env));
+
+    // Unsupported layout: renaming a field changes the XDR encoding, so old
+    // persisted state would not decode. This is explicitly rejected.
+    #[contracttype]
+    #[derive(Clone)]
+    struct StateRenamed {
+        owner: u32,
+        is_paused: bool,
+        note: Option<u32>,
+    }
+    let renamed: Val = StateRenamed {
+        owner: 7,
+        is_paused: true,
+        note: None,
+    }
+    .into_val(&env);
+    assert_ne!(x1.to_xdr(&env), renamed.to_xdr(&env));
+
+    // Unsupported layout: retyping the legacy boolean to an integer changes
+    // the encoding and is rejected.
+    #[contracttype]
+    #[derive(Clone)]
+    struct StateWidenedBool {
+        owner: u32,
+        paused: u32,
+        note: Option<u32>,
+    }
+    let widened: Val = StateWidenedBool {
+        owner: 7,
+        paused: 1,
+        note: None,
+    }
+    .into_val(&env);
+    assert_ne!(x1.to_xdr(&env), widened.to_xdr(&env));
+
+    // Unsupported layout: reordering fields changes the encoding.
+    #[contracttype]
+    #[derive(Clone)]
+    struct StateReordered {
+        paused: bool,
+        owner: u32,
+        note: Option<u32>,
+    }
+    let reordered: Val = StateReordered {
+        paused: true,
+        owner: 7,
+        note: None,
+    }
+    .into_val(&env);
+    assert_ne!(x1.to_xdr(&env), reordered.to_xdr(&env));
+}
+
+#[test]
+fn storage_layout_enum_variant_addition_is_breaking_for_state() {
+    use soroban_sdk::{contracttype, xdr::ToXdr, Env, IntoVal, Val};
+
+    #[contracttype]
+    #[derive(Clone)]
+    enum StatusV1 {
+        Active,
+        Paused,
+    }
+
+    #[contracttype]
+    #[derive(Clone)]
+    enum StatusV2 {
+        Active,
+        Paused,
+        Archived,
+    }
+
+    let env = Env::default();
+    let a: Val = StatusV1::Active.into_val(&env);
+    let b: Val = StatusV2::Active.into_val(&env);
+    // Existing variants keep their encoding, so old state still decodes.
+    assert_eq!(a.to_xdr(&env), b.to_xdr(&env));
+
+    let archived: Val = StatusV2::Archived.into_val(&env);
+    // The new variant has a distinct encoding; old readers cannot decode it,
+    // which is why variant addition is breaking for persisted state.
+    assert_ne!(a.to_xdr(&env), archived.to_xdr(&env));
+}

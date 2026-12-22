@@ -173,6 +173,51 @@ Any change to a field of `PriceConfig`, `SignerConfig`, `OracleAsset`,
 never edit an existing one, and must update the golden vectors in the same
 pull request.
 
+### Storage-layout compatibility fixtures
+
+Spec versioning governs the *commitment* bytes; it does not by itself prove
+that persistent contract state written by a prior deployment can still be
+read, written and migrated by the current code. That is covered separately by
+the storage-layout compatibility fixtures (see
+[ADR 0007](0007-storage-layout-compatibility.md) and the fixtures under
+`contracts/*/fixtures/storage/`).
+
+The two concerns meet in the following ways:
+
+* **Fixtures are version-tagged, not version-inferred.** Each fixture records
+  the spec version (legacy or `2`) and the contract release that wrote it.
+  Tests select the fixture explicitly; nothing derives a version from the
+  serialized bytes, matching the *Rejected conversions* rule above.
+* **A fixture is a regression vector for stored state.** Like the golden
+  vectors, a fixture must never be edited in place. A layout change adds a new
+  fixture for the new layout and keeps the old one so that reads of
+  previously-deployed state stay covered.
+* **Legacy booleans and absent optional entries are part of the frozen
+  layout.** Older releases wrote `bool` values and omitted optional keys
+  entirely rather than writing an explicit `None`. Fixtures pin both shapes so
+  that a reader which only handles the current encoding fails loudly in tests
+  instead of silently misreading old state.
+* **Unsupported layouts fail explicitly.** A fixture whose layout version is
+  not in the supported set must produce an explicit error from the migration
+  entrypoint; it is never coerced, defaulted, or reported as migrated. The
+  supported set is enumerated in ADR 0007 and in the fixture manifest.
+
+#### Migration and rollout plan for layout changes
+
+1. Add the new layout behind a new layout version tag; do not mutate the
+   existing tag's encoding.
+2. Add fixtures for the previous layout (copied from the deployed state, not
+   hand-written) and for the new layout.
+3. Implement a migration entrypoint that reads the previous layout, writes the
+   new one, and is idempotent; assert the persisted state after migration, not
+   only the return value.
+4. Keep the previous layout readable until the rollout completes; only then
+   may a later release drop it, together with an explicit note in ADR 0007
+   that the layout is unsupported.
+5. Roll out by deploying the new code, running the migration, and verifying
+   against the fixtures in CI (`cargo test --workspace`) before any state is
+   considered migrated.
+
 ## Consequences
 
 * A reveal is still public; V2 hides the rule only until then.
