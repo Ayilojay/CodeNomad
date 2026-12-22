@@ -1,0 +1,159 @@
+{
+  "cid": {
+    "content": "hello world",
+    "trace_hash": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+    "valid": [
+      {
+        "name": "raw block, digest equals trace_hash",
+        "cid": "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e"
+      },
+      {
+        "name": "dag-pb root",
+        "cid": "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+      }
+    ],
+    "invalid": [
+      {
+        "name": "empty",
+        "cid": "",
+        "error": "EmptyCid"
+      },
+      {
+        "name": "one over the maximum length",
+        "cid": "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5ea",
+        "error": "CidTooLong"
+      },
+      {
+        "name": "ipfs:// URI",
+        "cid": "ipfs://bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e",
+        "error": "CidTooLong"
+      },
+      {
+        "name": "path below a CID",
+        "cid": "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e/trace.json",
+        "error": "CidTooLong"
+      },
+      {
+        "name": "previous 128-byte limit",
+        "cid": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "error": "CidTooLong"
+      },
+      {
+        "name": "previous 128-byte limit plus one",
+        "cid": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "error": "CidTooLong"
+      },
+      {
+        "name": "one under the length",
+        "cid": "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "single character",
+        "cid": "b",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "CIDv0",
+        "cid": "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "local:// URI",
+        "cid": "local://trace.json",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "upper-case base32",
+        "cid": "BAFKREIFZJUT3TE2NHYEKKLSS27NH3K72YSCO7Y32KOAO5EEI66WOF36N5E",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "mixed-case base32",
+        "cid": "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5E",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "wrong multibase prefix",
+        "cid": "zafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "character outside the alphabet",
+        "cid": "bafkreifzjut3te2nhye1klss27nh3k72ysco7y32koao5eei66wof36n5e",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "embedded NUL",
+        "cid": "bafkreifzjut3te2nhye\u0000klss27nh3k72ysco7y32koao5eei66wof36n5e",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "whitespace",
+        "cid": "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5 ",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "non-zero padding bits",
+        "cid": "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5f",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "CID version 0",
+        "cid": "babkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "CID version 2",
+        "cid": "bajkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "dag-cbor codec",
+        "cid": "bafyreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "blake3 multihash",
+        "cid": "bafkr4ifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "digest length does not match",
+        "cid": "bafkreh5zjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e",
+        "error": "InvalidCid"
+      },
+      {
+        "name": "sha1 multihash",
+        "cid": "bafkrcfbkvzwdlskpz62blw7jl5aixhhjd3uen3i",
+        "error": "InvalidCid"
+      }
+    ]
+  },
+  "attestation": {
+    "network_id": "3333333333333333333333333333333333333333333333333333333333333333",
+    "registry": "CAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRDB3V",
+    "agent": "CARCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEVQO",
+    "secret_seed": "0101010101010101010101010101010101010101010101010101010101010101",
+    "public_key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+    "key_binding": {
+      "message": "6f7261636c656465736b2d6167656e742d6b65792d7631333333333333333333333333333333333333333333333333333333333333333300000012000000011111111111111111111111111111111111111111111111111111111111111111000000120000000122222222222222222222222222222222222222222222222222222222222222228a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "signature": "a0ff7f83cf23590d6a331edf0fed91c236e964ec8a0baa91d2f947143938d5c0c0a3e181bd45a8184284c81156e4094a8c2c37737bb3f61ee8e329466ac30004"
+    },
+    "trace_hash": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+    "traces": [
+      {
+        "action": "buy",
+        "market_id": 7,
+        "message": "6f7261636c656465736b2d74726163652d763133333333333333333333333333333333333333333333333333333333333333330000001200000001111111111111111111111111111111111111111111111111111111111111111100000012000000012222222222222222222222222222222222222222222222222222222222222222000000000000000702b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+        "signature": "5c040772d55e8282fbd96599e2e854065c4e7465e8a2e629161f6d11659a93a3349c613a88465bc24d4f893f190bea0ee64abd66c3f01ad4529b5be785f48d07"
+      },
+      {
+        "action": "rebalance",
+        "market_id": 7,
+        "message": "6f7261636c656465736b2d74726163652d7631333333333333333333333333333333333333333333333333333333333333333300000012000000011111111111111111111111111111111111111111111111111111111111111111000000120000000122222222222222222222222222222222222222222222222222222222222222220000000000000007080000000f00000009726562616c616e6365000000b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+        "signature": "ccd2b50bd5b805584ac08c68c6e7bfc19464bdb605fc06445ff4d89572bc0087e132363702aaf3d7648050e466e10af2950605c84b30ebef6e3e8d59c3bccc0d"
+      }
+    ]
+  }
+}

@@ -815,6 +815,69 @@ To enable independent verification of trace authenticity without trusting the re
   - The attestation signature is stored under `TraceSignature(trace_id)` and queriable via `get_trace_signature` and `verify_trace_signature`.
 - **Zero-Trust Offline Verification**: Any consumer holding the trace JSON and public key (e.g., an x402 subscriber or frontend auditor) can verify authenticity offline without RPC access or reliance on contract admin honesty.
 
+#### Trace metadata limits
+
+`Trace` and `TraceBatch` have no update path, so a bad content reference would
+be permanent. Every publish entrypoint (`publish_trace`,
+`publish_chained_trace`, `publish_trace_signed`,
+`publish_chained_trace_signed`, `publish_trace_batch`) applies the same limits:
+
+| Field | Limit | Rejected with |
+| :--- | :--- | :--- |
+| `ipfs_cid`, `manifest_cid` | Exactly 59 bytes (`MAX_CID_LEN`), canonical CID | `CidTooLong` if longer, `InvalidCid` otherwise |
+| Empty `ipfs_cid` / empty `manifest_cid` | Not allowed | `EmptyCid` / `InvalidBatch` |
+| `TraceAction::Other(symbol)` | 1 to 32 bytes (`MAX_ACTION_LEN`) of `[A-Za-z0-9_]` | `EmptyAction` if empty |
+| `leaf_count` | 1 to 4,096 (`MAX_LEAVES`) | `InvalidBatch` |
+| Page `limit` | 1 to 25 (`MAX_PAGE_SIZE`) | `PageTooLarge` |
+
+- **Canonical CID.** A bare CIDv1 in lowercase, unpadded base32 with a
+  sha2-256 multihash and either the `raw` codec (`bafkrei…`, what
+  `IpfsTraceStore` writes) or `dag-pb` (`bafybei…`, for files chunked over
+  1 MiB). Both are always 59 characters. CIDv0 (`Qm…`), other multibases or
+  hashes, `ipfs://` and `local://` URIs, gateway URLs and paths are rejected.
+  Convert a CIDv0 with `ipfs cid base32 <cid>`.
+- **Action length** is the protocol's own symbol limit. A 33-byte action has no
+  XDR encoding, so it cannot reach the contract and has no error code.
+- **Form only.** The contract cannot tell whether the content exists, and it
+  does not compare a raw CID's digest with `trace_hash`. Readers must check
+  both, as described in [IPFS trace storage](#ipfs-trace-storage).
+- **Rejections are atomic.** A rejected call writes no record, index, counter
+  or event.
+- **Duplicates.** Unchained traces and batches are append-only: publishing the
+  same payload again creates a new id. Replaying a chained trace fails with
+  `ChainHeadMismatch`, consuming a trace twice with `TraceAlreadyConsumed`, and
+  binding a key twice (even after it was retired) with `KeyAlreadyBound`.
+- **Lookup by agent.** `agent_trace_by_index(agent, index)` counts every trace
+  from 0. `agent_trace_at(agent, seq)` counts only chained traces, from 1.
+
+Known-answer fixtures for CIDs and signatures are in
+`docs/vectors/trace-metadata-v1.json`; Merkle fixtures are in
+`docs/vectors/merkle-v1.json`.
+
+#### Trace retention, privacy and compatibility
+
+- **Public and permanent.** The action, agent, market, hash, CID, signature and
+  signing-key history are readable by anyone, and so is content pinned under
+  the CID. The registry has no delete: retiring, revoking and flagging only
+  annotate. Never put secrets or personal data in a trace, a manifest or a
+  custom action name. A hash or CID of guessable content also reveals it.
+- **Retention on-chain.** Trace, batch, index and signature entries are kept
+  for a rolling 60 days, extended on write; `get_trace` and `get_batch` also
+  extend the record they read. After that an entry is archived, not deleted,
+  and must be restored before use. Events age out of RPC much sooner, so
+  indexers need their own copy.
+- **Retention off-chain.** The registry does not keep content available. That
+  depends on whoever pins the CID.
+- **Key rotation.** Add the new key, then retire the old one. A retired key can
+  no longer publish and can never be bound again, but its link to the agent is
+  kept, so `verify_trace_signature` still succeeds for traces it signed.
+- **Existing records.** CIDs are validated only at publication. Records with
+  older, non-canonical references still read, verify and can be consumed, so
+  tightening the rule needs no storage migration.
+- **Redeployment.** The registry has no upgrade entrypoint. Signatures cover
+  the network and registry address, so traces from an earlier deployment must
+  be verified against that deployment; do not copy them to a new one.
+
 **Known limitation**: Soroban RPC only retains a short window of historical
 events. An indexer (Soroban events → Postgres, replayable) is required for
 any UI that wants to list traces/trades older than that window — this is
@@ -836,7 +899,7 @@ shared policy:
   (30-day target, 7-day threshold); pure views over persistent entries stay
   read-only so indexer simulations keep read-only footprints.
 - The registry additionally refreshes an agent's registration on every
-  successful `publish_trace`.
+  successful publish, on all trace and batch paths.
 - The market-core `Settle` entry (outstanding shares, redemption deadline) is
   kept to the long-lived target — 365 days, clamped to `max_ttl()`. A market
   whose redemption deadline is more than one network-max TTL away can archive
@@ -988,7 +1051,8 @@ pinning provider to name the content:
 - The market-maker also pins a small metadata document (question, category,
   close time, trace hash and CID) and sets the market's `meta_uri` to
   `ipfs://<cid>`. `local://` URIs remain only in dry-run, or in live mode with
-  `ALLOW_LOCAL_TRACE_STORE=1`.
+  `ALLOW_LOCAL_TRACE_STORE=1`. The registry rejects `local://` references, so
+  live publication always needs an IPFS store.
 
 **Verifying without fetching.** A buyer holding `(trace_hash, ipfs_cid)` from
 the registry can decode the CID: version 1, codec `0x55`, multihash code
