@@ -4,6 +4,8 @@ mod math;
 #[cfg(kani)]
 mod math_proofs;
 pub mod ttl;
+#[cfg(test)]
+mod batch_redemption_tests;
 
 use math::{MathError, Settlement, BPS, MAX_SETS};
 use soroban_sdk::{
