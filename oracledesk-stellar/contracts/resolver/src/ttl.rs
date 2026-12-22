@@ -78,6 +78,29 @@ pub fn long_lived_target(env: &Env) -> u32 {
     secs_to_ledgers_clamped(env, LONG_LIVED_SECS)
 }
 
+/// Extra time a snapshot record must outlive the market's settlement
+/// horizon so an operator can still inspect, retry or act on a missed or
+/// stale feed after resolution. Snapshots are taken before the oracle's
+/// bounded history expires, so the record has to stay readable for at least
+/// as long as the market itself plus this window.
+pub const SNAPSHOT_OPERATOR_WINDOW_SECS: u64 = 30 * DAY_SECS;
+
+/// How long a snapshot record for a market must live: until `close_time`
+/// plus the settlement horizon plus the operator-action window, clamped to
+/// `max_ttl()`. Never shorter than `market_target` for the same market, so a
+/// snapshot can never archive before the market it belongs to.
+pub fn snapshot_target(env: &Env, close_time: u64) -> u32 {
+    let now = env.ledger().timestamp();
+    let until_close = close_time.saturating_sub(now);
+    let snapshot = secs_to_ledgers_clamped(
+        env,
+        until_close
+            .saturating_add(SETTLEMENT_HORIZON_SECS)
+            .saturating_add(SNAPSHOT_OPERATOR_WINDOW_SECS),
+    );
+    core::cmp::max(snapshot, market_target(env, close_time))
+}
+
 /// Persistent entries are only re-extended when their remaining TTL has
 /// fallen below half the target, which keeps touching an entry cheap.
 pub fn threshold_for(target: u32) -> u32 {

@@ -8,6 +8,7 @@ import {
   type TraceRepository,
 } from "./trace-api.js";
 import { createRegistryTraceRepository } from "./registry-trace-repository.js";
+import { createTreasuryDashboardApi } from "./treasury-dashboard-api.js";
 
 interface BuiltRepository {
   repository: TraceRepository;
@@ -133,6 +134,37 @@ async function main() {
   // Trusted-proxy policy: opt-in and safe by default. When disabled, Express
   // ignores X-Forwarded-For and uses the socket peer address for req.ip.
   app.set("trust proxy", parseTrustProxy(TRUST_PROXY));
+
+  // Read-only treasury exposure/capital dashboard. Network/deployment scoped
+  // and never exposes signer keys or facilitator credentials.
+  const dashboardApi = createTreasuryDashboardApi({
+    ledgerSequence: async (network) => {
+      const url =
+        network === "stellar:testnet"
+          ? (process.env.STELLAR_TESTNET_RPC_URL ??
+            "https://soroban-testnet.stellar.org")
+          : (process.env.STELLAR_MAINNET_RPC_URL ??
+            "https://soroban.stellar.org");
+      return (await new rpc.Server(url, { timeout: 5 }).getLatestLedger())
+        .sequence;
+    },
+    treasuryViews: {
+      testnet: process.env.TESTNET_TREASURY_VIEW_CONTRACT_ID,
+      pubnet: process.env.MAINNET_TREASURY_VIEW_CONTRACT_ID,
+    },
+    marketPriceSources: {
+      testnet: process.env.TESTNET_MARKET_PRICE_SOURCE,
+      pubnet: process.env.MAINNET_MARKET_PRICE_SOURCE,
+    },
+    rpcUrls: {
+      "stellar:testnet":
+        process.env.STELLAR_TESTNET_RPC_URL ??
+        "https://soroban-testnet.stellar.org",
+      "stellar:pubnet":
+        process.env.STELLAR_MAINNET_RPC_URL ?? "https://soroban.stellar.org",
+    },
+  });
+  app.use("/treasury/dashboard", dashboardApi);
 
   // Secure response headers applied to every response.
   app.use((_req, res, next) => {

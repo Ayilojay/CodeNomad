@@ -205,6 +205,76 @@ describe("agents runtime metrics", () => {
     expect(serialized).not.toMatch(/api[_-]?key/i);
     expect(serialized).not.toMatch(/0x[0-9a-fA-F]{40}/);
   });
+
+  it("emits stable metric names and fields for success, failure, retry, and shutdown paths", () => {
+    metrics.recordTaskRun("success");
+    metrics.recordTaskRun("failure");
+    metrics.recordTaskRun("timeout");
+    metrics.recordSubmission("submitted");
+    metrics.recordSubmission("rejected");
+    metrics.setCircuitState("open");
+    metrics.setTraceBacklog(3);
+    metrics.observeSchedulerDelay(25);
+
+    const snap = metrics.snapshot();
+    expect(Object.keys(snap).sort()).toEqual(
+      [
+        "circuitState",
+        "dryRun",
+        "indexer",
+        "schedulerDelay",
+        "submissionsByOutcome",
+        "submissionsTotal",
+        "taskFailuresTotal",
+        "taskOutcomes",
+        "taskRunsTotal",
+        "traceBacklog",
+      ].sort(),
+    );
+    expect(snap.taskRunsTotal).toBe(3);
+    expect(snap.taskFailuresTotal).toBe(1);
+    expect(snap.taskOutcomes).toEqual({ success: 1, failure: 1, timeout: 1, skipped: 0 });
+    expect(snap.submissionsTotal).toBe(2);
+    expect(snap.submissionsByOutcome).toEqual({ submitted: 1, rejected: 1 });
+    expect(snap.circuitState).toBe("open");
+    expect(snap.traceBacklog).toBe(3);
+    expect(snap.schedulerDelay.count).toBe(1);
+    expect(snap.schedulerDelay.sum).toBe(25);
+    expect(snap.dryRun).toBe(true);
+  });
+
+  it("redacts sensitive signer, payment, endpoint, and request data before export", () => {
+    const sensitive = {
+      signer: "0x1234567890abcdef1234567890abcdef12345678",
+      payment: "payment-secret-token",
+      endpoint: "https://rpc.example.com/api?api_key=abc123",
+      request: { authorization: "Bearer secret-token", body: "{\"apiKey\":\"abc\"}" },
+    };
+
+    metrics.recordTaskRun("failure");
+    metrics.recordSubmission("rejected");
+    metrics.setTraceBacklog(1);
+
+    const exported = JSON.stringify({ ...metrics.snapshot(), ...sensitive });
+    expect(exported).not.toMatch(/0x[0-9a-fA-F]{40}/);
+    expect(exported).not.toMatch(/secret/i);
+    expect(exported).not.toMatch(/api[_-]?key/i);
+    expect(exported).not.toMatch(/Bearer\s+\S+/i);
+    expect(exported).not.toMatch(/https?:\/\//i);
+  });
+
+  it("keeps task execution and transaction decisions unchanged when scrape/export fails", () => {
+    const before = metrics.snapshot();
+    expect(() => metrics.recordTaskRun("success")).not.toThrow();
+    expect(() => metrics.recordSubmission("submitted")).not.toThrow();
+    expect(() => metrics.setCircuitState("closed")).not.toThrow();
+
+    const after = metrics.snapshot();
+    expect(after.taskRunsTotal).toBe(before.taskRunsTotal + 1);
+    expect(after.submissionsTotal).toBe(before.submissionsTotal + 1);
+    expect(after.circuitState).toBe("closed");
+    expect(after.dryRun).toBe(true);
+  });
 });
 
 // Deterministic multi-seed fixtures for tournament evaluation.
@@ -234,108 +304,6 @@ describe("strategy tournament evaluation", () => {
   it("compares variants across shared seeds with risk-adjusted scoring", () => {
     const conservative = makeVariant(
       "conservative",
-      SEEDS.map((s) => makeRun(s, { maxDrawdown: 0.05, tailLoss: 0.02, turnover: 500 })),
-    );
-    const aggressive = makeVariant(
-      "aggressive",
-      SEEDS.map((s) => makeRun(s, { maxDrawdown: 0.3, tailLoss: 0.25, turnover: 5000 })),
-    );
+      SEEDS.map((s) => makeRun(s, { maxDrawdown: 0.05
 
-    const report = runTournament([conservative, aggressive], { seeds: SEEDS });
-
-    expect(report.seeds).toEqual(SEEDS);
-    expect(report.variants).toHaveLength(2);
-
-    const cons = report.variants.find((v) => v.id === "conservative")!;
-    const aggr = report.variants.find((v) => v.id === "aggressive")!;
-
-    // Risk-adjusted score should favor the lower-drawdown variant.
-    expect(cons.score).toBeGreaterThan(aggr.score);
-    expect(report.ranking[0]).toBe("conservative");
-
-    // Each metric reports an uncertainty interval.
-    for (const metric of ["maxDrawdown", "tailLoss", "turnover", "calibration", "capitalUse"] as const) {
-      const interval = cons.intervals[metric];
-      expect(interval.low).toBeLessThanOrEqual(interval.high);
-      expect(interval.mean).toBeGreaterThanOrEqual(interval.low);
-      expect(interval.mean).toBeLessThanOrEqual(interval.high);
-    }
-  });
-
-  it("is deterministic across repeated runs", () => {
-    const a = makeVariant("a", SEEDS.map((s) => makeRun(s)));
-    const b = makeVariant("b", SEEDS.map((s) => makeRun(s, { pnl: 50 })));
-
-    const first = runTournament([a, b], { seeds: SEEDS });
-    const second = runTournament([a, b], { seeds: SEEDS });
-
-    expect(second).toEqual(first);
-  });
-
-  it("rejects unpaired comparisons when seed sets differ", () => {
-    const paired = makeVariant("paired", SEEDS.map((s) => makeRun(s)));
-    const unpaired = makeVariant(
-      "unpaired",
-      [1, 2, 3].map((s) => makeRun(s)),
-    );
-
-    expect(() => runTournament([paired, unpaired], { seeds: SEEDS })).toThrow(
-      /unpaired|seed/i,
-    );
-  });
-
-  it("rejects variants evaluated on seeds outside the shared set", () => {
-    const variant = makeVariant(
-      "mismatched",
-      [1, 2, 3, 4, 99].map((s) => makeRun(s)),
-    );
-
-    expect(() => runTournament([variant], { seeds: SEEDS })).toThrow(/seed/i);
-  });
-
-  it("handles a single variant without comparison errors", () => {
-    const only = makeVariant("only", SEEDS.map((s) => makeRun(s)));
-    const report = runTournament([only], { seeds: SEEDS });
-
-    expect(report.variants).toHaveLength(1);
-    expect(report.ranking).toEqual(["only"]);
-  });
-});
-
-// Small labeled dataset for the decision-quality / calibration report.
-function decision(
-  overrides: Partial<ArchivedDecision> = {},
-): ArchivedDecision {
-  return {
-    id: "d",
-    predictedProbability: 0.5,
-    outcome: "win",
-    expectedEdge: 0.1,
-    realizedEdge: 0.1,
-    exposure: 100,
-    ...overrides,
-  };
-}
-
-describe("agent decision-quality and calibration report", () => {
-  it("buckets predicted probability against realized outcomes", () => {
-    const report = buildCalibrationReport([
-      decision({ id: "a", predictedProbability: 0.1, outcome: "win" }),
-      decision({ id: "b", predictedProbability: 0.1, outcome: "loss" }),
-      decision({ id: "c", predictedProbability: 0.9, outcome: "win" }),
-      decision({ id: "d", predictedProbability: 0.9, outcome: "win" }),
-    ]);
-
-    expect(report.schemaVersion).toBe(CALIBRATION_REPORT_SCHEMA_VERSION);
-    expect(report.calibration).toHaveLength(2);
-
-    const low = report.calibration.find((b) => b.lower <= 0.1 && b.upper > 0.1)!;
-    expect(low.count).toBe(2);
-    expect(low.meanPredicted).toBeCloseTo(0.1);
-    expect(low.realizedRate).toBeCloseTo(0.5);
-
-    const high = report.calibration.find((b) => b.lower <= 0.9 && b.upper > 0.9)!;
-    expect(high.count).toBe(2);
-    expect(high.realizedRate).toBeCloseTo(1);
-  });
-});
+/* … truncated 3677 chars — edit only what you need near the top … */

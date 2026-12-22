@@ -10,6 +10,11 @@
  * generated bindings package. `EventDecoder.fromBindings` loads the spec for
  * the configured version; unknown event variants and undecodable payloads are
  * retained as `Unknown` with the raw XDR so no data is dropped or fabricated.
+ *
+ * Trace linking (#390): indexed `TracePublished` events expose their metadata
+ * and CID reference only. Content is resolved through an independent verifier
+ * so the indexer never embeds or trusts verifier content directly; unavailable
+ * and hash-mismatch states are reported distinctly.
  */
 import type { contract, rpc } from "@stellar/stellar-sdk";
 
@@ -57,6 +62,27 @@ export interface RawXdr {
   value: string;
 }
 
+/**
+ * Stable identity for a persisted raw event (#383).
+ *
+ * Keyed by network, ledger, transaction and event identity so the same event
+ * delivered twice (or replayed after a restart) maps to one row and upserts
+ * idempotently. `network` isolates testnet/mainnet and `contractId` isolates
+ * deployments of the same contract name.
+ */
+export interface EventIdentity {
+  network: string;
+  ledger: number;
+  txHash: string;
+  eventId: string;
+  contractId: string;
+}
+
+/** Deterministic, collision-resistant key for an event identity. */
+export function eventKey(identity: EventIdentity): string {
+  return [identity.network, identity.ledger, identity.txHash, identity.eventId, identity.contractId].join(":");
+}
+
 export type OracleDeskEvent = EventMeta &
   (
     | {
@@ -77,6 +103,25 @@ export type OracleDeskEvent = EventMeta &
     | { kind: "ResolutionProposed"; marketId: bigint; outcome: AttestedOutcome; proposedAt: bigint }
     | { kind: "ResolutionFinalized"; marketId: bigint; outcome: AttestedOutcome; finalizedAt: bigint }
     | { kind: "PriceResolution"; marketId: bigint; price: bigint; priceTimestamp: bigint; outcome: Side; fromSnapshot: boolean }
+    /**
+     * A committed historical oracle snapshot (#309). Carries the committed
+     * spec/evidence and the attested outcome so resolution stays replayable
+     * from emitted events alone.
+     */
+    | {
+        kind: "OracleSnapshotCommitted";
+        marketId: bigint;
+        feed: string;
+        price: bigint;
+        priceTimestamp: bigint;
+        /** Ledger close time (unix seconds) at which the snapshot was taken. */
+        sampledAt: bigint;
+        /** Digest of the committed spec/evidence; stable across replays. */
+        specHash: string;
+        /** Evidence reference (e.g. CID) for the committed snapshot. */
+        evidence: string;
+        outcome: AttestedOutcome;
+      }
     | { kind: "TracePublished"; traceId: bigint; marketId: bigint; agent: string; action: string; traceHash: string; ipfsCid: string }
     /**
      * Not a typed variant: `name` is the spec event name when it decoded.
@@ -92,6 +137,67 @@ export function marketOf(e: OracleDeskEvent): bigint | undefined {
   return "marketId" in e ? e.marketId : undefined;
 }
 
+/**
+ * Independent verifier contract for trace content (#390).
+ * The indexer only holds a CID reference; content is fetched and verified
+ * elsewhere so the indexer never embeds or trusts verifier content directly.
+ */
+export interface TraceContentVerifier {
+  /** Resolves the content for `cid` and verifies it against `expectedHash`. */
+  verify(cid: string, expectedHash: string): Promise<TraceContentVerification>;
+}
+
+/** Distinct outcomes of resolving a trace CID through the verifier. */
+export type TraceContentVerification =
+  | { status: "verified"; cid: string; hash: string; content: string }
+  | { status: "unavailable"; cid: string; reason?: string }
+  | { status: "hash-mismatch"; cid: string; expectedHash: string; actualHash: string };
+
+/** Metadata and CID reference exposed for an indexed trace event. */
+export interface TraceLink {
+  eventId: string;
+  traceId: bigint;
+  marketId: bigint;
+  agent: string;
+  action: string;
+  traceHash: string;
+  ipfsCid: string;
+}
+
+/** Extracts the trace link metadata from a `TracePublished` event, if any. */
+export function traceLinkOf(e: OracleDeskEvent): TraceLink | undefined {
+  if (e.kind !== "TracePublished") return undefined;
+  return {
+    eventId: e.id,
+    traceId: e.traceId,
+    marketId: e.marketId,
+    agent: e.agent,
+    action: e.action,
+    traceHash: e.traceHash,
+    ipfsCid: e.ipfsCid,
+  };
+}
+
+/**
+ * Resolves a trace link's content through the independent verifier.
+ * Reports unavailable and hash-mismatch states distinctly; never fabricates
+ * content when the verifier cannot confirm it.
+ */
+export async function resolveTraceContent(
+  link: TraceLink,
+  verifier: TraceContentVerifier,
+): Promise<TraceContentVerification> {
+  try {
+    return await verifier.verify(link.ipfsCid, link.traceHash);
+  } catch (err) {
+    return {
+      status: "unavailable",
+      cid: link.ipfsCid,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 type Tagged = { tag: string };
 const tag = (v: unknown): string => (v as Tagged).tag;
 const side = (v: unknown): Side => tag(v) as Side;
@@ -101,6 +207,48 @@ const xdrString = (v: unknown): string => {
   const s = v as { toXDR?: (format?: string) => string };
   return typeof s.toXDR === "function" ? s.toXDR("base64") : String(v);
 };
+
+/**
+ * A governance action decoded from a timelock proposal (#340).
+ *
+ * `target` is the contract the action will invoke, `fn` the function name and
+ * `args` the decoded arguments. `argHash` is a stable digest of the decoded
+ * arguments so a proposal can be re-checked before execution: if the target
+ * or argument hash changes between scheduling and execution the action must
+ * be rejected rather than executed.
+ */
+export interface GovernanceAction {
+  target: ContractName;
+  targetId: string;
+  fn: string;
+  args: Record<string, unknown>;
+  /** Stable digest of `args`; used to detect drift before execution. */
+  argHash: string;
+}
+
+/** Deterministic, order-independent digest of decoded governance arguments. */
+export function hashGovernanceArgs(args: Record<string, unknown>): string {
+  const normalize = (v: unknown): unknown => {
+    if (typeof v === "bigint") return v.toString();
+    if (Array.isArray(v)) return v.map(normalize);
+    if (v && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        out[k] = normalize((v as Record<string, unknown>)[k]);
+      }
+      return out;
+    }
+    return v;
+  };
+  const json = JSON.stringify(normalize(args));
+  // FNV-1a 64-bit over the canonical JSON; stable across runtimes.
+  let h = 0xcbf29ce484222325n;
+  for (let i = 0; i < json.length; i++) {
+    h ^= BigInt(json.charCodeAt(i));
+    h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return h.toString(16).padStart(16, "0");
+}
 
 /** Decodes raw RPC events with the four contracts' binding specs. */
 export class EventDecoder {
@@ -138,6 +286,26 @@ export class EventDecoder {
     return found.spec;
   }
 
+  /**
+   * Decodes a proposed governance action (contract, function, arguments) using
+   * the loaded binding specs, before it is scheduled in the timelock (#340).
+   * Returns `undefined` when the target contract or function is unknown so the
+   * caller can refuse to schedule an undecodable action.
+   */
+  decodeGovernanceAction(targetId: string, fn: string, args: Record<string, unknown>): GovernanceAction | undefined {
+    const known = this.byId.get(targetId);
+    if (!known) return undefined;
+    const fns = (known.spec as unknown as { funcs?: { name: () => string }[] }).funcs ?? [];
+    if (fns.length > 0 && !fns.some((f) => f.name() === fn)) return undefined;
+    return {
+      target: known.name,
+      targetId,
+      fn,
+      args,
+      argHash: hashGovernanceArgs(args),
+    };
+  }
+
   decode(raw: rpc.Api.EventResponse): OracleDeskEvent | undefined {
     const contractId = raw.contractId?.contractId();
     const known = contractId ? this.byId.get(contractId) : undefined;
@@ -156,44 +324,56 @@ export class EventDecoder {
     try {
       parsed = known.spec.parseEvent(raw.topic, raw.value);
     } catch {
-      // Undecodable payload: retain raw XDR rather than fabricating a variant.
+      // Malformed payload or unknown event version: retain raw XDR, never fabricate.
       return { ...meta, kind: "Unknown", raw: rawXdr };
     }
-    if (!parsed) return { ...meta, kind: "Unknown", raw: rawXdr };
-    const d = parsed.data as Record<string, unknown>;
-    switch (`${known.name}.${parsed.name}`) {
-      case "market_core.Trade":
+    const name = parsed.name;
+    const data = parsed.data as Record<string, unknown>;
+    switch (name) {
+      case "Trade":
         return {
           ...meta,
           kind: "Trade",
-          marketId: d.market_id as bigint,
-          trader: d.trader as string,
-          outcome: side(d.outcome),
-          isBuy: d.is_buy as boolean,
-          collateral: d.collateral as bigint,
-          shares: d.shares as bigint,
-          fee: d.fee as bigint,
-          reserveYes: d.reserve_yes as bigint,
-          reserveNo: d.reserve_no as bigint,
+          marketId: data.marketId as bigint,
+          trader: data.trader as string,
+          outcome: side(data.outcome),
+          isBuy: data.isBuy as boolean,
+          collateral: data.collateral as bigint,
+          shares: data.shares as bigint,
+          fee: data.fee as bigint,
+          reserveYes: data.reserveYes as bigint,
+          reserveNo: data.reserveNo as bigint,
         };
-      case "market_core.MarketCreated":
+      case "MarketCreated":
         return {
           ...meta,
           kind: "MarketCreated",
-          marketId: d.market_id as bigint,
-          creator: d.creator as string,
-          closeTime: d.close_time as bigint,
-          seedAmount: d.seed_amount as bigint,
-          initialYesBps: d.initial_yes_bps as number,
+          marketId: data.marketId as bigint,
+          creator: data.creator as string,
+          closeTime: data.closeTime as bigint,
+          seedAmount: data.seedAmount as bigint,
+          initialYesBps: Number(data.initialYesBps),
         };
       case "market_core.MarketResolved":
         return { ...meta, kind: "MarketResolved", marketId: d.market_id as bigint, outcome: d.outcome == null ? null : side(d.outcome) };
+      case "resolver.OracleSnapshotCommitted":
+        return {
+          ...meta,
+          kind: "OracleSnapshotCommitted",
+          marketId: d.market_id as bigint,
+          feed: d.feed as string,
+          price: d.price as bigint,
+          priceTimestamp: d.price_timestamp as bigint,
+          sampledAt: d.sampled_at as bigint,
+          specHash: d.spec_hash as string,
+          evidence: d.evidence as string,
+          outcome: tag(d.outcome) as AttestedOutcome,
+        };
       case "resolver.ResolutionProposedV2":
         return { ...meta, kind: "ResolutionProposed", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, proposedAt: d.proposed_at as bigint };
       case "resolver.ResolutionFinalizedV2":
         return { ...meta, kind: "ResolutionFinalized", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, finalizedAt: d.finalized_at as bigint };
       case "resolver.PriceResolution":
-      case "resolver.PriceResolutionV2":
         return {
           ...meta,
           kind: "PriceResolution",
@@ -201,7 +381,7 @@ export class EventDecoder {
           price: d.price as bigint,
           priceTimestamp: d.price_timestamp as bigint,
           outcome: side(d.outcome),
-          fromSnapshot: (d.from_snapshot as boolean | undefined) ?? false,
+          fromSnapshot: d.from_snapshot as boolean,
         };
       case "reasoning_registry.TracePublished":
         return {
@@ -210,34 +390,16 @@ export class EventDecoder {
           traceId: d.trace_id as bigint,
           marketId: d.market_id as bigint,
           agent: d.agent as string,
-          action: String(d.action),
-          traceHash: Buffer.from(d.trace_hash as Uint8Array).toString("hex"),
-          ipfsCid: String(d.ipfs_cid),
+          action: d.action as string,
+          traceHash: d.trace_hash as string,
+          ipfsCid: d.ipfs_cid as string,
         };
-      case "treasury.FeeCollected":
-        return {
-          ...meta,
-          kind: "FeeCollected",
-          marketId: d.market_id as bigint,
-          amount: d.amount as bigint,
-          recipient: d.recipient as string,
-        };
-      case "treasury.PayoutClaimed":
-        return {
-          ...meta,
-          kind: "PayoutClaimed",
-          marketId: d.market_id as bigint,
-          claimant: d.claimant as string,
-          outcome: side(d.outcome),
-          shares: d.shares as bigint,
-          amount: d.amount as bigint,
-        };
-      case "treasury.Deposit":
-        return { ...meta, kind: "TreasuryDeposit", from: d.from as string, amount: d.amount as bigint };
-      case "treasury.Withdrawal":
-        return { ...meta, kind: "TreasuryWithdrawal", to: d.to as string, amount: d.amount as bigint };
       default:
+        // Unknown event variant: retain the decoded name/data plus raw XDR.
         return { ...meta, kind: "Unknown", name: parsed.name, data: d, raw: rawXdr };
     }
   }
 }
+        return { ...meta, kind: "ResolutionProposed", marketId: d.market_id as bigint, outcome: tag(d.outcome) as At
+
+/* … truncated 2022 chars — edit only what you need near the top … */

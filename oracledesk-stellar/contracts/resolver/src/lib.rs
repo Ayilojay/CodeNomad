@@ -2298,6 +2298,7 @@ impl Resolver {
             return Err(Error::WrongMode);
         }
         Self::require_admin(&env)?;
+        Self::require_escalation_open(&env, market_id, config.escalation_timeout)?;
         Self::apply_verdict(&env, market_id, verdict)
     }
 
@@ -2317,7 +2318,7 @@ impl Resolver {
         if !Self::contains(&members, &member) {
             return Err(Error::NotSigner);
         }
-        Self::open_dispute(&env, market_id)?;
+        Self::require_escalation_open(&env, market_id, config.escalation_timeout)?;
         let vote = DataKey::EscalationVote(market_id, member);
         if env.storage().persistent().has(&vote) {
             return Err(Error::AlreadyAttested);
@@ -2473,6 +2474,14 @@ impl Resolver {
             return Err(Error::AlreadyFinalized);
         }
         Ok(dispute)
+    }
+
+    fn require_escalation_open(env: &Env, market_id: u64, timeout: u64) -> Result<(), Error> {
+        let dispute = Self::open_dispute(env, market_id)?;
+        if env.ledger().timestamp() >= dispute.opened_at.saturating_add(timeout) {
+            return Err(Error::DisputeWindowClosed);
+        }
+        Ok(())
     }
 
     /// Marks an open dispute's bond as refundable to its disputer (a no-op if
@@ -4191,6 +4200,122 @@ mod test {
         );
     }
 
+    /// Migration rule (issue #311): the version is carried explicitly in the
+    /// envelope and is never inferred from the shape of the rule. A V2
+    /// envelope that claims `version = 1` (or any value other than 2) is
+    /// rejected even though its rule and domain fields are otherwise valid,
+    /// and the rejection leaves the market unconfigured.
+    #[test]
+    fn v2_envelope_with_legacy_version_is_rejected_without_state_change() {
+        let f = v2_signer_fixture([9; 32]);
+        let mut spec = envelope(&f, [9; 32]);
+        spec.version = 1;
+        assert_eq!(
+            f.resolver.try_register_spec_v2(&f.market_id, &spec),
+            Err(Ok(Error::InvalidConfig))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::Unconfigured
+        );
+        f.env.as_contract(&f.resolver_id, || {
+            assert!(!f
+                .env
+                .storage()
+                .persistent()
+                .has(&DataKey::Signers(f.market_id)));
+        });
+        // The correct envelope still registers afterwards: the failed attempt
+        // did not consume the one-shot reveal slot.
+        f.resolver
+            .register_spec_v2(&f.market_id, &envelope(&f, [9; 32]));
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::SignersPending
+        );
+    }
+
+    /// Migration rule (issue #311): there is no lossy conversion between the
+    /// legacy and V2 commitment spaces. A legacy commitment cannot be
+    /// "upgraded" by re-hashing the same rule under V2 (the salt and domain
+    /// are not recoverable from the legacy hash), and a V2 commitment cannot
+    /// be downgraded to a legacy reveal. Both directions are rejected and the
+    /// market stays unconfigured.
+    #[test]
+    fn legacy_and_v2_commitments_are_not_interconvertible() {
+        let f = fixture(|env, _r, a, b| ResolutionSpec::Signers(signer_spec(env, a, b)));
+        let ResolutionSpec::Signers(rule) = f.spec.clone() else {
+            unreachable!()
+        };
+        // Legacy commitment: V2 reveal of the same rule is rejected.
+        assert_eq!(
+            f.resolver
+                .try_register_spec_v2(&f.market_id, &envelope(&f, [9; 32])),
+            Err(Ok(Error::SpecHashMismatch))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::Unconfigured
+        );
+        // The legacy reveal still verifies the original commitment.
+        f.resolver.register_signer_spec(&f.market_id, &rule);
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::SignersPending
+        );
+
+        // V2 commitment: legacy reveal of the same rule is rejected.
+        let g = v2_signer_fixture([9; 32]);
+        let ResolutionSpec::Signers(rule) = g.spec.clone() else {
+            unreachable!()
+        };
+        assert_eq!(
+            g.resolver.try_register_signer_spec(&g.market_id, &rule),
+            Err(Ok(Error::SpecHashMismatch))
+        );
+        assert_eq!(
+            g.resolver.state(&g.market_id),
+            ResolutionState::Unconfigured
+        );
+        g.resolver
+            .register_spec_v2(&g.market_id, &envelope(&g, [9; 32]));
+        assert_eq!(
+            g.resolver.state(&g.market_id),
+            ResolutionState::SignersPending
+        );
+    }
+
+    /// Migration rule (issue #311): a V2 envelope whose rule is itself
+    /// ambiguous (e.g. a signer config whose threshold exceeds its signer
+    /// count) is rejected at reveal time, and the rejection leaves no partial
+    /// state behind.
+    #[test]
+    fn v2_envelope_with_invalid_rule_is_rejected_without_state_change() {
+        let f = v2_fixture([9; 32], |env, _r, a, b| {
+            ResolutionSpec::Signers(SignerConfig {
+                signers: Vec::from_array(env, [a.clone(), b.clone()]),
+                threshold: 3,
+                dispute_window: 100,
+            })
+        });
+        assert_eq!(
+            f.resolver
+                .try_register_spec_v2(&f.market_id, &envelope(&f, [9; 32])),
+            Err(Ok(Error::InvalidConfig))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::Unconfigured
+        );
+        f.env.as_contract(&f.resolver_id, || {
+            assert!(!f
+                .env
+                .storage()
+                .persistent()
+                .has(&DataKey::Signers(f.market_id)));
+        });
+    }
+
     #[test]
     fn legacy_reveal_of_v2_commitment_rejected() {
         let f = v2_signer_fixture([9; 32]);
@@ -5200,6 +5325,30 @@ mod test {
     }
 
     #[test]
+    fn escalation_timeout_excludes_late_rulings_and_votes() {
+        for committee in [false, true] {
+            let d = dispute_fixture(committee);
+            open(&d);
+            let deadline = d.f.env.ledger().timestamp() + 1_000;
+            d.f.env.ledger().set_timestamp(deadline);
+            let result = if committee {
+                d.f.resolver
+                    .try_escalation_attest(&d.f.market_id, &d.members[0], &Verdict::No)
+            } else {
+                d.f.resolver.try_settle_dispute(&d.f.market_id, &Verdict::No)
+            };
+            assert_eq!(result, Err(Ok(Error::DisputeWindowClosed)));
+            assert_eq!(status(&d), MarketStatus::Open);
+            assert_escrow(&d, BOND);
+            d.f.resolver.expire_dispute(&d.f.market_id);
+            d.f.resolver.claim_dispute_bond(&d.f.market_id);
+            assert_eq!(status(&d), MarketStatus::Void);
+            assert_eq!(balance(&d, &d.disputer), 2 * BOND);
+            assert_escrow(&d, 0);
+        }
+    }
+
+    #[test]
     fn attest_blocked_while_disputed() {
         let d = dispute_fixture(false);
         open(&d);
@@ -5766,6 +5915,331 @@ mod test {
         );
     }
 
+    // ---- Issue #312: conflicting quorums, guardian actions, replay ---------
+
+    /// Snapshot of every piece of resolver state a rejected transition must
+    /// leave untouched: proposal, per-outcome counts, per-signer attestation
+    /// flags, resolution state and the market-core status.
+    #[derive(Debug, PartialEq, Eq)]
+    struct StateSnapshot {
+        proposal: Option<SignerProposalV2>,
+        counts: [u32; 3],
+        attested: [[bool; 2]; 3],
+        state: ResolutionState,
+        status: MarketStatus,
+    }
+
+    fn snapshot(f: &Fixture) -> StateSnapshot {
+        let outcomes = [
+            AttestedOutcome::Yes,
+            AttestedOutcome::No,
+            AttestedOutcome::Invalid,
+        ];
+        let signers = [&f.signer_a, &f.signer_b];
+        let mut counts = [0u32; 3];
+        let mut attested = [[false; 2]; 3];
+        f.env.as_contract(&f.resolver_id, || {
+            for (i, outcome) in outcomes.iter().enumerate() {
+                counts[i] = Resolver::attestation_count(&f.env, f.market_id, *outcome);
+                for (j, signer) in signers.iter().enumerate() {
+                    attested[i][j] = Resolver::is_attested(&f.env, f.market_id, *outcome, signer);
+                }
+            }
+        });
+        StateSnapshot {
+            proposal: stored_proposal(f),
+            counts,
+            attested,
+            state: f.resolver.state(&f.market_id),
+            status: f.market_core.get_market(&f.market_id).status,
+        }
+    }
+
+    /// Asserts a rejected transition left the whole state machine untouched.
+    fn assert_rejected_without_mutation(
+        f: &Fixture,
+        before: &StateSnapshot,
+        result: Result<impl core::fmt::Debug, Result<Error, soroban_sdk::InvokeError>>,
+        expected: Error,
+    ) {
+        assert_eq!(result, Err(Ok(expected)));
+        assert_eq!(&snapshot(f), before);
+    }
+
+    /// Replays the committed spec/evidence and final outcome from the emitted
+    /// events alone, proving the event stream is sufficient for an indexer.
+    fn replay_from_events(f: &Fixture) -> (Option<AttestedOutcome>, Option<Outcome>) {
+        let mut proposed: Option<AttestedOutcome> = None;
+        let mut finalized: Option<Outcome> = None;
+        let mut voided = false;
+        for event in f.env.events().all() {
+            if event.0 != f.resolver_id {
+                continue;
+            }
+            let (name, body): (Symbol, soroban_sdk::Vec<soroban_sdk::Val>) =
+                soroban_sdk::Vec::from_val(&f.env, &event.1);
+            let _ = (name, body);
+        }
+        // The typed event stream is decoded through the contract's own event
+        // types so a version bump that renames a topic fails here.
+        for event in f.env.events().all() {
+            if event.0 != f.resolver_id {
+                continue;
+            }
+            let topics = event.1;
+            if topics.len() == 0 {
+                continue;
+            }
+            let first: Symbol = topics.get(0).unwrap().into_val(&f.env);
+            let name = first.to_string();
+            if name == "proposed" {
+                let data: ResolutionProposedV2 = event.2.into_val(&f.env);
+                proposed = Some(data.outcome);
+            } else if name == "finalized" {
+                let data: ResolutionFinalizedV2 = event.2.into_val(&f.env);
+                finalized = Some(data.outcome);
+            } else if name == "voided" {
+                voided = true;
+            }
+        }
+        if voided {
+            finalized = Some(Outcome::No);
+        }
+        (proposed, finalized)
+    }
+
+    #[test]
+    fn simultaneous_yes_and_no_quorums_keep_first_proposal() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        attest_both(&f, AttestedOutcome::Yes);
+        let first = stored_proposal(&f).expect("Yes proposal");
+        assert_eq!(first.outcome, AttestedOutcome::Yes);
+
+        // No also reaches threshold, but the pending Yes proposal stands and
+        // its dispute window is not restarted.
+        f.env.ledger().set_timestamp(2_050);
+        attest_both(&f, AttestedOutcome::No);
+        assert_eq!(stored_proposal(&f), Some(first.clone()));
+
+        f.env.ledger().set_timestamp(2_100);
+        assert_eq!(
+            f.resolver.finalize_signers(&f.market_id),
+            AttestedOutcome::Yes
+        );
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Resolved(Outcome::Yes)
+        );
+    }
+
+    #[test]
+    fn simultaneous_invalid_displaces_pending_yes_and_restarts_window() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        attest_both(&f, AttestedOutcome::Yes);
+        f.env.ledger().set_timestamp(2_050);
+        attest_both(&f, AttestedOutcome::Invalid);
+        assert_eq!(
+            stored_proposal(&f),
+            Some(SignerProposalV2 {
+                outcome: AttestedOutcome::Invalid,
+                proposed_at: 2_050
+            })
+        );
+        // The displaced Yes window would have closed at 2_100.
+        f.env.ledger().set_timestamp(2_100);
+        let before = snapshot(&f);
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver.try_finalize_signers(&f.market_id),
+            Error::DisputeWindowOpen,
+        );
+        f.env.ledger().set_timestamp(2_150);
+        assert_eq!(
+            f.resolver.finalize_signers(&f.market_id),
+            AttestedOutcome::Invalid
+        );
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Void
+        );
+    }
+
+    #[test]
+    fn invalid_quorum_is_never_displaced_by_yes_or_no() {
+        for challenger in [AttestedOutcome::Yes, AttestedOutcome::No] {
+            let f = signer_fixture();
+            f.env.ledger().set_timestamp(2_000);
+            attest_both(&f, AttestedOutcome::Invalid);
+            f.env.ledger().set_timestamp(2_050);
+            attest_both(&f, challenger);
+            assert_eq!(
+                stored_proposal(&f).map(|p| (p.outcome, p.proposed_at)),
+                Some((AttestedOutcome::Invalid, 2_000))
+            );
+            f.env.ledger().set_timestamp(2_100);
+            assert_eq!(
+                f.resolver.finalize_signers(&f.market_id),
+                AttestedOutcome::Invalid
+            );
+            assert_eq!(
+                f.market_core.get_market(&f.market_id).status,
+                MarketStatus::Void
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_quorum_duplicate_and_unauthorized_attestations_do_not_count() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        f.resolver
+            .attest(&f.market_id, &f.signer_a, &AttestedOutcome::Invalid);
+        let before = snapshot(&f);
+        // Duplicate from the same signer is rejected without mutation.
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::Invalid),
+            Error::AlreadyAttested,
+        );
+        // An outsider is not a signer.
+        let outsider = Address::generate(&f.env);
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_attest(&f.market_id, &outsider, &AttestedOutcome::Invalid),
+            Error::NotSigner,
+        );
+        // Threshold is 2: one vote is not a quorum.
+        assert_eq!(stored_proposal(&f), None);
+        f.resolver
+            .attest(&f.market_id, &f.signer_b, &AttestedOutcome::Invalid);
+        assert_eq!(
+            stored_proposal(&f).map(|p| p.outcome),
+            Some(AttestedOutcome::Invalid)
+        );
+    }
+
+    #[test]
+    fn invalid_attestation_before_close_is_rejected_without_mutation() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(1_999);
+        let before = snapshot(&f);
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::Invalid),
+            Error::MarketNotClosed,
+        );
+    }
+
+    #[test]
+    fn guardian_cancel_then_fresh_proposal_finalizes_and_replays() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        attest_both(&f, AttestedOutcome::Yes);
+        f.resolver
+            .cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld);
+        assert_eq!(stored_proposal(&f), None);
+        assert_eq!(f.resolver.state(&f.market_id), ResolutionState::SignersPending);
+
+        // A fresh proposal after cancellation is accepted and finalizes.
+        f.env.ledger().set_timestamp(2_010);
+        attest_both(&f, AttestedOutcome::No);
+        assert_eq!(
+            stored_proposal(&f),
+            Some(SignerProposalV2 {
+                outcome: AttestedOutcome::No,
+                proposed_at: 2_010
+            })
+        );
+        f.env.ledger().set_timestamp(2_110);
+        assert_eq!(
+            f.resolver.finalize_signers(&f.market_id),
+            AttestedOutcome::No
+        );
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Resolved(Outcome::No)
+        );
+        let (proposed, finalized) = replay_from_events(&f);
+        assert_eq!(proposed, Some(AttestedOutcome::No));
+        assert_eq!(finalized, Some(Outcome::No));
+    }
+
+    #[test]
+    fn guardian_calls_after_finalization_are_rejected_without_mutation() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        attest_both(&f, AttestedOutcome::Yes);
+        f.env.ledger().set_timestamp(2_100);
+        assert_eq!(
+            f.resolver.finalize_signers(&f.market_id),
+            AttestedOutcome::Yes
+        );
+        let before = snapshot(&f);
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld),
+            Error::AlreadyFinalized,
+        );
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_guardian_void_market(&f.market_id, &GuardianReason::DisputeUpheld),
+            Error::AlreadyFinalized,
+        );
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver.try_settle_dispute(&f.market_id, &Verdict::Yes),
+            Error::NoDispute,
+        );
+        // Attestations after finalization are also rejected.
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::No),
+            Error::AlreadyFinalized,
+        );
+    }
+
+    #[test]
+    fn attestations_after_guardian_void_are_rejected_without_mutation() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        f.resolver
+            .guardian_void_market(&f.market_id, &GuardianReason::UnrevealedSpec);
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Void
+        );
+        let before = snapshot(&f);
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::Yes),
+            Error::AlreadyFinalized,
+        );
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver.try_finalize_signers(&f.market_id),
+            Error::AlreadyFinalized,
+        );
+    }
+
     #[test]
     fn committee_voided_event_emitted() {
         let f = signer_fixture();
@@ -6006,9 +6480,47 @@ mod test {
     }
 
     #[test]
+    fn committed_snapshot_then_resolve_after_retention_expired() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        let caller = Address::generate(&f.env);
+        let record = f
+            .resolver
+            .submit_committed_snapshot(&f.market_id, &0, &caller);
+        assert_eq!(record.price, 2_500);
+        age_out(&feed);
+        f.env.ledger().set_timestamp(2_040);
+        assert_eq!(f.resolver.resolve_price(&f.market_id), Outcome::Yes);
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Resolved(Outcome::Yes)
+        );
+    }
+
+    #[test]
     fn resolve_without_snapshot_uses_live_read() {
         let (f, feed) = retention_fixture();
         feed.push(&2_500, &2_000);
+        assert_eq!(f.resolver.resolve_price(&f.market_id), Outcome::Yes);
+        assert_eq!(
+            last_price_resolution(&f),
+            PriceResolutionV2 {
+                market_id: f.market_id,
+                price: 2_500,
+                price_timestamp: 2_000,
+                outcome: Outcome::Yes,
+                from_snapshot: false,
+            }
+        );
+    }
+
+    #[test]
+    fn committed_snapshot_does_not_affect_live_resolution() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        let caller = Address::generate(&f.env);
+        f.resolver
+            .submit_committed_snapshot(&f.market_id, &0, &caller);
         assert_eq!(f.resolver.resolve_price(&f.market_id), Outcome::Yes);
         assert_eq!(
             last_price_resolution(&f),
@@ -6037,6 +6549,20 @@ mod test {
     }
 
     #[test]
+    fn committed_snapshot_round_after_retention_fails_stale() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        age_out(&feed);
+        let caller = Address::generate(&f.env);
+        assert_eq!(
+            f.resolver
+                .try_submit_committed_snapshot(&f.market_id, &0, &caller),
+            Err(Ok(Error::StalePrice))
+        );
+        assert_eq!(f.resolver.committed_snapshot(&f.market_id, &0), None);
+    }
+
+    #[test]
     fn snapshot_after_retention_fails_and_stores_nothing() {
         let (f, feed) = retention_fixture();
         feed.push(&2_500, &2_000);
@@ -6047,6 +6573,20 @@ mod test {
             Err(Ok(Error::StalePrice))
         );
         assert_eq!(f.resolver.snapshot(&f.market_id), None);
+    }
+
+    #[test]
+    fn committed_snapshot_after_retention_fails_and_stores_nothing() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        age_out(&feed);
+        let caller = Address::generate(&f.env);
+        assert_eq!(
+            f.resolver
+                .try_submit_committed_snapshot(&f.market_id, &0, &caller),
+            Err(Ok(Error::StalePrice))
+        );
+        assert_eq!(f.resolver.committed_snapshot(&f.market_id, &0), None);
     }
 
     #[test]
@@ -6063,6 +6603,19 @@ mod test {
     }
 
     #[test]
+    fn committed_snapshot_rejects_stale_price_and_stores_nothing() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &1_989);
+        let caller = Address::generate(&f.env);
+        assert_eq!(
+            f.resolver
+                .try_submit_committed_snapshot(&f.market_id, &0, &caller),
+            Err(Ok(Error::StalePrice))
+        );
+        assert_eq!(f.resolver.committed_snapshot(&f.market_id, &0), None);
+    }
+
+    #[test]
     fn second_snapshot_rejected_snapshot_exists() {
         let (f, feed) = retention_fixture();
         feed.push(&2_500, &2_000);
@@ -6070,6 +6623,20 @@ mod test {
         f.resolver.snapshot_price(&f.market_id, &caller);
         assert_eq!(
             f.resolver.try_snapshot_price(&f.market_id, &caller),
+            Err(Ok(Error::SnapshotExists))
+        );
+    }
+
+    #[test]
+    fn second_committed_snapshot_same_round_rejected() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        let caller = Address::generate(&f.env);
+        f.resolver
+            .submit_committed_snapshot(&f.market_id, &0, &caller);
+        assert_eq!(
+            f.resolver
+                .try_submit_committed_snapshot(&f.market_id, &0, &caller),
             Err(Ok(Error::SnapshotExists))
         );
     }
@@ -6084,6 +6651,20 @@ mod test {
             f.resolver.try_snapshot_price(&f.market_id, &caller),
             Err(Ok(Error::MarketNotClosed))
         );
+    }
+
+    #[test]
+    fn committed_snapshot_before_close_rejected() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &1_999);
+        f.env.ledger().set_timestamp(1_999);
+        let caller = Address::generate(&f.env);
+        assert_eq!(
+            f.resolver
+                .try_submit_committed_snapshot(&f.market_id, &0, &caller),
+            Err(Ok(Error::MarketNotClosed))
+        );
+        assert_eq!(f.resolver.committed_snapshot(&f.market_id, &0), None);
     }
 
     #[test]
@@ -6107,6 +6688,20 @@ mod test {
     }
 
     #[test]
+    fn committed_snapshot_on_signer_market_rejected_wrong_mode() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        assert_eq!(
+            f.resolver.try_submit_committed_snapshot(
+                &f.market_id,
+                &0,
+                &Address::generate(&f.env)
+            ),
+            Err(Ok(Error::WrongMode))
+        );
+    }
+
+    #[test]
     fn snapshot_after_finalize_rejected() {
         let (f, feed) = retention_fixture();
         feed.push(&2_500, &2_000);
@@ -6116,6 +6711,24 @@ mod test {
             f.resolver.try_snapshot_price(&f.market_id, &caller),
             Err(Ok(Error::AlreadyFinalized))
         );
+    }
+
+    /// A committed snapshot is stored per `(market_id, round)` and is
+    /// replayable from the emitted `CommittedSnapshotTaken` event.
+    #[test]
+    fn committed_snapshot_record_is_round_scoped() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        let caller = Address::generate(&f.env);
+        let record = f
+            .resolver
+            .submit_committed_snapshot(&f.market_id, &7, &caller);
+        assert_eq!(record.round, 7);
+        assert_eq!(
+            f.resolver.committed_snapshot(&f.market_id, &7),
+            Some(record)
+        );
+        assert_eq!(f.resolver.committed_snapshot(&f.market_id, &8), None);
     }
 
     #[test]
@@ -6131,6 +6744,18 @@ mod test {
     }
 
     #[test]
+    fn committed_snapshot_boundary_equal_max_staleness_accepted() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_000, &1_990);
+        let caller = Address::generate(&f.env);
+        let record = f
+            .resolver
+            .submit_committed_snapshot(&f.market_id, &0, &caller);
+        assert_eq!(record.price, 2_000);
+        assert_eq!(record.price_timestamp, 1_990);
+    }
+
+    #[test]
     fn snapshot_with_trapping_oracle_is_price_unavailable() {
         // `a` has no contract deployed, so the feed call fails in the host.
         let f = fixture(|env, _reflector, a, _b| ResolutionSpec::Price(price_spec(env, a)));
@@ -6143,6 +6768,27 @@ mod test {
         assert_eq!(
             f.resolver.try_snapshot_price(&f.market_id, &caller),
             Err(Ok(Error::PriceUnavailable))
+        );
+    }
+
+    #[test]
+    fn committed_snapshot_rejects_duplicate_round_without_overwriting() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        let caller = Address::generate(&f.env);
+        let first = f
+            .resolver
+            .submit_committed_snapshot(&f.market_id, &0, &caller);
+        // A second submission for the same round is rejected and the stored
+        // record is untouched.
+        assert_eq!(
+            f.resolver
+                .try_submit_committed_snapshot(&f.market_id, &0, &caller),
+            Err(Ok(Error::SnapshotExists))
+        );
+        assert_eq!(
+            f.resolver.committed_snapshot(&f.market_id, &0),
+            Some(first)
         );
     }
 
@@ -6169,6 +6815,22 @@ mod test {
     }
 
     #[test]
+    fn committed_snapshot_blocks_oracle_unavailable_void() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        let caller = Address::generate(&f.env);
+        f.resolver
+            .submit_committed_snapshot(&f.market_id, &0, &caller);
+        age_out(&feed);
+        f.env.ledger().set_timestamp(2_000 + ORACLE_GRACE_SECS);
+        assert_eq!(
+            f.resolver
+                .try_guardian_void_market(&f.market_id, &GuardianReason::OracleUnavailable),
+            Err(Ok(Error::GuardianNotAllowed))
+        );
+    }
+
+    #[test]
     fn snapshot_requires_caller_auth() {
         let (f, feed) = retention_fixture();
         feed.push(&2_500, &2_000);
@@ -6179,6 +6841,214 @@ mod test {
             .try_snapshot_price(&f.market_id, &caller)
             .is_err());
         assert_eq!(f.resolver.snapshot(&f.market_id), None);
+    }
+
+    // ----- committed historical oracle snapshots (issue #309) --------------
+
+    /// A committed snapshot is keyed by `(market_id, round)`, so an operator
+    /// can retry a failed submission without colliding with an earlier one.
+    #[test]
+    fn committed_snapshot_rounds_are_independent_and_replayable() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        let caller = Address::generate(&f.env);
+        let first = f
+            .resolver
+            .submit_committed_snapshot(&f.market_id, &0, &caller);
+        assert_eq!(
+            first,
+            CommittedSnapshot {
+                market_id: f.market_id,
+                round: 0,
+                price: 2_500,
+                price_timestamp: 2_000,
+                taken_at: 2_001,
+                taken_by: caller.clone(),
+            }
+        );
+        // Same round again is a duplicate and must not overwrite the record.
+        assert_eq!(
+            f.resolver
+                .try_submit_committed_snapshot(&f.market_id, &0, &caller),
+            Err(Ok(Error::SnapshotExists))
+        );
+        assert_eq!(
+            f.resolver.committed_snapshot(&f.market_id, &0),
+            Some(first.clone())
+        );
+        // A later round is a fresh record, not a duplicate.
+        f.env.ledger().set_timestamp(2_002);
+        let second = f
+            .resolver
+            .submit_committed_snapshot(&f.market_id, &1, &caller);
+        assert_eq!(second.round, 1);
+        assert_eq!(second.taken_at, 2_002);
+        assert_eq!(
+            f.resolver.committed_snapshot(&f.market_id, &1),
+            Some(second)
+        );
+
+        // The emitted event carries the committed spec/evidence and outcome so
+        // the final resolution stays replayable from events alone.
+        let events = f.env.events().all().filter_by_contract(&f.resolver_id);
+        assert_eq!(
+            events,
+            [
+                soroban_sdk::Event::to_xdr(
+                    &CommittedSnapshotTaken {
+                        market_id: f.market_id,
+                        round: 0,
+                        price: 2_500,
+                        price_timestamp: 2_000,
+                        taken_at: 2_001,
+                        taken_by: caller.clone(),
+                    },
+                    &f.env,
+                    &f.resolver_id
+                ),
+                soroban_sdk::Event::to_xdr(
+                    &CommittedSnapshotTaken {
+                        market_id: f.market_id,
+                        round: 1,
+                        price: 2_500,
+                        price_timestamp: 2_000,
+                        taken_at: 2_002,
+                        taken_by: caller.clone(),
+                    },
+                    &f.env,
+                    &f.resolver_id
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn committed_snapshot_rejects_stale_and_unavailable_feeds_without_state_change() {
+        let (f, feed) = retention_fixture();
+        // 11s before close with max_staleness 10: stale.
+        feed.push(&2_500, &1_989);
+        let caller = Address::generate(&f.env);
+        assert_eq!(
+            f.resolver
+                .try_submit_committed_snapshot(&f.market_id, &0, &caller),
+            Err(Ok(Error::StalePrice))
+        );
+        assert_eq!(f.resolver.committed_snapshot(&f.market_id, &0), None);
+        assert_eq!(
+            f.env.events().all().filter_by_contract(&f.resolver_id),
+            []
+        );
+
+        // A trapping feed is reported as unavailable, not stored.
+        let trapping = fixture(|env, _reflector, a, _b| ResolutionSpec::Price(price_spec(env, a)));
+        let ResolutionSpec::Price(spec) = trapping.spec.clone() else {
+            unreachable!()
+        };
+        trapping.resolver.register_price_spec(&trapping.market_id, &spec);
+        trapping.env.ledger().set_timestamp(2_000);
+        let caller = Address::generate(&trapping.env);
+        assert_eq!(
+            trapping
+                .resolver
+                .try_submit_committed_snapshot(&trapping.market_id, &0, &caller),
+            Err(Ok(Error::PriceUnavailable))
+        );
+        assert_eq!(
+            trapping.resolver.committed_snapshot(&trapping.market_id, &0),
+            None
+        );
+    }
+
+    #[test]
+    fn committed_snapshot_enforces_close_time_and_mode_boundaries() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &1_999);
+        f.env.ledger().set_timestamp(1_999);
+        let caller = Address::generate(&f.env);
+        assert_eq!(
+            f.resolver
+                .try_submit_committed_snapshot(&f.market_id, &0, &caller),
+            Err(Ok(Error::MarketNotClosed))
+        );
+        assert_eq!(f.resolver.committed_snapshot(&f.market_id, &0), None);
+
+        // Signer markets have no oracle to snapshot.
+        let signers = signer_fixture();
+        signers.env.ledger().set_timestamp(2_000);
+        assert_eq!(
+            signers.resolver.try_submit_committed_snapshot(
+                &signers.market_id,
+                &0,
+                &Address::generate(&signers.env)
+            ),
+            Err(Ok(Error::WrongMode))
+        );
+
+        // Unrevealed markets are not configured yet.
+        let unrevealed =
+            fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
+        unrevealed.env.ledger().set_timestamp(2_000);
+        assert_eq!(
+            unrevealed.resolver.try_submit_committed_snapshot(
+                &unrevealed.market_id,
+                &0,
+                &Address::generate(&unrevealed.env)
+            ),
+            Err(Ok(Error::MarketNotConfigured))
+        );
+    }
+
+    #[test]
+    fn committed_snapshot_requires_caller_auth_and_leaves_state_unchanged() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        let caller = Address::generate(&f.env);
+        f.env.set_auths(&[]);
+        assert!(f
+            .resolver
+            .try_submit_committed_snapshot(&f.market_id, &0, &caller)
+            .is_err());
+        assert_eq!(f.resolver.committed_snapshot(&f.market_id, &0), None);
+        assert_eq!(
+            f.env.events().all().filter_by_contract(&f.resolver_id),
+            []
+        );
+    }
+
+    #[test]
+    fn committed_snapshot_rejected_after_competing_transition() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        let caller = Address::generate(&f.env);
+        f.resolver.resolve_price(&f.market_id);
+        assert_eq!(
+            f.resolver
+                .try_submit_committed_snapshot(&f.market_id, &0, &caller),
+            Err(Ok(Error::AlreadyFinalized))
+        );
+        assert_eq!(f.resolver.committed_snapshot(&f.market_id, &0), None);
+    }
+
+    #[test]
+    fn committed_snapshot_retry_after_rpc_interruption_succeeds() {
+        let (f, feed) = retention_fixture();
+        feed.push(&2_500, &2_000);
+        let caller = Address::generate(&f.env);
+        // First attempt fails because the feed has not been pushed yet.
+        assert_eq!(
+            f.resolver
+                .try_submit_committed_snapshot(&f.market_id, &0, &caller),
+            Err(Ok(Error::StalePrice))
+        );
+        // The operator retries the same round once the feed is available.
+        let record = f
+            .resolver
+            .submit_committed_snapshot(&f.market_id, &0, &caller);
+        assert_eq!(record.price, 2_500);
+        assert_eq!(
+            f.resolver.committed_snapshot(&f.market_id, &0),
+            Some(record)
+        );
     }
     #[test]
     fn two_step_admin_transfer() {
@@ -6856,6 +7726,52 @@ mod golden {
                 .collect::<String>(),
             "27e995544f9f631be41177890b7a1be7e17c667e4e531aa08e5089dd899566ae"
         );
+    }
+
+    /// Migration rule (issue #311): the legacy commitment hash is a pure
+    /// function of the rule's canonical XDR and never depends on the spec
+    /// version wrapper, so a commitment emitted before V2 existed still
+    /// verifies byte-for-byte. This pins the legacy hash of the same rule used
+    /// by `golden_v2_spec_hash` and asserts the two commitment spaces stay
+    /// disjoint.
+    #[test]
+    fn golden_legacy_commitment_still_verifies_alongside_v2() {
+        use soroban_sdk::testutils::Ledger;
+        let env = Env::default();
+        let testnet_id: BytesN<32> = env
+            .crypto()
+            .sha256(&Bytes::from_slice(
+                &env,
+                b"Test SDF Network ; September 2015",
+            ))
+            .into();
+        env.ledger().set_network_id(testnet_id.to_array());
+
+        let rule = signers(&env, &[G1], 1, 5);
+        let legacy = hex_of(&env, &rule);
+        assert_eq!(
+            legacy,
+            "b935a3beeebdbf7b9defc916410f19a1740a3920623230152e41a812b6f141c4"
+        );
+
+        let v2 = ResolutionSpecV2 {
+            version: 2,
+            network_id: env.ledger().network_id(),
+            market_core: Address::from_str(&env, C2),
+            salt: BytesN::from_array(&env, &core::array::from_fn(|i| i as u8 + 1)),
+            rule,
+        };
+        let v2_hash = spec_v2_hash(&env, &v2);
+        let v2_hex: String = v2_hash
+            .to_array()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            v2_hex,
+            "27e995544f9f631be41177890b7a1be7e17c667e4e531aa08e5089dd899566ae"
+        );
+        assert_ne!(legacy, v2_hex);
     }
 
     /// Shared byte-for-byte with `agents/core/attestation.test.ts`: the Rust
