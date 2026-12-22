@@ -23,6 +23,30 @@
       <button class="wallet-button" id="wallet-button" type="button"><span class="wallet-dot"></span> Connect wallet</button>
     </header>
 
+    <section class="wallet-panel" id="wallet-panel" role="region" aria-label="Wallet connection" hidden>
+      <div class="wallet-panel-row">
+        <span class="wallet-panel-label">Public key</span>
+        <code id="wallet-public-key" class="wallet-public-key">Not connected</code>
+      </div>
+      <div class="wallet-panel-row">
+        <span class="wallet-panel-label">Wallet network</span>
+        <span id="wallet-network" class="wallet-network">—</span>
+      </div>
+      <div class="wallet-panel-row">
+        <span class="wallet-panel-label">Expected network</span>
+        <span id="wallet-expected-network" class="wallet-expected-network">Stellar testnet</span>
+      </div>
+      <div class="wallet-panel-actions">
+        <button class="text-button" id="wallet-connect" type="button">Connect</button>
+        <button class="text-button" id="wallet-disconnect" type="button" hidden>Disconnect</button>
+      </div>
+      <p class="wallet-status" id="wallet-status" role="status" aria-live="polite" data-state="disconnected">Wallet disconnected. Connect a supported Stellar wallet to continue.</p>
+      <div class="wallet-recovery" id="wallet-recovery" hidden>
+        <button class="text-button" id="wallet-retry" type="button">Retry connection</button>
+        <button class="text-button" id="wallet-switch-network" type="button" hidden>Switch wallet network</button>
+      </div>
+    </section>
+
     <main id="main-content" tabindex="-1">
       <section class="intro reveal">
         <div>
@@ -60,6 +84,28 @@
             hidden
             aria-label="Retry loading markets"
           >Retry <span aria-hidden="true">↻</span></button>
+        </div>
+        <div class="market-controls" role="group" aria-label="Market list controls">
+          <label class="market-control" for="market-sort">Sort markets
+            <select id="market-sort" aria-label="Sort markets">
+              <option value="volume-desc" selected>Volume (high to low)</option>
+              <option value="volume-asc">Volume (low to high)</option>
+              <option value="name-asc">Name (A to Z)</option>
+              <option value="status">Status</option>
+            </select>
+          </label>
+          <label class="market-control" for="market-page-size">Rows per page
+            <select id="market-page-size" aria-label="Rows per page">
+              <option value="5" selected>5</option>
+              <option value="10">10</option>
+              <option value="20">20</option>
+            </select>
+          </label>
+          <nav class="market-pagination" aria-label="Market pagination">
+            <button class="text-button" id="market-prev" type="button" aria-label="Previous page of markets" disabled>Prev</button>
+            <span id="market-page-status" role="status" aria-live="polite">Page 1</span>
+            <button class="text-button" id="market-next" type="button" aria-label="Next page of markets" disabled>Next</button>
+          </nav>
         </div>
         <div class="market-layout">
           <div class="market-list" id="market-list" role="group" aria-label="Market selection">
@@ -113,10 +159,10 @@
           <span
             id="ledger-staleness"
             class="ledger-staleness"
-            data-state="fresh"
             role="status"
             aria-live="polite"
-          ></span>
+            data-state="fresh"
+          >Fresh</span>
         </div>
       </section>
 
