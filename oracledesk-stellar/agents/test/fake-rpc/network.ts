@@ -17,7 +17,7 @@ import { toTraceAction } from "../../core/trace.js";
 import { StellarAdapter, type Deployments } from "../../stellar/adapter.js";
 import { contractIdFor, CONTRACT_NAMES, loadArtifact, type ContractArtifact, type ContractName, type ProbeCall } from "./artifacts.js";
 import { FaultPlan } from "./faults.js";
-import { initialState, seedMarket, type ModelMarket } from "./model.js";
+import { initialState, seedMarket, type ModelMarket, type OracleFixture } from "./model.js";
 import { FakeSorobanRpc } from "./server.js";
 
 export const NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
@@ -87,10 +87,30 @@ export interface FakeNetwork {
   /** The market seeded at startup (id 0, priced at 40% YES). */
   market: ModelMarket;
   adapter(): StellarAdapter;
+  /**
+   * Advances the fake ledger clock by `seconds` and returns the new close time.
+   * Tests use this to cross close-time, retention-expiry and freshness boundaries
+   * deterministically instead of sleeping.
+   */
+  advance(seconds: number): number;
+  /** Current fake ledger close time (seconds since epoch). */
+  now(): number;
   stop(): Promise<void>;
 }
 
-export async function startFakeNetwork(opts: { plan?: FaultPlan; maxTrade?: bigint; startSequence?: bigint } = {}): Promise<FakeNetwork> {
+export interface FakeNetworkOptions {
+  plan?: FaultPlan;
+  maxTrade?: bigint;
+  startSequence?: bigint;
+  /**
+   * Deterministic oracle/committee fixtures (#309): historical price records,
+   * retention windows, stale/trapping feeds and pre-seeded resolver snapshots.
+   * Everything is seeded relative to the fake ledger clock so a run is replayable.
+   */
+  oracle?: OracleFixture;
+}
+
+export async function startFakeNetwork(opts: FakeNetworkOptions = {}): Promise<FakeNetwork> {
   const arts = await artifacts();
   const ids = Object.fromEntries(CONTRACT_NAMES.map((n) => [n, contractIdFor(n)])) as Record<ContractName, string>;
   const deployments: Deployments = {
@@ -104,7 +124,7 @@ export async function startFakeNetwork(opts: { plan?: FaultPlan; maxTrade?: bigi
       reasoning_registry: ids.reasoning_registry,
     },
   };
-  const state = initialState({ agents: [AGENT.publicKey()], maxTrade: opts.maxTrade });
+  const state = initialState({ agents: [AGENT.publicKey()], maxTrade: opts.maxTrade, oracle: opts.oracle });
   const rpc = new FakeSorobanRpc({
     networkPassphrase: NETWORK_PASSPHRASE,
     contracts: Object.fromEntries(CONTRACT_NAMES.map((n) => [ids[n], arts[n]])),
@@ -118,6 +138,7 @@ export async function startFakeNetwork(opts: { plan?: FaultPlan; maxTrade?: bigi
     yesBps: 4000n,
     closeTime: BigInt(rpc.clock.closeTime + 86_400),
     creator: StrKey.encodeContract(Buffer.alloc(32, 0x0e)),
+    oracle: opts.oracle,
   });
   const url = await rpc.start();
   const realNow = Date.now;
@@ -130,6 +151,11 @@ export async function startFakeNetwork(opts: { plan?: FaultPlan; maxTrade?: bigi
     market,
     adapter: () =>
       new StellarAdapter({ mode: "live", agentSecret: AGENT.secret(), networkPassphrase: NETWORK_PASSPHRASE, rpcUrl: url, deployments }),
+    advance: (seconds: number) => {
+      rpc.clock.closeTime += seconds;
+      return rpc.clock.closeTime;
+    },
+    now: () => rpc.clock.closeTime,
     stop: async () => {
       Date.now = realNow;
       await rpc.stop();

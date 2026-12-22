@@ -20,6 +20,17 @@ export interface SharedStore {
   renew(lease: Lease, ttlMs: number): Promise<boolean>;
   release(lease: Lease): Promise<boolean>;
   close(): Promise<void>;
+  /**
+   * Optional helpers used by read-only snapshot/cursor features (e.g. the
+   * treasury dashboard). Implementations may omit them; callers must fall
+   * back to get/set/cas when absent.
+   */
+  mget?(keys: string[]): Promise<(string | undefined)[]>;
+  del?(key: string): Promise<boolean>;
+  /** Atomically append an item to a bounded list, returning the new length. */
+  listPush?(key: string, value: string, opts?: { maxLen?: number; ttlMs?: number }): Promise<number>;
+  /** Read a bounded list slice (oldest first). */
+  listRange?(key: string, start: number, end: number): Promise<string[]>;
 }
 
 interface MemEntry {
@@ -98,6 +109,32 @@ export class MemoryStore implements SharedStore {
 
   async close(): Promise<void> {
     this.kv.clear();
+  }
+
+  async mget(keys: string[]): Promise<(string | undefined)[]> {
+    return keys.map((k) => this.live(this.kv.get(k)));
+  }
+
+  async del(key: string): Promise<boolean> {
+    return this.kv.delete(key);
+  }
+
+  async listPush(key: string, value: string, opts?: { maxLen?: number; ttlMs?: number }): Promise<number> {
+    const current = this.live(this.kv.get(key));
+    const items = current ? (JSON.parse(current) as string[]) : [];
+    items.push(value);
+    const maxLen = opts?.maxLen;
+    if (maxLen !== undefined && items.length > maxLen) items.splice(0, items.length - maxLen);
+    const expiresAt = opts?.ttlMs !== undefined ? this.clock() + opts.ttlMs : this.kv.get(key)?.expiresAt;
+    this.kv.set(key, { value: JSON.stringify(items), expiresAt });
+    return items.length;
+  }
+
+  async listRange(key: string, start: number, end: number): Promise<string[]> {
+    const current = this.live(this.kv.get(key));
+    if (!current) return [];
+    const items = JSON.parse(current) as string[];
+    return items.slice(start, end + 1);
   }
 }
 
@@ -205,6 +242,44 @@ export class RedisStore implements SharedStore {
 
   async close(): Promise<void> {
     await this.redis.quit();
+  }
+
+  async mget(keys: string[]): Promise<(string | undefined)[]> {
+    if (keys.length === 0) return [];
+    const vals = await this.redis.mget(...keys);
+    return (vals as (string | null)[]).map((v) => (v === null ? undefined : v));
+  }
+
+  async del(key: string): Promise<boolean> {
+    const removed = await this.redis.del(key);
+    return Number(removed) > 0;
+  }
+
+  async listPush(key: string, value: string, opts?: { maxLen?: number; ttlMs?: number }): Promise<number> {
+    const lua = `
+      local len = redis.call('RPUSH', KEYS[1], ARGV[1])
+      local maxLen = tonumber(ARGV[2])
+      if maxLen and maxLen > 0 and len > maxLen then
+        redis.call('LTRIM', KEYS[1], -maxLen, -1)
+        len = maxLen
+      end
+      local ttl = tonumber(ARGV[3])
+      if ttl and ttl > 0 then
+        redis.call('PEXPIRE', KEYS[1], ttl)
+      end
+      return len
+    `;
+    const result = await this.redis.eval(
+      lua, 1, key, value,
+      opts?.maxLen !== undefined ? String(opts.maxLen) : "",
+      opts?.ttlMs !== undefined ? String(opts.ttlMs) : "",
+    );
+    return Number(result);
+  }
+
+  async listRange(key: string, start: number, end: number): Promise<string[]> {
+    const items = await this.redis.lrange(key, start, end);
+    return (items as string[]) ?? [];
   }
 }
 

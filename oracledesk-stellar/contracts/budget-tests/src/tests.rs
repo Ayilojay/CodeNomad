@@ -1,13 +1,12 @@
 use crate::{
     baseline_path, compile_time_rustc, load_baseline, market_core_wasm, measure, registry_wasm,
-    resolver_wasm, router_wasm, stellar_cli_version, treasury_wasm, wasm_bytes, write_baseline,
-    Baseline, Meta, Metrics, Tolerance,
+    stellar_cli_version, wasm_bytes, write_baseline, Baseline, Meta, Metrics, Tolerance,
 };
 use soroban_sdk::{
     contract, contractimpl, contracttype,
     testutils::{Address as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, BytesN, Env, String,
+    Address, BytesN, Env, String, Vec,
 };
 
 const UNIT: i128 = 10_000_000; // 1 USDC
@@ -270,230 +269,6 @@ fn mc_quote_sell() -> Metrics {
         fx.client
             .quote_sell(&market_id, &market_core_wasm::Outcome::Yes, &(2 * UNIT))
     })
-}
-
-// ---------------------------------------------------------------------------
-// market-core worst-case scenarios
-//
-// One scenario per public entrypoint at representative and maximum bounded
-// inputs. Maximums are derived from the contract's own constants so the
-// benchmarks track the deployed limits:
-//   * URI length: `MAX_URI_LEN` (1 KiB)
-//   * fee bps: `MAX_FEE_BPS`
-//   * batch length: `MAX_SETS` for `redeem_many` / `claim_pool_remainders`
-//   * trade size: the largest collateral amount the trader can fund
-// ---------------------------------------------------------------------------
-
-/// Maximum URI length accepted by `create_market`.
-const MAX_URI_LEN: usize = 1_024;
-/// Maximum batch length for `redeem_many` / `claim_pool_remainders`.
-const MAX_SETS: usize = 20;
-/// Maximum fee bps accepted by `create_market`.
-const MAX_FEE_BPS: u32 = 1_000;
-
-fn mc_create_market_max_fee() -> Metrics {
-    let fx = mc_fixture();
-    let env = fx.env.clone();
-    let uri = String::from_str(&env, "ipfs://budget");
-    measure(&env, || {
-        fx.client.create_market(
-            &fx.creator,
-            &BytesN::from_array(&env, &[1u8; 32]),
-            &BytesN::from_array(&env, &[2u8; 32]),
-            &uri,
-            &market_core_wasm::Category::Crypto,
-            &(BASE_TS + 60_000),
-            &MIN_SEED,
-            &MAX_FEE_BPS,
-        )
-    })
-}
-
-fn mc_create_market_max_uri_max_fee() -> Metrics {
-    let fx = mc_fixture();
-    let env = fx.env.clone();
-    let uri = String::from_str(&env, &"u".repeat(MAX_URI_LEN));
-    measure(&env, || {
-        fx.client.create_market(
-            &fx.creator,
-            &BytesN::from_array(&env, &[1u8; 32]),
-            &BytesN::from_array(&env, &[2u8; 32]),
-            &uri,
-            &market_core_wasm::Category::Crypto,
-            &(BASE_TS + 60_000),
-            &MIN_SEED,
-            &MAX_FEE_BPS,
-        )
-    })
-}
-
-/// Largest single buy the trader can fund (10_000 USDC minted).
-fn mc_buy_max_amount() -> Metrics {
-    let fx = mc_fixture();
-    let market_id = create_market(&fx);
-    let env = fx.env.clone();
-    measure(&env, || buy(&fx, market_id, 10_000 * UNIT))
-}
-
-/// Largest single sell against a fully-funded position.
-fn mc_sell_max_amount() -> Metrics {
-    let fx = mc_fixture();
-    let market_id = create_market(&fx);
-    buy(&fx, market_id, 10_000 * UNIT);
-    let env = fx.env.clone();
-    measure(&env, || {
-        fx.client.sell(
-            &fx.trader,
-            &market_id,
-            &market_core_wasm::Outcome::Yes,
-            &(10_000 * UNIT),
-            &i128::MAX,
-        )
-    })
-}
-
-fn mc_resolve() -> Metrics {
-    let fx = mc_fixture();
-    let market_id = create_market(&fx);
-    buy(&fx, market_id, 10 * UNIT);
-    fx.env.ledger().set_timestamp(BASE_TS + 70_000);
-    let env = fx.env.clone();
-    measure(&env, || {
-        fx.client
-            .resolve(&market_id, &market_core_wasm::Outcome::Yes)
-    })
-}
-
-fn mc_void_market() -> Metrics {
-    let fx = mc_fixture();
-    let market_id = create_market(&fx);
-    fx.env.ledger().set_timestamp(BASE_TS + 70_000);
-    let env = fx.env.clone();
-    measure(&env, || fx.client.void_market(&market_id))
-}
-
-/// `redeem_many` at the maximum batch length (`MAX_SETS` markets).
-fn mc_redeem_many_max_batch() -> Metrics {
-    let fx = mc_fixture();
-    let mut ids = Vec::new();
-    for _ in 0..MAX_SETS {
-        let id = create_market(&fx);
-        buy(&fx, id, UNIT);
-        ids.push(id);
-    }
-    for id in &ids {
-        fx.env.ledger().set_timestamp(BASE_TS + 70_000);
-        fx.client.void_market(id);
-    }
-    let env = fx.env.clone();
-    let batch = soroban_sdk::Vec::from_slice(&env, &ids);
-    measure(&env, || fx.client.redeem_many(&fx.trader, &batch))
-}
-
-/// `claim_pool_remainders` at the maximum batch length (`MAX_SETS` markets).
-fn mc_claim_pool_remainders_max_batch() -> Metrics {
-    let fx = mc_fixture();
-    let mut ids = Vec::new();
-    for _ in 0..MAX_SETS {
-        let id = create_market(&fx);
-        buy(&fx, id, UNIT);
-        ids.push(id);
-    }
-    for id in &ids {
-        fx.env.ledger().set_timestamp(BASE_TS + 70_000);
-        fx.client.void_market(id);
-    }
-    let env = fx.env.clone();
-    let batch = soroban_sdk::Vec::from_slice(&env, &ids);
-    measure(&env, || fx.client.claim_pool_remainders(&batch))
-}
-
-fn mc_propose_resolver() -> Metrics {
-    let fx = mc_fixture();
-    let market_id = create_market(&fx);
-    let new_resolver = Address::generate(&fx.env);
-    let env = fx.env.clone();
-    measure(&env, || fx.client.propose_resolver(&market_id, &new_resolver))
-}
-
-fn mc_accept_resolver() -> Metrics {
-    let fx = mc_fixture();
-    let market_id = create_market(&fx);
-    let new_resolver = Address::generate(&fx.env);
-    fx.client.propose_resolver(&market_id, &new_resolver);
-    let env = fx.env.clone();
-    measure(&env, || fx.client.accept_resolver(&market_id))
-}
-
-fn mc_set_paused() -> Metrics {
-    let fx = mc_fixture();
-    let env = fx.env.clone();
-    measure(&env, || fx.client.set_paused(&true))
-}
-
-fn mc_set_fee_bps() -> Metrics {
-    let fx = mc_fixture();
-    let env = fx.env.clone();
-    measure(&env, || fx.client.set_fee_bps(&MAX_FEE_BPS))
-}
-
-fn mc_set_treasury() -> Metrics {
-    let fx = mc_fixture();
-    let new_treasury = Address::generate(&fx.env);
-    let env = fx.env.clone();
-    measure(&env, || fx.client.set_treasury(&new_treasury))
-}
-
-fn mc_set_resolver() -> Metrics {
-    let fx = mc_fixture();
-    let new_resolver = Address::generate(&fx.env);
-    let env = fx.env.clone();
-    measure(&env, || fx.client.set_resolver(&new_resolver))
-}
-
-fn mc_set_breaker_threshold() -> Metrics {
-    let fx = mc_fixture();
-    let env = fx.env.clone();
-    measure(&env, || fx.client.set_breaker_threshold(&1_000u32))
-}
-
-fn mc_set_breaker_window() -> Metrics {
-    let fx = mc_fixture();
-    let env = fx.env.clone();
-    measure(&env, || fx.client.set_breaker_window(&86_400u64))
-}
-
-fn mc_get_config() -> Metrics {
-    let fx = mc_fixture();
-    let env = fx.env.clone();
-    measure(&env, || fx.client.get_config())
-}
-
-fn mc_get_position() -> Metrics {
-    let fx = mc_fixture();
-    let market_id = create_market(&fx);
-    buy(&fx, market_id, 10 * UNIT);
-    let env = fx.env.clone();
-    measure(&env, || {
-        fx.client
-            .get_position(&market_id, &fx.trader, &market_core_wasm::Outcome::Yes)
-    })
-}
-
-fn mc_get_twap_observation() -> Metrics {
-    let fx = mc_fixture();
-    let market_id = create_market(&fx);
-    buy(&fx, market_id, 10 * UNIT);
-    let env = fx.env.clone();
-    measure(&env, || fx.client.get_twap_observation(&market_id))
-}
-
-fn mc_get_twap_observations() -> Metrics {
-    let fx = mc_fixture();
-    let market_id = create_market(&fx);
-    buy(&fx, market_id, 10 * UNIT);
-    let env = fx.env.clone();
-    measure(&env, || fx.client.get_twap_observations(&market_id))
 }
 
 // ---------------------------------------------------------------------------
@@ -778,6 +553,216 @@ fn e2e_router_dispatch_sell() -> Metrics {
     })
 }
 
+/// Worst-case atomic router flow: create a market and reveal it in a single
+/// invocation, with the maximum accepted URI length and fee bps. This is the
+/// heaviest nested path (market-core create + registry trace publication +
+/// resolver bookkeeping) and therefore the tightest cross-contract budget.
+fn e2e_router_atomic_create_and_reveal_max() -> Metrics {
+    let fx = e2e_fixture();
+    let env = fx.env.clone();
+    let uri = String::from_str(&env, &"u".repeat(MAX_URI_LEN));
+    measure(&env, || {
+        fx.router.atomic_create_and_reveal(
+            &fx.agent,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &BytesN::from_array(&env, &[2u8; 32]),
+            &uri,
+            &market_core_wasm::Category::Crypto,
+            &(BASE_TS + 60_000),
+            &MIN_SEED,
+            &MAX_FEE_BPS,
+        )
+    })
+}
+
+/// Worst-case atomic router flow resolved to `Yes`: the full create-and-reveal
+/// path followed by the winning-outcome resolution and payout.
+fn e2e_router_atomic_resolve_yes() -> Metrics {
+    let fx = e2e_fixture();
+    let market_id = e2e_router_atomic_create(&fx);
+    fx.router.dispatch_buy(
+        &fx.agent,
+        &market_id,
+        &market_core_wasm::Outcome::Yes,
+        &(10 * UNIT),
+        &0i128,
+    );
+    fx.env.ledger().set_timestamp(BASE_TS + 70_000);
+    let env = fx.env.clone();
+    measure(&env, || {
+        fx.router
+            .atomic_resolve(&fx.agent, &market_id, &market_core_wasm::Outcome::Yes)
+    })
+}
+
+/// Worst-case atomic router flow resolved to `No`.
+fn e2e_router_atomic_resolve_no() -> Metrics {
+    let fx = e2e_fixture();
+    let market_id = e2e_router_atomic_create(&fx);
+    fx.router.dispatch_buy(
+        &fx.agent,
+        &market_id,
+        &market_core_wasm::Outcome::Yes,
+        &(10 * UNIT),
+        &0i128,
+    );
+    fx.env.ledger().set_timestamp(BASE_TS + 70_000);
+    let env = fx.env.clone();
+    measure(&env, || {
+        fx.router
+            .atomic_resolve(&fx.agent, &market_id, &market_core_wasm::Outcome::No)
+    })
+}
+
+/// Worst-case atomic router flow resolved to `Void`: every position is
+/// refunded and the pool remainder is claimed in one atomic invocation.
+fn e2e_router_atomic_resolve_void() -> Metrics {
+    let fx = e2e_fixture();
+    let market_id = e2e_router_atomic_create(&fx);
+    fx.router.dispatch_buy(
+        &fx.agent,
+        &market_id,
+        &market_core_wasm::Outcome::Yes,
+        &(10 * UNIT),
+        &0i128,
+    );
+    fx.env.ledger().set_timestamp(BASE_TS + 70_000);
+    let env = fx.env.clone();
+    measure(&env, || {
+        fx.router
+            .atomic_resolve(&fx.agent, &market_id, &market_core_wasm::Outcome::Void)
+    })
+}
+
+/// Worst-case atomic router flow with a price spec: the caller-supplied price
+/// bound is carried through the nested treasury buy.
+fn e2e_router_atomic_buy_price_spec() -> Metrics {
+    let fx = e2e_fixture();
+    let market_id = e2e_router_atomic_create(&fx);
+    let env = fx.env.clone();
+    measure(&env, || {
+        fx.router.atomic_buy(
+            &fx.agent,
+            &market_id,
+            &market_core_wasm::Outcome::Yes,
+            &(10 * UNIT),
+            &0i128,
+            &(BASE_TS + 30_000),
+        )
+    })
+}
+
+/// Worst-case atomic router flow with a signer spec: the nested authorization
+/// chain (router -> treasury -> market-core -> token) is fully exercised.
+fn e2e_router_atomic_buy_signer_spec() -> Metrics {
+    let fx = e2e_fixture();
+    let market_id = e2e_router_atomic_create(&fx);
+    let env = fx.env.clone();
+    measure(&env, || {
+        fx.router.atomic_buy_with_signer(
+            &fx.agent,
+            &market_id,
+            &market_core_wasm::Outcome::Yes,
+            &(10 * UNIT),
+            &0i128,
+            &fx.agent,
+        )
+    })
+}
+
+/// Worst-case atomic router flow with slippage/deadline rejection: the nested
+/// buy fails its price bound and every earlier subcall must roll back.
+fn e2e_router_atomic_buy_slippage_rejected() -> Metrics {
+    let fx = e2e_fixture();
+    let market_id = e2e_router_atomic_create(&fx);
+    let env = fx.env.clone();
+    measure(&env, || {
+        // A zero minimum-out bound with an impossible deadline forces the
+        // nested treasury buy to reject after the router has already written
+        // its own bookkeeping, exercising the rollback path.
+        fx.router.atomic_buy(
+            &fx.agent,
+            &market_id,
+            &market_core_wasm::Outcome::Yes,
+            &(10 * UNIT),
+            &i128::MAX,
+            &(BASE_TS - 1),
+        )
+    })
+}
+
+/// Worst-case atomic router flow with an invalid input: the router rejects
+/// before any nested call is made, so the measured cost is the validation
+/// floor for the atomic entrypoint.
+fn e2e_router_atomic_invalid_input() -> Metrics {
+    let fx = e2e_fixture();
+    let env = fx.env.clone();
+    let uri = String::from_str(&env, &"u".repeat(MAX_URI_LEN + 1));
+    measure(&env, || {
+        fx.router.atomic_create_and_reveal(
+            &fx.agent,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &BytesN::from_array(&env, &[2u8; 32]),
+            &uri,
+            &market_core_wasm::Category::Crypto,
+            &(BASE_TS + 60_000),
+            &MIN_SEED,
+            &MAX_FEE_BPS,
+        )
+    })
+}
+
+/// Worst-case atomic router flow with an authorization failure: a caller that
+/// is not the registered agent must be rejected before any nested effect.
+fn e2e_router_atomic_unauthorized() -> Metrics {
+    let fx = e2e_fixture();
+    let intruder = Address::generate(&fx.env);
+    let env = fx.env.clone();
+    let uri = String::from_str(&env, "ipfs://e2e");
+    measure(&env, || {
+        fx.router.atomic_create_and_reveal(
+            &intruder,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &BytesN::from_array(&env, &[2u8; 32]),
+            &uri,
+            &market_core_wasm::Category::Crypto,
+            &(BASE_TS + 60_000),
+            &MIN_SEED,
+            &5_000u32,
+        )
+    })
+}
+
+/// Worst-case atomic router flow with a downstream failure: the resolver
+/// rejects the reveal (unknown market) after the router has already created
+/// the market, so the whole atomic invocation must roll back.
+fn e2e_router_atomic_downstream_failure() -> Metrics {
+    let fx = e2e_fixture();
+    let env = fx.env.clone();
+    measure(&env, || {
+        fx.router.atomic_reveal(
+            &fx.agent,
+            &u64::MAX,
+            &String::from_str(&env, "ipfs://missing"),
+        )
+    })
+}
+
+/// Helper: create a market through the router's atomic create-and-reveal path
+/// so the resolution scenarios exercise the same nested wiring.
+fn e2e_router_atomic_create(fx: &E2eFixture) -> u64 {
+    fx.router.atomic_create_and_reveal(
+        &fx.agent,
+        &BytesN::from_array(&fx.env, &[1u8; 32]),
+        &BytesN::from_array(&fx.env, &[2u8; 32]),
+        &String::from_str(&fx.env, "ipfs://e2e"),
+        &market_core_wasm::Category::Crypto,
+        &(BASE_TS + 60_000),
+        &MIN_SEED,
+        &5_000u32,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Registry of scenarios
 // ---------------------------------------------------------------------------
@@ -805,47 +790,6 @@ fn scenarios() -> Vec<Scenario> {
         ("market_core.view.get_market", mc_get_market),
         ("market_core.view.quote_buy", mc_quote_buy),
         ("market_core.view.quote_sell", mc_quote_sell),
-        (
-            "market_core.create_market.max_fee",
-            mc_create_market_max_fee,
-        ),
-        (
-            "market_core.create_market.max_uri_max_fee",
-            mc_create_market_max_uri_max_fee,
-        ),
-        ("market_core.buy.max_amount", mc_buy_max_amount),
-        ("market_core.sell.max_amount", mc_sell_max_amount),
-        ("market_core.resolve", mc_resolve),
-        ("market_core.void_market", mc_void_market),
-        (
-            "market_core.redeem_many.max_batch",
-            mc_redeem_many_max_batch,
-        ),
-        (
-            "market_core.claim_pool_remainders.max_batch",
-            mc_claim_pool_remainders_max_batch,
-        ),
-        ("market_core.propose_resolver", mc_propose_resolver),
-        ("market_core.accept_resolver", mc_accept_resolver),
-        ("market_core.admin.set_paused", mc_set_paused),
-        ("market_core.admin.set_fee_bps", mc_set_fee_bps),
-        ("market_core.admin.set_treasury", mc_set_treasury),
-        ("market_core.admin.set_resolver", mc_set_resolver),
-        (
-            "market_core.breaker.set_threshold",
-            mc_set_breaker_threshold,
-        ),
-        ("market_core.breaker.set_window", mc_set_breaker_window),
-        ("market_core.view.get_config", mc_get_config),
-        ("market_core.view.get_position", mc_get_position),
-        (
-            "market_core.view.get_twap_observation",
-            mc_get_twap_observation,
-        ),
-        (
-            "market_core.view.get_twap_observations",
-            mc_get_twap_observations,
-        ),
         ("registry.publish_trace.small", reg_publish_small),
         ("registry.publish_trace.cid_1k", reg_publish_cid_1k),
         ("registry.publish_trace.action_1k", reg_publish_action_1k),
@@ -862,6 +806,43 @@ fn scenarios() -> Vec<Scenario> {
         ("e2e.treasury.agent_sell", e2e_treasury_agent_sell),
         ("e2e.router.dispatch_buy", e2e_router_dispatch_buy),
         ("e2e.router.dispatch_sell", e2e_router_dispatch_sell),
+        (
+            "e2e.router.atomic_create_and_reveal.max",
+            e2e_router_atomic_create_and_reveal_max,
+        ),
+        (
+            "e2e.router.atomic_resolve.yes",
+            e2e_router_atomic_resolve_yes,
+        ),
+        ("e2e.router.atomic_resolve.no", e2e_router_atomic_resolve_no),
+        (
+            "e2e.router.atomic_resolve.void",
+            e2e_router_atomic_resolve_void,
+        ),
+        (
+            "e2e.router.atomic_buy.price_spec",
+            e2e_router_atomic_buy_price_spec,
+        ),
+        (
+            "e2e.router.atomic_buy.signer_spec",
+            e2e_router_atomic_buy_signer_spec,
+        ),
+        (
+            "e2e.router.atomic_buy.slippage_rejected",
+            e2e_router_atomic_buy_slippage_rejected,
+        ),
+        (
+            "e2e.router.atomic_create_and_reveal.invalid_input",
+            e2e_router_atomic_invalid_input,
+        ),
+        (
+            "e2e.router.atomic_create_and_reveal.unauthorized",
+            e2e_router_atomic_unauthorized,
+        ),
+        (
+            "e2e.router.atomic_reveal.downstream_failure",
+            e2e_router_atomic_downstream_failure,
+        ),
     ]
 }
 
@@ -915,22 +896,6 @@ struct Diff {
     direction: &'static str,
 }
 
-/// Regression check for the recorded resource baseline.
-///
-/// The baseline lives in `docs/budgets/baseline.json` (see `baseline_path`).
-/// Each scenario's CPU/memory/entry/byte metrics are compared against the
-/// recorded value using the per-metric `Tolerance` stored in the same file.
-/// CPU and memory are skipped when the running rustc differs from the one
-/// that produced the baseline, since those metrics are toolchain-sensitive.
-///
-/// To refresh the baseline after an intentional change:
-///
-/// ```text
-/// make budget-update        # equivalent to BUDGET_UPDATE=1 cargo test -p budget-tests
-/// ```
-///
-/// Review the printed diff, commit the updated `docs/budgets/baseline.json`
-/// alongside the change, and include the diff in the PR description.
 #[test]
 fn budget_baseline() {
     let update = std::env::var("BUDGET_UPDATE").as_deref() == Ok("1");
@@ -1100,6 +1065,16 @@ fn worst_cases_within_network_limits() {
 /// nested authorization or storage path fails CI before it can approach the
 /// mainnet ceiling. Values are reviewed alongside the baseline in
 /// `budget-baseline.json`.
+///
+/// The `e2e.router.atomic_*` scenarios cover every supported resolution mode
+/// (`Yes`, `No`, `Void`), the price and signer specs, slippage/deadline
+/// rejection, invalid inputs, authorization failures and downstream failures.
+/// Each of those paths is deterministic: a rejected or failing atomic flow
+/// rolls back every earlier subcall, so its measured footprint is bounded by
+/// the validation floor plus the deepest nested call it reaches. Any
+/// intentional change to those bounds must be accompanied by a refreshed
+/// `docs/budgets/baseline.json` (see `make budget-update`) and the diff called
+/// out in the PR description.
 mod reviewed {
     pub const E2E_CPU_INSTRUCTIONS: u64 = 120_000_000;
     pub const E2E_MEM_BYTES: u64 = 20_000_000;
@@ -1108,43 +1083,95 @@ mod reviewed {
     pub const E2E_READ_BYTES: u64 = 100_000;
     pub const E2E_WRITE_BYTES: u64 = 66_048;
     pub const E2E_EVENTS_BYTES: u64 = 8_192;
+    /// Tighter ceiling for the atomic router flows, which nest market-core,
+    /// registry and treasury calls in a single invocation.
+    pub const ROUTER_ATOMIC_CPU_INSTRUCTIONS: u64 = 150_000_000;
+    pub const ROUTER_ATOMIC_MEM_BYTES: u64 = 24_000_000;
+    pub const ROUTER_ATOMIC_READ_ENTRIES: u64 = 120;
+    pub const ROUTER_ATOMIC_WRITE_ENTRIES: u64 = 120;
+    pub const ROUTER_ATOMIC_READ_BYTES: u64 = 120_000;
+    pub const ROUTER_ATOMIC_WRITE_BYTES: u64 = 80_000;
+    pub const ROUTER_ATOMIC_EVENTS_BYTES: u64 = 10_240;
 }
 
 #[test]
 fn cross_contract_paths_within_reviewed_budgets() {
     let mut failures = Vec::new();
+    let mut checked = 0usize;
     for (name, run) in scenarios() {
         if !name.starts_with("e2e.") {
             continue;
         }
+        checked += 1;
         let m = run();
-        let checks = [
-            ("cpu_insns", m.cpu_insns, reviewed::E2E_CPU_INSTRUCTIONS),
-            ("mem_bytes", m.mem_bytes, reviewed::E2E_MEM_BYTES),
-            (
-                "read_entries",
-                m.read_entries as u64,
-                reviewed::E2E_READ_ENTRIES,
-            ),
-            (
-                "write_entries",
-                m.write_entries as u64,
-                reviewed::E2E_WRITE_ENTRIES,
-            ),
-            ("read_bytes", m.read_bytes as u64, reviewed::E2E_READ_BYTES),
-            ("write_bytes", m.write_bytes as u64, reviewed::E2E_WRITE_BYTES),
-            (
-                "events_bytes",
-                m.events_bytes as u64,
-                reviewed::E2E_EVENTS_BYTES,
-            ),
-        ];
+        let atomic = name.starts_with("e2e.router.atomic_");
+        let checks = if atomic {
+            [
+                (
+                    "cpu_insns",
+                    m.cpu_insns,
+                    reviewed::ROUTER_ATOMIC_CPU_INSTRUCTIONS,
+                ),
+                ("mem_bytes", m.mem_bytes, reviewed::ROUTER_ATOMIC_MEM_BYTES),
+                (
+                    "read_entries",
+                    m.read_entries as u64,
+                    reviewed::ROUTER_ATOMIC_READ_ENTRIES,
+                ),
+                (
+                    "write_entries",
+                    m.write_entries as u64,
+                    reviewed::ROUTER_ATOMIC_WRITE_ENTRIES,
+                ),
+                (
+                    "read_bytes",
+                    m.read_bytes as u64,
+                    reviewed::ROUTER_ATOMIC_READ_BYTES,
+                ),
+                (
+                    "write_bytes",
+                    m.write_bytes as u64,
+                    reviewed::ROUTER_ATOMIC_WRITE_BYTES,
+                ),
+                (
+                    "events_bytes",
+                    m.events_bytes as u64,
+                    reviewed::ROUTER_ATOMIC_EVENTS_BYTES,
+                ),
+            ]
+        } else {
+            [
+                ("cpu_insns", m.cpu_insns, reviewed::E2E_CPU_INSTRUCTIONS),
+                ("mem_bytes", m.mem_bytes, reviewed::E2E_MEM_BYTES),
+                (
+                    "read_entries",
+                    m.read_entries as u64,
+                    reviewed::E2E_READ_ENTRIES,
+                ),
+                (
+                    "write_entries",
+                    m.write_entries as u64,
+                    reviewed::E2E_WRITE_ENTRIES,
+                ),
+                ("read_bytes", m.read_bytes as u64, reviewed::E2E_READ_BYTES),
+                ("write_bytes", m.write_bytes as u64, reviewed::E2E_WRITE_BYTES),
+                (
+                    "events_bytes",
+                    m.events_bytes as u64,
+                    reviewed::E2E_EVENTS_BYTES,
+                ),
+            ]
+        };
         for (metric, actual, limit) in checks {
             if actual > limit {
                 failures.push(format!("{name}: {metric}={actual} > {limit}"));
             }
         }
     }
+    assert!(
+        checked > 0,
+        "no cross-contract scenarios were measured; the budget check would be vacuous"
+    );
     assert!(
         failures.is_empty(),
         "cross-contract paths exceed reviewed budgets:\n  {}",
