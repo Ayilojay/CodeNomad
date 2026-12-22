@@ -8,7 +8,27 @@ description = "Cross-contract and bounded-exhaustive tests; ships no contract."
 [lib]
 doctest = false
 
+[features]
+# Builds the treasury from source for `treasury_caps_exhaustive`. Off by
+# default because contracts/treasury does not currently compile, and an
+# unconditional dependency would take every other test here down with it.
+# Make it a plain dev-dependency again once the treasury builds.
+native-treasury = ["dep:treasury"]
+# Market-level wasm/Python trace harness (`tests/system_model/market_trace.rs`).
+# Off by default: it needs `integration_tests::resolution_fixtures`, which was
+# never committed, and a resolver crate that builds.
+market-trace = []
+
+[dependencies]
+treasury = { path = "../treasury", optional = true }
+
 [dev-dependencies]
 soroban-sdk = { version = "27.0.6", features = ["testutils", "experimental_spec_shaking_v2"] }
-treasury = { path = "../treasury" }
 market-core = { path = "../market-core" }
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[test]]
+name = "treasury_caps_exhaustive"
+required-features = ["native-treasury"]

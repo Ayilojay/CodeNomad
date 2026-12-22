@@ -1,7 +1,7 @@
 //! Bounded-exhaustive search over the treasury's spending caps.
 //!
-//!     cargo test -p integration-tests treasury_caps_exhaustive -- --nocapture
-//!     TREASURY_SEARCH_DEPTH=10 cargo test -p integration-tests treasury_caps_exhaustive -- --nocapture
+//!     cargo test -p integration-tests --features native-treasury treasury_caps_exhaustive -- --nocapture
+//!     TREASURY_SEARCH_DEPTH=10 cargo test -p integration-tests --features native-treasury treasury_caps_exhaustive -- --nocapture
 //!
 //! Every interleaving of the alphabet in `sim::Sim::ops` (buys, sells,
 //! creations, closes, clock advances, pause toggles) is applied to the real

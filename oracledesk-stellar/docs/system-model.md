@@ -1,7 +1,13 @@
 # Stateful system model
 
+`cargo test -p integration-tests --test system_model` runs the
+[capital reconciliation](#capital-reconciliation) model. The market-level trace
+harness described first is behind `--features market-trace` and does **not build
+today**: it uses `integration_tests::resolution_fixtures`, which was never
+committed, and `model/system_model.py` has an unresolved merge conflict.
+
 `model/system_model.py` is a dependency-free Python model of the OracleDesk
-system at the resolution of one market. `contracts/integration-tests/tests/system_model.rs`
+system at the resolution of one market. `contracts/integration-tests/tests/system_model/market_trace.rs`
 runs random operation sequences against the real wasm contracts, records what
 happened, replays the same trace through the model, and fails if the two
 disagree.
@@ -16,7 +22,7 @@ instead of keeping a second copy: the Python FPMM mirror is already pinned to
 make model-test
 # equivalent:
 python3 model/system_model.py --selftest
-cargo test -p integration-tests --test system_model
+cargo test -p integration-tests --test system_model --features market-trace
 ```
 
 The Rust test suite does three things:
@@ -122,7 +128,7 @@ deterministic.
 | `void_flow.json` | price | `resolution_proposed` → `void_market` | `Voided`, `void` |
 | `guardian_fallback.json` | signer | quorum missed → `guardian_override` → `finalize_signers` | `Finalized`, `resolved_yes` |
 
-The decoder (`decode_resolution_events` in `tests/system_model.rs`) folds the
+The decoder (`decode_resolution_events` in `tests/system_model/market_trace.rs`) folds the
 event list into a final state and enforces two invariants:
 
 - **Missing events**: a finalize/void event without the prerequisite
@@ -154,16 +160,93 @@ with swapped timestamps) assert the decoder flags them.
    `mode`, the ordered `events`, and the `expected_final_state` the contracts
    produced;
 3. if the flow introduces a new event `kind`, extend the decoder in
-   `tests/system_model.rs` and add a negative case for its missing/out-of-order
+   `tests/system_model/market_trace.rs` and add a negative case for its missing/out-of-order
    handling;
-4. run `cargo test -p integration-tests --test system_model`.
+4. run `cargo test -p integration-tests --test system_model --features market-trace`.
 
 ## Adding an operation
 
-1. add a variant to `Op` in `tests/system_model.rs` and a generator arm;
+1. add a variant to `Op` in `tests/system_model/market_trace.rs` and a generator arm;
 2. add a `_op_<name>` method to `SystemModel` and include its effects in
    `snapshot()`;
 3. run `make model-test`; if proptest finds a mismatch, shrink it and copy the
    minimal trace into `model/regressions/` with the snapshots the contracts
    produced;
 4. update `model/trace-schema.json` if the wire shape changed.
+
+## Capital reconciliation
+
+`contracts/integration-tests/tests/system_model/capital/` is a reference model
+of the treasury's two capital measures. They answer different questions and
+must never be derived from each other:
+
+| | Lifetime spend | Net exposure |
+| --- | --- | --- |
+| Question | How much was ever sent into this market? | How much is still in there? |
+| Cap | `max_market` | `max_net_exposure` |
+| Seed, buy | `+ amount` | `+ amount` |
+| Sell, redemption, pool remainder, LP fee claim | unchanged | `- amount received`, floored at 0 |
+| Position or LP role received | unchanged | unchanged |
+| `migrate_market` | unchanged | released to 0; the successor gets no cost |
+| `close_trade`, protocol fee sweep, deposit, withdrawal | unchanged | unchanged |
+
+The model rebuilds both from contract events alone. The tests drive the
+compiled treasury and market-core (the vendored wasm) and require the replay to
+equal contract storage and token balances after every step.
+
+### What moves a total
+
+Only market-core cash records (`MarketCreated`, `Trade`, `Redeemed`,
+`PoolRemainderClaimed`, `LpFeesClaimed`) do. The treasury's `TradeAuthorized`
+and `NetExposureUpdated` confirm a total and never set one. A disagreement
+becomes a finding and the model keeps its own number.
+
+A transaction is quarantined, with nothing in it applied, when its cash side
+cannot be trusted: absent or repeated event indexes, token transfers that do
+not match the market-core records, a payout that differs from the shares held,
+or an unknown market-core.
+
+### Identity and restarts
+
+An operation's id is `ledger/transaction hash/event index`. Each id is applied
+at most once.
+
+| Delivered | Result |
+| --- | --- |
+| Same transaction, same content | `DUPLICATE`, not applied, does not block |
+| Same transaction, different content | `INCONSISTENT`, first copy kept |
+| New transaction behind the cursor | `OUT OF ORDER`, not applied |
+
+A checkpoint holds the full state, including findings, with a schema version
+and a checksum. One that is torn, edited or from another schema is refused. To
+recover from a blocking finding, refetch the ledgers it names and replay from a
+checkpoint taken before them, or from the start; do not edit totals.
+
+### Fixtures
+
+In `contracts/integration-tests/tests/fixtures/capital/`, captured from the
+contracts:
+
+- `lifecycle.json`: every capital movement, including a migration, with the
+  final on-chain snapshot. `lifecycle.report.txt` is its operator report.
+- `unrecorded-redemption.report.txt`: the report when the treasury fails to
+  account for a payout (see the known gap below).
+- `lifecycle.checkpoint.json`: the same run interrupted halfway.
+- `upgrade.json`: a treasury upgraded from before net accounting. Its earlier
+  spend counts toward lifetime and is not invented as net exposure.
+
+After an intended change, regenerate and review the diff:
+
+```bash
+UPDATE_CAPITAL_FIXTURES=1 cargo test -p integration-tests --test system_model -- --test-threads=1
+```
+
+### Known gap: batch settlement
+
+`Treasury::redeem_many` and `claim_pool_remainders` return market-core's
+result without calling `record_return` or `record_proceeds`. The payout reaches
+the treasury, but net exposure stays at its old value and keeps consuming
+`max_net_exposure`. A later `settle_market` cannot repair it, because the
+position is already empty. The vendored wasm predates both functions, so
+`redemption_the_treasury_did_not_record_is_reported` reproduces the event trail
+from a fixture. Until the contract is fixed, settle one market at a time.

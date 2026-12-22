@@ -36,7 +36,7 @@ jobs:
       - name: Deep treasury cap search
         run: |
           set -o pipefail
-          cargo test -p integration-tests treasury_caps_exhaustive -- --nocapture 2>&1 | tee treasury-search.log
+          cargo test -p integration-tests --features native-treasury treasury_caps_exhaustive -- --nocapture 2>&1 | tee treasury-search.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

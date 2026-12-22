@@ -8,7 +8,6 @@ members = [
     "contracts/timelock",
     "contracts/router",
     "contracts/integration-tests",
-    "sdk",
 ]
 resolver = "2"
 
@@ -16,6 +15,9 @@ resolver = "2"
 # same compiler. `rust-version` is the minimum supported toolchain; the
 # `rust-toolchain.toml` file pins the exact channel used for reproducible
 # builds. Keep these in sync when bumping the toolchain.
+[workspace.dependencies]
+soroban-sdk = "27.0.6"
+
 [workspace.package]
 rust-version = "1.79"
 

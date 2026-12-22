@@ -1,0 +1,195 @@
+{
+  "description": "Treasury upgraded from before net accounting: the market opens with lifetime spend and shares but no net entry.",
+  "opening": {
+    "treasury": "treasury",
+    "active_core": "core",
+    "cores": [
+      "core"
+    ],
+    "cursor": null,
+    "through_ledger": 5,
+    "idle": "39400000000",
+    "markets": {
+      "core#0": {
+        "lifetime_spend": "10600000000",
+        "opening_spend": "10600000000",
+        "collateral_in": "0",
+        "collateral_out": "0",
+        "released": "0",
+        "yes": "1154694732",
+        "no": "0",
+        "lp": true
+      }
+    },
+    "resolutions": {},
+    "operations": {},
+    "transactions": {},
+    "drift": {},
+    "findings": []
+  },
+  "journal": {
+    "schema_version": 1,
+    "through_ledger": 10,
+    "transactions": [
+      {
+        "ledger": 6,
+        "tx_index": 0,
+        "tx_hash": "tx0006",
+        "event_count": 3,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "core",
+            "to": "treasury",
+            "amount": "100000000"
+          },
+          {
+            "index": 1,
+            "event": "trade",
+            "core": "core",
+            "market": 0,
+            "trader": "treasury",
+            "side": "yes",
+            "is_buy": false,
+            "collateral": "100000000",
+            "shares": "191876976"
+          },
+          {
+            "index": 2,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 0,
+            "net_market": "0",
+            "net_total": "0"
+          }
+        ]
+      },
+      {
+        "ledger": 7,
+        "tx_index": 0,
+        "tx_hash": "tx0007",
+        "event_count": 4,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "treasury",
+            "to": "core",
+            "amount": "250000000"
+          },
+          {
+            "index": 1,
+            "event": "trade",
+            "core": "core",
+            "market": 0,
+            "trader": "treasury",
+            "side": "yes",
+            "is_buy": true,
+            "collateral": "250000000",
+            "shares": "467109871"
+          },
+          {
+            "index": 2,
+            "event": "trade_authorized",
+            "treasury": "treasury",
+            "market": 0,
+            "amount": "250000000",
+            "market_total": "10850000000"
+          },
+          {
+            "index": 3,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 0,
+            "net_market": "150000000",
+            "net_total": "150000000"
+          }
+        ]
+      },
+      {
+        "ledger": 8,
+        "tx_index": 0,
+        "tx_hash": "tx0008",
+        "event_count": 1,
+        "events": [
+          {
+            "index": 0,
+            "event": "market_resolved",
+            "core": "core",
+            "market": 0,
+            "resolution": "no"
+          }
+        ]
+      },
+      {
+        "ledger": 9,
+        "tx_index": 0,
+        "tx_hash": "tx0009",
+        "event_count": 1,
+        "events": [
+          {
+            "index": 0,
+            "event": "redeemed",
+            "core": "core",
+            "market": 0,
+            "holder": "treasury",
+            "payout": "0"
+          }
+        ]
+      },
+      {
+        "ledger": 10,
+        "tx_index": 0,
+        "tx_hash": "tx0010",
+        "event_count": 4,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "core",
+            "to": "treasury",
+            "amount": "10745244949"
+          },
+          {
+            "index": 1,
+            "event": "pool_remainder_claimed",
+            "core": "core",
+            "market": 0,
+            "creator": "treasury",
+            "payout": "10745244949"
+          },
+          {
+            "index": 2,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 0,
+            "net_market": "0",
+            "net_total": "0"
+          },
+          {
+            "index": 3,
+            "event": "other",
+            "contract": "treasury",
+            "name": "pnl_realized"
+          }
+        ]
+      }
+    ]
+  },
+  "snapshot": {
+    "ledger": 10,
+    "idle": "49995244949",
+    "net_total": "0",
+    "markets": {
+      "core#0": {
+        "lifetime_spend": "10850000000",
+        "collateral_in": "250000000",
+        "collateral_out": "10845244949",
+        "yes": "0",
+        "no": "0",
+        "lp": false
+      }
+    }
+  }
+}

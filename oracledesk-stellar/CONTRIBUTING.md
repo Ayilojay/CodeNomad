@@ -76,7 +76,7 @@ read the numbers. Node 20.19+ or 22.12+ is required (c8).
 `make formal` model-checks the resolution lifecycle ([docs/formal/](docs/formal/README.md)),
 `python3 model/fpmm_bounds.py --quick` checks the FPMM economics claims
 ([docs/fpmm-economics.md](docs/fpmm-economics.md)), and
-`cargo test -p integration-tests treasury_caps_exhaustive` searches the treasury's
+`cargo test -p integration-tests --features native-treasury treasury_caps_exhaustive` searches the treasury's
 spending caps ([architecture.md](docs/architecture.md#treasury-cap-guarantees);
 about 2 minutes on 8 cores, `TREASURY_SEARCH_DEPTH=5` for a quick run).
 
@@ -277,7 +277,7 @@ the end of this section.
 ### 5. Formal checks
 
 - [ ] `make formal` (TLC model check) and `python3 model/fpmm_bounds.py --quick`
-      pass, plus `cargo test -p integration-tests treasury_caps_exhaustive`.
+      pass, plus `cargo test -p integration-tests --features native-treasury treasury_caps_exhaustive`.
 - [ ] Evidence: CI artifact or logs for each of the three checks.
 
 ### 6. Migration compatibility

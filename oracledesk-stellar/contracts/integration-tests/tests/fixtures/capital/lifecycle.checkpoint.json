@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "checksum": "210b46731acdf972",
+  "state": {
+    "treasury": "treasury",
+    "active_core": "core",
+    "cores": [
+      "core"
+    ],
+    "cursor": [
+      13,
+      0
+    ],
+    "through_ledger": 13,
+    "idle": "64457515151",
+    "markets": {
+      "core#0": {
+        "lifetime_spend": "10400000000",
+        "opening_spend": "0",
+        "collateral_in": "10400000000",
+        "collateral_out": "153757576",
+        "released": "0",
+        "yes": "3736918322",
+        "no": "0",
+        "lp": true
+      },
+      "core#1": {
+        "lifetime_spend": "10300000001",
+        "opening_spend": "0",
+        "collateral_in": "10300000001",
+        "collateral_out": "0",
+        "released": "0",
+        "yes": "0",
+        "no": "585433524",
+        "lp": true
+      },
+      "core#2": {
+        "lifetime_spend": "10000000000",
+        "opening_spend": "0",
+        "collateral_in": "10000000000",
+        "collateral_out": "0",
+        "released": "0",
+        "yes": "0",
+        "no": "3333333334",
+        "lp": true
+      },
+      "core#3": {
+        "lifetime_spend": "5000000000",
+        "opening_spend": "0",
+        "collateral_in": "5000000000",
+        "collateral_out": "0",
+        "released": "0",
+        "yes": "0",
+        "no": "0",
+        "lp": true
+      }
+    },
+    "resolutions": {},
+    "operations": {
+      "11/tx0011/1": {
+        "market": "core#0",
+        "kind": "claim_lp_fees",
+        "amount": "3757576"
+      },
+      "13/tx0013/1": {
+        "market": "core#1",
+        "kind": "buy",
+        "amount": "300000001"
+      },
+      "4/tx0004/1": {
+        "market": "core#0",
+        "kind": "seed",
+        "amount": "10000000000"
+      },
+      "5/tx0005/1": {
+        "market": "core#1",
+        "kind": "seed",
+        "amount": "10000000000"
+      },
+      "6/tx0006/1": {
+        "market": "core#2",
+        "kind": "seed",
+        "amount": "10000000000"
+      },
+      "7/tx0007/1": {
+        "market": "core#3",
+        "kind": "seed",
+        "amount": "5000000000"
+      },
+      "8/tx0008/1": {
+        "market": "core#0",
+        "kind": "buy",
+        "amount": "400000000"
+      },
+      "9/tx0009/1": {
+        "market": "core#0",
+        "kind": "sell",
+        "amount": "150000000"
+      }
+    },
+    "transactions": {
+      "tx0001": {
+        "digest": "5f01af379944e4ab",
+        "quarantined": false
+      },
+      "tx0002": {
+        "digest": "5a9fea56074dd780",
+        "quarantined": false
+      },
+      "tx0003": {
+        "digest": "9565cceaebbb520c",
+        "quarantined": false
+      },
+      "tx0004": {
+        "digest": "6b99cf8c4a8d88e5",
+        "quarantined": false
+      },
+      "tx0005": {
+        "digest": "2bc7eacf6d2206c8",
+        "quarantined": false
+      },
+      "tx0006": {
+        "digest": "45eaba1bd2b726ab",
+        "quarantined": false
+      },
+      "tx0007": {
+        "digest": "f6d45dc31495be16",
+        "quarantined": false
+      },
+      "tx0008": {
+        "digest": "489dcc630a700d97",
+        "quarantined": false
+      },
+      "tx0009": {
+        "digest": "6138ba96580a5a24",
+        "quarantined": false
+      },
+      "tx0010": {
+        "digest": "75bd23b3d88b1201",
+        "quarantined": false
+      },
+      "tx0011": {
+        "digest": "f5ddea0f93d49614",
+        "quarantined": false
+      },
+      "tx0012": {
+        "digest": "c5d9514da648cb6f",
+        "quarantined": false
+      },
+      "tx0013": {
+        "digest": "01b8a5b2096cfb60",
+        "quarantined": false
+      }
+    },
+    "drift": {},
+    "findings": []
+  }
+}
