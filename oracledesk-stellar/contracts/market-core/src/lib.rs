@@ -2321,8 +2321,8 @@ impl MarketCore {
     /// 1. `reserve_yes + outstanding_yes == sets_minted`
     /// 2. `reserve_no + outstanding_no == sets_minted`
     pub fn verify_market_accounting_invariants(env: Env, market_id: u64) -> Result<bool, Error> {
-        let m = Self::load_market(&env, market_id).ok_or(Error::MarketNotFound)?;
-        let settle = Self::load_settle_state(&env, market_id);
+        let m = Self::load_market(&env, market_id)?;
+        let settle = Self::load_settle(&env, market_id)?;
 
         if settle.paid_out == 0 && !m.lp_claimed {
             if m.reserve_yes + settle.outstanding_yes != m.sets_minted {
