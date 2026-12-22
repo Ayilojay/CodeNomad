@@ -23,6 +23,29 @@
  * redacting before serialization; {@link assertNoSecrets} is a last-line
  * guard that refuses to pin bytes matching well-known secret shapes so a
  * leaked key can never become a permanent, content-addressed artifact.
+ *
+ * ## Retention & archival policy (issue #331)
+ *
+ * - On-chain metadata (trace_hash, CID, Merkle batch roots, event-derived
+ *   indexes) is retained for the lifetime of the Soroban contract instance
+ *   and is subject to Soroban TTL: entries expire unless extended. The
+ *   registry is responsible for extending TTL on live entries; archival
+ *   manifests below capture the durable, verifiable record of what was
+ *   published so it can be re-verified after any TTL lapse or storage
+ *   migration.
+ * - Signed traces and Merkle batches are content-addressed: their identity
+ *   is `sha256(bytes)` and the CIDv1 raw multihash. As long as the bytes are
+ *   retrievable from any gateway (or restored from an archive), verification
+ *   against the on-chain `trace_hash` succeeds regardless of which gateway
+ *   or storage backend serves them.
+ * - Off-chain content storage (IPFS pinning providers) is best-effort and
+ *   NOT guaranteed by the chain. Retention of the bytes depends on pinning
+ *   providers and archival manifests; see {@link buildArchiveManifest} and
+ *   {@link verifyArchiveManifest} for the verifiable record and
+ *   {@link recoverTraceContent} for gateway-unavailable recovery.
+ * - Key rotation and storage migration are compatible with existing trace
+ *   verification because verification depends only on content hashes and
+ *   CIDs, never on the publishing key or storage location.
  */
 import { createHash } from "node:crypto";
 import { CID } from "multiformats/cid";
@@ -248,6 +271,10 @@ export class TraceAvailabilityChecker {
     }
     return out;
   }
+  const sorted = [...entries].sort((a, b) => (a.cid < b.cid ? -1 : a.cid > b.cid ? 1 : 0));
+  const manifestHash = createHash("sha256").update(canonicalEntries(entries)).digest("hex");
+  return { version: 1, createdAt, entries: sorted, manifestHash };
+}
 
   private async probe(gateway: string, cid: string, expectedHash: string): Promise<GatewayProbeResult> {
     const controller = new AbortController();
@@ -279,6 +306,46 @@ export class TraceAvailabilityChecker {
       clearTimeout(timer);
     }
   }
+  return problems;
+}
+
+/**
+ * Recovers trace content when a gateway is unavailable: first tries inline
+ * archive content, then falls back to the provided verifier. Returns a
+ * {@link TraceContentResult} so callers get the same verified/unavailable/
+ * hash-mismatch semantics as {@link resolveVerifiedTraceContent}.
+ */
+export async function recoverTraceContent(
+  entry: ArchiveManifestEntry,
+  verifier?: { fetch(cid: string, signal?: AbortSignal): Promise<Uint8Array> },
+  signal?: AbortSignal,
+): Promise<TraceContentResult> {
+  if (entry.contentBase64 !== undefined) {
+    const bytes = Buffer.from(entry.contentBase64, "base64");
+    const digestHex = createHash("sha256").update(bytes).digest("hex");
+    if (digestHex !== entry.traceHash.toLowerCase()) {
+      return {
+        status: "hash-mismatch",
+        cid: entry.cid,
+        traceHash: entry.traceHash,
+        reason: `archive content hashes to ${digestHex}, expected ${entry.traceHash}`,
+      };
+    }
+    return { status: "verified", cid: entry.cid, traceHash: entry.traceHash, bytes };
+  }
+  if (!verifier) {
+    return {
+      status: "unavailable",
+      cid: entry.cid,
+      traceHash: entry.traceHash,
+      reason: "no inline archive content and no verifier available",
+    };
+  }
+  return resolveVerifiedTraceContent(verifier, { cid: entry.cid, traceHash: entry.traceHash }, signal);
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /**

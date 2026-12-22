@@ -25,6 +25,11 @@ export const REDACTED = "[REDACTED]";
  * content that must remain confidential is encrypted off-chain and only its
  * CID is published. Redaction is the last line of defense, not a substitute
  * for encryption.
+ *
+ * Retention boundary: published CIDs and on-chain metadata are immutable and
+ * cannot be recalled once written. Confidential payloads must be encrypted
+ * before upload; key rotation or storage migration must preserve the original
+ * CID/content hash so existing trace verification continues to succeed.
  */
 export const PUBLIC_TRACE_FIELDS = [
   "agentId",
