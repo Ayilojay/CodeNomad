@@ -263,6 +263,12 @@ export interface AgentRiskState {
   yieldDeployed: bigint;
   /** Optional per-market exposure already booked, keyed by market id. */
   marketExposure?: Record<string, bigint>;
+  /**
+   * Optional correlation groups used to aggregate exposure across markets that
+   * move together. Markets not listed in any group are treated as their own
+   * singleton group, and unknown relationships never relax limits.
+   */
+  correlationGroups?: CorrelationGroup[];
 }
 
 export interface AgentRiskPolicy {
@@ -276,6 +282,21 @@ export interface AgentUsageWindow {
   day: bigint;
   dailyNotional: bigint;
   netExposure: bigint;
+}
+
+/**
+ * A configurable correlation group: markets whose outcomes are assumed to be
+ * correlated for exposure aggregation purposes.
+ */
+export interface CorrelationGroup {
+  id: string;
+  marketIds: string[];
+  /**
+   * Optional cap on aggregate exposure across the group. When omitted, the
+   * group is bounded by the agent's maxNetExposure so unknown correlation can
+   * never increase risk limits.
+   */
+  maxExposure?: bigint;
 }
 
 /**
