@@ -75,6 +75,10 @@ pub enum Error {
     InvalidTrace = 4,
     /// The router was asked to reveal a rule variant it does not support.
     UnsupportedRule = 5,
+    /// A downstream contract rejected the call (e.g. slippage/deadline on a
+    /// trade, or a resolver/market-core validation failure). The whole
+    /// invocation is rolled back, so no partial state is left behind.
+    DownstreamFailure = 6,
 }
 
 #[contractevent]
@@ -199,6 +203,10 @@ impl Router {
         let cfg = Self::load_config(&env)?;
         Self::verify_envelope(&env, &cfg, &spec_v2)?;
         Self::validate_rule(&spec_v2.rule)?;
+        // Anchor the reveal to the market creator's signature at the root so
+        // the resolver's own `require_auth` is satisfied by the same tree.
+        let creator = MarketCoreClient::new(&env, &cfg.market_core).get_market(&market_id).creator;
+        creator.require_auth();
         ResolverClient::new(&env, &cfg.resolver).register_spec_v2(&market_id, &spec_v2);
         Ok(())
     }
@@ -232,22 +240,29 @@ impl Router {
         // tree, which needs the trader's signature anchored at the root.
         trader.require_auth();
 
-        let shares = MarketCoreClient::new(&env, &cfg.market_core).buy(
+        // Deterministic order: buy first, then publish the trace. If the buy
+        // fails (slippage, deadline, insufficient balance, closed market) the
+        // whole invocation reverts and no trace is published; if the trace
+        // publish fails the buy is rolled back with it. Either way no partial
+        // state survives.
+        let shares = MarketCoreClient::new(&env, &cfg.market_core).try_buy(
             &trader,
             &market_id,
             &outcome,
             &collateral_in,
             &min_shares_out,
-        );
+        )
+        .map_err(|_| Error::DownstreamFailure)?
+        .map_err(|_| Error::DownstreamFailure)?;
         debug_assert!(shares >= 0);
 
-        let trace_id = RegistryClient::new(&env, &registry).publish_trace(
-            &trader,
-            &market_id,
-            &action,
-            &trace_hash,
-            &ipfs_cid,
-        );
+        let trace_id = RegistryClient::new(&env, &registry)
+            .try_publish_trace(&trader, &market_id, &action, &trace_hash, &ipfs_cid)
+            .map_err(|_| Error::DownstreamFailure)?
+            .map_err(|_| Error::DownstreamFailure)?;
+
+        // Event is emitted only after every downstream call succeeded, so a
+        // rolled-back invocation never publishes a misleading event.
         BoughtAndPublishedTrace {
             market_id,
             trader,
@@ -293,19 +308,30 @@ impl Router {
         // a caller-supplied hash) is what makes the reveal authoritative.
         let resolution_hash = spec_v2_hash(env, spec_v2);
 
-        let market_id = MarketCoreClient::new(env, &cfg.market_core).create_market(
-            &creator,
-            &question_hash,
-            &resolution_hash,
-            &meta_uri,
-            &category,
-            &close_time,
-            &seed_amount,
-            &initial_yes_bps,
-        );
+        // Deterministic order: create the market, then reveal the spec. Any
+        // downstream failure (invalid seed, closed close_time, resolver
+        // rejection) maps to `DownstreamFailure` and rolls back the earlier
+        // subcall, so a market is never left without its matching reveal.
+        let market_id = MarketCoreClient::new(env, &cfg.market_core)
+            .try_create_market(
+                &creator,
+                &question_hash,
+                &resolution_hash,
+                &meta_uri,
+                &category,
+                &close_time,
+                &seed_amount,
+                &initial_yes_bps,
+            )
+            .map_err(|_| Error::DownstreamFailure)?
+            .map_err(|_| Error::DownstreamFailure)?;
 
-        ResolverClient::new(env, &cfg.resolver).register_spec_v2(&market_id, spec_v2);
+        ResolverClient::new(env, &cfg.resolver)
+            .try_register_spec_v2(&market_id, spec_v2)
+            .map_err(|_| Error::DownstreamFailure)?
+            .map_err(|_| Error::DownstreamFailure)?;
 
+        // Event is emitted only after both subcalls succeeded.
         MarketCreatedAndRevealed {
             market_id,
             creator,

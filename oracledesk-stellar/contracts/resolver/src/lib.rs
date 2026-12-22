@@ -4200,6 +4200,122 @@ mod test {
         );
     }
 
+    /// Migration rule (issue #311): the version is carried explicitly in the
+    /// envelope and is never inferred from the shape of the rule. A V2
+    /// envelope that claims `version = 1` (or any value other than 2) is
+    /// rejected even though its rule and domain fields are otherwise valid,
+    /// and the rejection leaves the market unconfigured.
+    #[test]
+    fn v2_envelope_with_legacy_version_is_rejected_without_state_change() {
+        let f = v2_signer_fixture([9; 32]);
+        let mut spec = envelope(&f, [9; 32]);
+        spec.version = 1;
+        assert_eq!(
+            f.resolver.try_register_spec_v2(&f.market_id, &spec),
+            Err(Ok(Error::InvalidConfig))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::Unconfigured
+        );
+        f.env.as_contract(&f.resolver_id, || {
+            assert!(!f
+                .env
+                .storage()
+                .persistent()
+                .has(&DataKey::Signers(f.market_id)));
+        });
+        // The correct envelope still registers afterwards: the failed attempt
+        // did not consume the one-shot reveal slot.
+        f.resolver
+            .register_spec_v2(&f.market_id, &envelope(&f, [9; 32]));
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::SignersPending
+        );
+    }
+
+    /// Migration rule (issue #311): there is no lossy conversion between the
+    /// legacy and V2 commitment spaces. A legacy commitment cannot be
+    /// "upgraded" by re-hashing the same rule under V2 (the salt and domain
+    /// are not recoverable from the legacy hash), and a V2 commitment cannot
+    /// be downgraded to a legacy reveal. Both directions are rejected and the
+    /// market stays unconfigured.
+    #[test]
+    fn legacy_and_v2_commitments_are_not_interconvertible() {
+        let f = fixture(|env, _r, a, b| ResolutionSpec::Signers(signer_spec(env, a, b)));
+        let ResolutionSpec::Signers(rule) = f.spec.clone() else {
+            unreachable!()
+        };
+        // Legacy commitment: V2 reveal of the same rule is rejected.
+        assert_eq!(
+            f.resolver
+                .try_register_spec_v2(&f.market_id, &envelope(&f, [9; 32])),
+            Err(Ok(Error::SpecHashMismatch))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::Unconfigured
+        );
+        // The legacy reveal still verifies the original commitment.
+        f.resolver.register_signer_spec(&f.market_id, &rule);
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::SignersPending
+        );
+
+        // V2 commitment: legacy reveal of the same rule is rejected.
+        let g = v2_signer_fixture([9; 32]);
+        let ResolutionSpec::Signers(rule) = g.spec.clone() else {
+            unreachable!()
+        };
+        assert_eq!(
+            g.resolver.try_register_signer_spec(&g.market_id, &rule),
+            Err(Ok(Error::SpecHashMismatch))
+        );
+        assert_eq!(
+            g.resolver.state(&g.market_id),
+            ResolutionState::Unconfigured
+        );
+        g.resolver
+            .register_spec_v2(&g.market_id, &envelope(&g, [9; 32]));
+        assert_eq!(
+            g.resolver.state(&g.market_id),
+            ResolutionState::SignersPending
+        );
+    }
+
+    /// Migration rule (issue #311): a V2 envelope whose rule is itself
+    /// ambiguous (e.g. a signer config whose threshold exceeds its signer
+    /// count) is rejected at reveal time, and the rejection leaves no partial
+    /// state behind.
+    #[test]
+    fn v2_envelope_with_invalid_rule_is_rejected_without_state_change() {
+        let f = v2_fixture([9; 32], |env, _r, a, b| {
+            ResolutionSpec::Signers(SignerConfig {
+                signers: Vec::from_array(env, [a.clone(), b.clone()]),
+                threshold: 3,
+                dispute_window: 100,
+            })
+        });
+        assert_eq!(
+            f.resolver
+                .try_register_spec_v2(&f.market_id, &envelope(&f, [9; 32])),
+            Err(Ok(Error::InvalidConfig))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::Unconfigured
+        );
+        f.env.as_contract(&f.resolver_id, || {
+            assert!(!f
+                .env
+                .storage()
+                .persistent()
+                .has(&DataKey::Signers(f.market_id)));
+        });
+    }
+
     #[test]
     fn legacy_reveal_of_v2_commitment_rejected() {
         let f = v2_signer_fixture([9; 32]);
@@ -6889,6 +7005,52 @@ mod golden {
                 .collect::<String>(),
             "27e995544f9f631be41177890b7a1be7e17c667e4e531aa08e5089dd899566ae"
         );
+    }
+
+    /// Migration rule (issue #311): the legacy commitment hash is a pure
+    /// function of the rule's canonical XDR and never depends on the spec
+    /// version wrapper, so a commitment emitted before V2 existed still
+    /// verifies byte-for-byte. This pins the legacy hash of the same rule used
+    /// by `golden_v2_spec_hash` and asserts the two commitment spaces stay
+    /// disjoint.
+    #[test]
+    fn golden_legacy_commitment_still_verifies_alongside_v2() {
+        use soroban_sdk::testutils::Ledger;
+        let env = Env::default();
+        let testnet_id: BytesN<32> = env
+            .crypto()
+            .sha256(&Bytes::from_slice(
+                &env,
+                b"Test SDF Network ; September 2015",
+            ))
+            .into();
+        env.ledger().set_network_id(testnet_id.to_array());
+
+        let rule = signers(&env, &[G1], 1, 5);
+        let legacy = hex_of(&env, &rule);
+        assert_eq!(
+            legacy,
+            "b935a3beeebdbf7b9defc916410f19a1740a3920623230152e41a812b6f141c4"
+        );
+
+        let v2 = ResolutionSpecV2 {
+            version: 2,
+            network_id: env.ledger().network_id(),
+            market_core: Address::from_str(&env, C2),
+            salt: BytesN::from_array(&env, &core::array::from_fn(|i| i as u8 + 1)),
+            rule,
+        };
+        let v2_hash = spec_v2_hash(&env, &v2);
+        let v2_hex: String = v2_hash
+            .to_array()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            v2_hex,
+            "27e995544f9f631be41177890b7a1be7e17c667e4e531aa08e5089dd899566ae"
+        );
+        assert_ne!(legacy, v2_hex);
     }
 
     /// Shared byte-for-byte with `agents/core/attestation.test.ts`: the Rust
