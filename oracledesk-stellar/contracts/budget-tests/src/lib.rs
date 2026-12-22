@@ -219,6 +219,17 @@ pub fn load_baseline() -> Option<Baseline> {
     serde_json::from_str(&text).ok()
 }
 
+/// Load the committed baseline, failing loudly when the file is missing or
+/// malformed. Cross-contract budget enforcement must never silently fall back
+/// to an empty baseline: a missing or corrupt file is a hard error.
+pub fn load_baseline_strict() -> Result<Baseline, String> {
+    let path = baseline_path();
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read budget baseline {}: {e}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!("failed to parse budget baseline {}: {e}", path.display()))
+}
+
 /// Worst-case bounded inputs used by the benchmark scenarios. These mirror the
 /// contract-side limits so the benchmarks exercise the maximum accepted input
 /// rather than an arbitrary representative one.
@@ -337,7 +348,7 @@ where
     setup();
     let metrics = measure(env, invoke);
 
-    let baseline = load_baseline().unwrap_or_else(Baseline::empty);
+    let baseline = load_baseline_strict().unwrap_or_else(|e| panic!("{e}"));
     match baseline.cross_contract_limits.get(name) {
         Some(limit) => {
             let exceeded = metrics.exceeded(limit);
@@ -358,4 +369,14 @@ where
     }
 
     metrics
+}
+
+/// Record (or refresh) the reviewed cross-contract limits for `name` in the
+/// committed baseline. Only intended for the `BUDGET_UPDATE=1` regeneration
+/// path; preserves all other scenarios and limits.
+pub fn record_cross_contract_limit(name: &str, metrics: Metrics) {
+    let mut baseline = load_baseline_strict().unwrap_or_else(|_| Baseline::empty());
+    baseline.meta = refreshed_meta(Some(&baseline));
+    baseline.cross_contract_limits.insert(name.to_string(), metrics);
+    write_baseline(&baseline);
 }

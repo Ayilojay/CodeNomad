@@ -1379,10 +1379,12 @@ mod reviewed {
 #[test]
 fn cross_contract_paths_within_reviewed_budgets() {
     let mut failures = Vec::new();
+    let mut checked = 0usize;
     for (name, run) in scenarios() {
         if !name.starts_with("e2e.") {
             continue;
         }
+        checked += 1;
         let m = run();
         let atomic = name.starts_with("e2e.router.atomic_");
         let checks = if atomic {
@@ -1448,6 +1450,10 @@ fn cross_contract_paths_within_reviewed_budgets() {
             }
         }
     }
+    assert!(
+        checked > 0,
+        "no cross-contract scenarios were measured; the budget check would be vacuous"
+    );
     assert!(
         failures.is_empty(),
         "cross-contract paths exceed reviewed budgets:\n  {}",
