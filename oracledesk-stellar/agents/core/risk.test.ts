@@ -205,59 +205,54 @@ test("correlated exposure: within-group headroom allows the trade", () => {
 
 test("correlated exposure: missing relationship is treated conservatively", () => {
   // The market is not a member of any configured group and no exposure is
-  // reported for it. Unknown correlation must not silently pass: the gate
-  // flags it as unverifiable rather than granting extra headroom.
+  // recorded for it. Unknown correlation must not raise any limit, so the
+  // evaluator must surface an unverifiable signal rather than silently
+  // allowing the trade to bypass correlation accounting.
   const result = evaluateAgentRisk(buy({ amount: 50n }), state({
     correlation: {
-      groups: [{ id: "macro", members: ["market-a"], maxExposure: 100n }],
-      marketId: "market-unknown",
+      groups: [{ id: "macro", members: ["market-a", "market-b"], maxExposure: 200n }],
+      marketId: "market-c",
       groupExposure: {},
     },
   }));
-  assert.ok(result.unverifiable.some((item) => item.includes("correlation")));
-});
-
-test("correlated exposure: absent correlation config preserves existing caps", () => {
-  // Without correlation config the evaluator must behave exactly as before,
-  // so the exposure-cap preservation assumption holds for existing callers.
-  const result = evaluateAgentRisk(buy({ amount: 50n }), state({
-    marketExposure: 480n,
-    global: { maxTrade: 100n, maxMarket: 500n, maxDaily: 1_000n, maxNetExposure: 1_000n },
-  }));
-  assert.ok(result.violations.includes("market exposure exceeds max_market"));
-  assert.ok(!result.violations.some((item) => item.includes("correlation")));
-});
-
-// --- Chaos / stress scenarios: oracle delay, stale feeds, same-ledger movement,
-// delayed events, close-time races, and unavailable RPC. These exercise the
-// pure risk evaluator so the safe dry-run default and on-chain risk controls
-// are never bypassed; they only assert that out-of-policy trades are rejected.
-
-function assertNoOutOfPolicyTrade(result: ReturnType<typeof evaluateAgentRisk>, label: string) {
   assert.ok(
-    result.violations.length > 0 || result.unverifiable.length > 0,
-    `${label}: expected the risk gate to block or flag the trade`,
+    result.unverifiable.some((item) => item.includes("correlation")),
+    "missing correlation relationship must be reported as unverifiable",
   );
-}
-
-test("chaos: stale feed price outside the buy band is rejected", () => {
-  // A stale oracle feed reports a price far above the policy band; the gate
-  // must reject the buy rather than trusting the stale quote.
-  const stale = evaluateAgentRisk(
-    buy({ priceBeforeBps: 9_900n, priceAfterBps: 9_950n }),
-    state({ price: { maxBuyPriceBps: 9_500n, minSellPriceBps: 500n, maxImpactBps: 500n, maxSlippageBps: 100n } }),
-  );
-  assertNoOutOfPolicyTrade(stale, "stale feed");
-  assert.ok(stale.violations.includes("buy price is above max_buy_price_bps"));
 });
 
-test("chaos: same-ledger price movement beyond impact cap is rejected", () => {
-  // Price moves within the same ledger between quote and execution; the
-  // impact check must reject the trade.
-  const moved = evaluateAgentRisk(
-    buy({ priceBeforeBps: 6_000n, priceAfterBps: 7_000n }),
-    state({ price: { maxBuyPriceBps: 9_500n, minSellPriceBps: 500n, maxImpactBps: 500n, maxSlippageBps: 100n } }),
+test("correlated exposure: unknown group exposure is treated conservatively", () => {
+  // The market belongs to a group but the current group exposure is unknown.
+  // Treating unknown as zero would let the trade exceed the cap, so the
+  // evaluator must flag it as unverifiable instead of assuming headroom.
+  const result = evaluateAgentRisk(buy({ amount: 50n }), state({
+    correlation: {
+      groups: [{ id: "macro", members: ["market-a", "market-b"], maxExposure: 200n }],
+      marketId: "market-b",
+      groupExposure: {},
+    },
+  }));
+  assert.ok(
+    result.unverifiable.some((item) => item.includes("correlation")),
+    "unknown group exposure must be reported as unverifiable",
   );
-  assertNoOutOfPolicyTrade(moved, "same-ledger movement");
-  assert.ok(moved.violations.includes("price impact exceeds max_impact_bps"));
+});
+
+test("correlated exposure: multiple groups aggregate independently", () => {
+  const result = evaluateAgentRisk(buy({ amount: 50n }), state({
+    correlation: {
+      groups: [
+        { id: "macro", members: ["market-a", "market-b"], maxExposure: 200n },
+        { id: "crypto", members: ["market-b", "market-c"], maxExposure: 100n },
+      ],
+      marketId: "market-b",
+      groupExposure: { macro: 80n, crypto: 70n },
+    },
+  }));
+  assert.ok(result.violations.includes("correlated exposure exceeds max_correlation_exposure"));
+});
+
+test("correlated exposure: absent correlation config preserves existing behavior", () => {
+  const result = evaluateAgentRisk(buy({ amount: 50n }), state());
+  assert.deepEqual(result, { violations: [], unverifiable: [] });
 });

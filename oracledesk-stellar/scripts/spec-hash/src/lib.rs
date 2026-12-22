@@ -476,6 +476,10 @@ pub enum ConversionError {
     LegacyToV2NeedsEnvelope,
     /// v2 -> v1 discards the network/market/salt bindings, which is lossy.
     V2ToLegacyDropsEnvelope,
+    /// A domain-tagged rule (`price-scaled` / `price-twap`) has no
+    /// `ResolutionSpec` representation under either version, so it cannot be
+    /// converted at all.
+    DomainTaggedRuleNotConvertible,
 }
 
 impl ConversionError {
@@ -490,6 +494,10 @@ impl ConversionError {
             ConversionError::V2ToLegacyDropsEnvelope => {
                 "v2 -> v1 is lossy: it would discard the network id, market core and salt \
                  bindings; v1 commitments must be produced from the bare spec"
+            }
+            ConversionError::DomainTaggedRuleNotConvertible => {
+                "price-scaled and price-twap commit through their own domain-tagged preimages \
+                 and have no v1/v2 ResolutionSpec representation to convert to"
             }
         }
     }
@@ -510,6 +518,88 @@ pub fn convert_version(from: SpecVersion, to: SpecVersion) -> Result<SpecVersion
             (SpecVersion::Legacy, SpecVersion::V2) => Err(ConversionError::LegacyToV2NeedsEnvelope),
             (SpecVersion::V2, SpecVersion::Legacy) => Err(ConversionError::V2ToLegacyDropsEnvelope),
             _ => Err(ConversionError::SameVersion),
+        }
+    }
+}
+
+/// Canonical encoding of a rule under a given spec version, as the bytes the
+/// commitment hashes. This is the single place that decides how a rule is
+/// laid out for each version:
+///
+/// * [`SpecVersion::Legacy`]: `XDR(ResolutionSpec)` (no domain tag, no
+///   envelope) — the preimage `legacy_spec_hash` hashes.
+/// * [`SpecVersion::V2`]: `"oracledesk:resolution-spec" || XDR(ResolutionSpecV2)`
+///   — the preimage `spec_v2_hash` hashes, with the network id, market core
+///   and salt bound in.
+///
+/// Domain-tagged rules (`price-scaled`, `price-twap`) are not
+/// `ResolutionSpec` values and are rejected rather than silently mapped onto
+/// one of the two encodings.
+pub fn canonical_preimage(
+    env: &Env,
+    rule: &ResolutionSpec,
+    version: SpecVersion,
+    v2: Option<&V2Params>,
+) -> Result<Vec<u8>, String> {
+    match version {
+        SpecVersion::Legacy => {
+            if v2.is_some() {
+                return Err("v1 encoding does not accept a --v2 envelope".into());
+            }
+            Ok(rule.clone().into_val(env).to_xdr(env).to_alloc_vec())
+        }
+        SpecVersion::V2 => {
+            let params = v2.ok_or_else(|| {
+                "v2 encoding requires a --v2 envelope (salt, network passphrase, market core)"
+                    .to_string()
+            })?;
+            let envelope = ResolutionSpecV2 {
+                version: 2,
+                network_id: BytesN::from_array(env, &params.network_id),
+                market_core: parse_address(env, &params.market_core)?,
+                salt: BytesN::from_array(env, &params.salt),
+                rule: rule.clone(),
+            };
+            let mut preimage = b"oracledesk:resolution-spec".to_vec();
+            preimage.extend_from_slice(&envelope.into_val(env).to_xdr(env).to_alloc_vec());
+            Ok(preimage)
+        }
+    }
+}
+
+/// Version-aware commitment: hashes `rule` under `version`, requiring the
+/// matching envelope. This is the migration-safe entry point — a rule
+/// committed under v1 keeps hashing under v1, and moving to v2 is an explicit
+/// call with an explicit envelope, never an implicit re-hash.
+pub fn commitment_for_version(
+    env: &Env,
+    rule: &ResolutionSpec,
+    version: SpecVersion,
+    v2: Option<&V2Params>,
+) -> Result<[u8; 32], String> {
+    match version {
+        SpecVersion::Legacy => {
+            if v2.is_some() {
+                return Err("v1 commitment does not accept a --v2 envelope".into());
+            }
+            Ok(legacy_spec_hash(env, rule).to_array())
+        }
+        SpecVersion::V2 => {
+            let params = v2.ok_or_else(|| {
+                "v2 commitment requires a --v2 envelope (salt, network passphrase, market core)"
+                    .to_string()
+            })?;
+            Ok(spec_v2_hash(
+                env,
+                &ResolutionSpecV2 {
+                    version: 2,
+                    network_id: BytesN::from_array(env, &params.network_id),
+                    market_core: parse_address(env, &params.market_core)?,
+                    salt: BytesN::from_array(env, &params.salt),
+                    rule: rule.clone(),
+                },
+            )
+            .to_array())
         }
     }
 }
@@ -570,23 +660,8 @@ fn commitment(env: &Env, rule: ParsedRule, v2: Option<V2Params>) -> Result<[u8; 
         }
         ParsedRule::Rule(rule) => rule,
     };
-    let hash = match SpecVersion::select(v2.as_ref()) {
-        SpecVersion::Legacy => legacy_spec_hash(env, &rule),
-        SpecVersion::V2 => {
-            let params = v2.expect("SpecVersion::V2 implies a --v2 envelope");
-            spec_v2_hash(
-                env,
-                &ResolutionSpecV2 {
-                    version: 2,
-                    network_id: BytesN::from_array(env, &params.network_id),
-                    market_core: parse_address(env, &params.market_core)?,
-                    salt: BytesN::from_array(env, &params.salt),
-                    rule,
-                },
-            )
-        }
-    };
-    Ok(hash.to_array())
+    let version = SpecVersion::select(v2.as_ref());
+    commitment_for_version(env, &rule, version, v2.as_ref())
 }
 
 /// Splits `--v2 --salt .. --network-passphrase .. --market-core ..` out of
@@ -1094,8 +1169,69 @@ mod tests {
         // Errors are documented, not empty.
         assert!(!ConversionError::LegacyToV2NeedsEnvelope.message().is_empty());
         assert!(!ConversionError::V2ToLegacyDropsEnvelope.message().is_empty());
+        assert!(!ConversionError::DomainTaggedRuleNotConvertible.message().is_empty());
         assert_eq!(Legacy.name(), "v1");
         assert_eq!(V2.name(), "v2");
+    }
+
+    /// A v1 commitment cannot be replayed as v2 (and vice versa): the
+    /// version-aware helpers produce distinct digests for the same rule, and
+    /// the pinned goldens still verify under their own version.
+    #[test]
+    fn cross_version_hashes_are_distinct_and_old_goldens_verify() {
+        let env = Env::default();
+        let rule = parse_signers(&env, &args(&["1", "5", G1])).unwrap();
+        let (v2, _) = take_v2_flags(&env, &v2_args(SALT, TESTNET, C2)).unwrap();
+        let legacy = commitment_for_version(&env, &rule, SpecVersion::Legacy, None).unwrap();
+        let v2_hash =
+            commitment_for_version(&env, &rule, SpecVersion::V2, v2.as_ref()).unwrap();
+        assert_eq!(
+            to_hex(&legacy),
+            "b935a3beeebdbf7b9defc916410f19a1740a3920623230152e41a812b6f141c4"
+        );
+        assert_eq!(to_hex(&v2_hash), V2_GOLDEN);
+        assert_ne!(legacy, v2_hash);
+        // The v1 golden still verifies under v1 and fails under v2.
+        assert_eq!(
+            hash_of(&["verify", &to_hex(&legacy), "signers", "1", "5", G1]),
+            "match"
+        );
+        let mut v2_verify = v2_args(SALT, TESTNET, C2);
+        v2_verify.insert(0, "verify");
+        v2_verify.insert(1, &to_hex(&legacy));
+        assert!(matches!(
+            run(&args(&v2_verify)),
+            Err(CliError::Mismatch { .. })
+        ));
+    }
+
+    /// The canonical preimage differs per version and hashes to the same
+    /// digest as the contract's own hash functions.
+    #[test]
+    fn canonical_preimage_matches_contract_hashes() {
+        let env = Env::default();
+        let rule = parse_signers(&env, &args(&["1", "5", G1])).unwrap();
+        let legacy_preimage = canonical_preimage(&env, &rule, SpecVersion::Legacy, None).unwrap();
+        let legacy_digest = env
+            .crypto()
+            .sha256(&Bytes::from_slice(&env, &legacy_preimage))
+            .to_array();
+        assert_eq!(to_hex(&legacy_digest), hash_of(&["signers", "1", "5", G1]));
+
+        let (v2, _) = take_v2_flags(&env, &v2_args(SALT, TESTNET, C2)).unwrap();
+        let v2_preimage = canonical_preimage(&env, &rule, SpecVersion::V2, v2.as_ref()).unwrap();
+        assert!(v2_preimage.starts_with(b"oracledesk:resolution-spec"));
+        let v2_digest = env
+            .crypto()
+            .sha256(&Bytes::from_slice(&env, &v2_preimage))
+            .to_array();
+        assert_eq!(to_hex(&v2_digest), V2_GOLDEN);
+
+        // Envelope/version mismatches are rejected, not silently ignored.
+        assert!(canonical_preimage(&env, &rule, SpecVersion::Legacy, v2.as_ref()).is_err());
+        assert!(canonical_preimage(&env, &rule, SpecVersion::V2, None).is_err());
+        assert!(commitment_for_version(&env, &rule, SpecVersion::Legacy, v2.as_ref()).is_err());
+        assert!(commitment_for_version(&env, &rule, SpecVersion::V2, None).is_err());
     }
 
     /// Version selection is driven solely by the `--v2` envelope flags.

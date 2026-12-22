@@ -10,6 +10,18 @@
  * - Inner nodes: sha256(0x01 || left || right)
  * - Odd nodes: promoted unchanged to the next layer
  * - MAX_LEAVES: 4096 (proof length <= 12)
+ *
+ * Retention & archival policy (#331):
+ * - On-chain metadata (root, leafCount, manifest CID, publishedAt) is
+ *   retained for the lifetime of the Soroban contract entry TTL. Callers
+ *   must extend TTL before expiry; once expired the anchor is no longer
+ *   authoritative and must be re-published from the archive manifest.
+ * - Signed traces and referenced content live off-chain (content-addressed
+ *   by CID). The registry guarantees only that the anchored root commits to
+ *   them; availability depends on the content gateway / pinning layer.
+ * - An archive manifest is a deterministic, self-verifying snapshot of a
+ *   batch (root, leaf hashes, CIDs, event-derived indexes) that can be used
+ *   to restore and re-verify a batch when a gateway is unavailable.
  */
 
 import { createHash } from "node:crypto";
@@ -19,6 +31,8 @@ export const MAX_LEAVES = 4096;
 export const MAX_PROOF_LEN = 12;
 export const MERKLE_LEAF_PREFIX = Buffer.from([0x00]);
 export const MERKLE_NODE_PREFIX = Buffer.from([0x01]);
+export const MAX_CID_LEN = 128;
+export const ARCHIVE_MANIFEST_VERSION = "oracledesk.archive.manifest.v1" as const;
 
 function cleanHex(hex: string): string {
   return hex.toLowerCase().replace(/^0x/, "");
@@ -172,6 +186,151 @@ export interface BatchManifest {
   }>;
 }
 
+/**
+ * Validate a content reference (CID) before it is accepted into a batch.
+ * Rejects empty, oversized, or malformed references so that a rejected
+ * write never leaves a partial record in the collector queue.
+ */
+export function validateContentRef(cid: string): void {
+  if (typeof cid !== "string" || cid.length === 0) {
+    throw new Error("content reference must be a non-empty string");
+  }
+  if (cid.length > MAX_CID_LEN) {
+    throw new Error(`content reference exceeds maximum length ${MAX_CID_LEN}`);
+  }
+  if (!/^[A-Za-z0-9._:-]+$/.test(cid)) {
+    throw new Error("content reference contains invalid characters");
+  }
+}
+
+/**
+ * Deterministic archive manifest for a published batch (#331).
+ *
+ * Captures everything needed to restore and re-verify a batch when the
+ * content gateway is unavailable: the anchored root, per-leaf hashes and
+ * CIDs, and event-derived indexes (marketId/action). The manifest hash is
+ * deterministic over the canonical JSON of the manifest body so it can be
+ * compared against an on-chain anchor.
+ */
+export interface ArchiveManifest {
+  version: typeof ARCHIVE_MANIFEST_VERSION;
+  root: string;
+  leafCount: number;
+  publishedAt: number;
+  traces: Array<{
+    index: number;
+    traceHash: string;
+    cid: string;
+    marketId: number | null;
+    action: string;
+  }>;
+  /** sha256 over the canonical manifest body (excluding this field). */
+  manifestHash: string;
+}
+
+function canonicalManifestBody(
+  manifest: Omit<ArchiveManifest, "manifestHash">,
+): string {
+  return JSON.stringify({
+    version: manifest.version,
+    root: cleanHex(manifest.root),
+    leafCount: manifest.leafCount,
+    publishedAt: manifest.publishedAt,
+    traces: manifest.traces.map((t) => ({
+      index: t.index,
+      traceHash: cleanHex(t.traceHash),
+      cid: t.cid,
+      marketId: t.marketId,
+      action: t.action,
+    })),
+  });
+}
+
+export function computeManifestHash(
+  manifest: Omit<ArchiveManifest, "manifestHash">,
+): string {
+  return createHash("sha256")
+    .update(canonicalManifestBody(manifest))
+    .digest("hex");
+}
+
+/**
+ * Build a verifiable archive manifest from a flushed batch manifest.
+ * Recomputes the Merkle root from the recorded trace hashes so the archive
+ * is self-verifying and cannot drift from the anchored root.
+ */
+export function buildArchiveManifest(batch: BatchManifest): ArchiveManifest {
+  if (batch.traces.length !== batch.leafCount) {
+    throw new Error("batch manifest trace count does not match leafCount");
+  }
+  const recomputed = buildTree(batch.traces.map((t) => t.traceHash));
+  if (cleanHex(recomputed.root) !== cleanHex(batch.root)) {
+    throw new Error("batch manifest root does not match recomputed Merkle root");
+  }
+  const body: Omit<ArchiveManifest, "manifestHash"> = {
+    version: ARCHIVE_MANIFEST_VERSION,
+    root: cleanHex(batch.root),
+    leafCount: batch.leafCount,
+    publishedAt: batch.publishedAt,
+    traces: batch.traces.map((t) => ({
+      index: t.index,
+      traceHash: cleanHex(t.traceHash),
+      cid: t.cid,
+      marketId: t.marketId,
+      action: t.action,
+    })),
+  };
+  return { ...body, manifestHash: computeManifestHash(body) };
+}
+
+/**
+ * Verify an archive manifest against an expected anchored root and
+ * manifest hash. Returns false on any mismatch, malformed reference, or
+ * inconsistent index so restore paths can fail closed.
+ */
+export function verifyArchiveManifest(
+  manifest: ArchiveManifest,
+  expectedRootHex: string,
+  expectedManifestHash?: string,
+): boolean {
+  if (manifest.version !== ARCHIVE_MANIFEST_VERSION) return false;
+  if (manifest.traces.length !== manifest.leafCount) return false;
+  if (manifest.leafCount <= 0 || manifest.leafCount > MAX_LEAVES) return false;
+
+  for (let i = 0; i < manifest.traces.length; i++) {
+    const t = manifest.traces[i];
+    if (t.index !== i) return false;
+    try {
+      validateContentRef(t.cid);
+    } catch {
+      return false;
+    }
+  }
+
+  let recomputed: MerkleTree;
+  try {
+    recomputed = buildTree(manifest.traces.map((t) => t.traceHash));
+  } catch {
+    return false;
+  }
+  if (cleanHex(recomputed.root) !== cleanHex(expectedRootHex)) return false;
+  if (cleanHex(manifest.root) !== cleanHex(expectedRootHex)) return false;
+
+  const body: Omit<ArchiveManifest, "manifestHash"> = {
+    version: manifest.version,
+    root: manifest.root,
+    leafCount: manifest.leafCount,
+    publishedAt: manifest.publishedAt,
+    traces: manifest.traces,
+  };
+  const expectedHash = computeManifestHash(body);
+  if (cleanHex(manifest.manifestHash) !== expectedHash) return false;
+  if (expectedManifestHash && cleanHex(expectedManifestHash) !== expectedHash) {
+    return false;
+  }
+  return true;
+}
+
 export class BatchCollector {
   private queue: QueuedBatchTrace[] = [];
 
@@ -181,6 +340,9 @@ export class BatchCollector {
     if (this.queue.length >= this.maxLeaves) {
       throw new Error(`batch is full (${this.maxLeaves} leaves)`);
     }
+    // Validate before mutating the queue so rejected writes leave no partial record.
+    validateContentRef(item.cid);
+    hashLeaf(item.traceHash);
     this.queue.push(item);
   }
 

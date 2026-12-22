@@ -13,13 +13,14 @@
       <a class="wordmark" href="/" aria-label="CodeNomad home"><span class="mark">C</span> CodeNomad</a>
       <div class="network"><span class="pulse"></span> <span id="network-label">Stellar testnet</span> <span class="divider"></span> <span id="clock">--:--:--</span></div>
       <label class="network-select" for="network-select">Network
-        <select id="network-select" aria-label="Select network">
+        <select id="network-select" aria-label="Select network" aria-describedby="network-status">
           <option value="local">Local</option>
           <option value="testnet" selected>Testnet</option>
           <option value="future" disabled>Future (unavailable)</option>
         </select>
       </label>
-      <button class="wallet-button" id="wallet-button" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="wallet-panel"><span class="wallet-dot"></span> Connect wallet</button>
+      <span id="network-status" class="network-status" role="status" aria-live="polite" data-state="idle"></span>
+      <button class="wallet-button" id="wallet-button" type="button"><span class="wallet-dot"></span> Connect wallet</button>
     </header>
 
     <section class="wallet-panel" id="wallet-panel" role="region" aria-label="Wallet connection" hidden>
@@ -112,7 +113,40 @@
           </div>
           <div class="chart-panel" role="region" aria-labelledby="selected-market" aria-live="polite">
             <div class="chart-top"><div><span class="chart-kicker">Selected market</span><h3 id="selected-market">—</h3></div><span class="chart-change" id="chart-change"></span></div>
-            <div class="chart"><div class="grid-line one"></div><div class="grid-line two"></div><div class="grid-line three"></div><svg viewBox="0 0 640 220" preserveAspectRatio="none" role="img" aria-label="Market price chart"><defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#e56b52" stop-opacity=".24" /><stop offset="1" stop-color="#e56b52" stop-opacity="0" /></linearGradient></defs><path class="chart-area" d="" /><path class="chart-line" d="" /></svg><div class="axis" aria-hidden="true"><span>10:00</span><span>14:00</span><span>18:00</span><span>22:00</span></div></div>
+            <div class="chart-controls" role="group" aria-label="Price history controls">
+              <label class="chart-control" for="history-window">Window
+                <select id="history-window" aria-label="Select price history time window">
+                  <option value="1h">1h</option>
+                  <option value="6h">6h</option>
+                  <option value="24h" selected>24h</option>
+                  <option value="7d">7d</option>
+                </select>
+              </label>
+              <span class="chart-units" id="history-units" aria-label="Chart units">Units: USDC per share</span>
+              <span class="chart-legend" aria-label="Chart legend">
+                <span class="legend-item legend-spot"><span class="legend-swatch" aria-hidden="true"></span>Spot (on-chain)</span>
+                <span class="legend-item legend-twap"><span class="legend-swatch" aria-hidden="true"></span>TWAP (on-chain)</span>
+                <span class="legend-item legend-interp"><span class="legend-swatch" aria-hidden="true"></span>Interpolated (client-side)</span>
+              </span>
+            </div>
+            <div
+              id="history-status"
+              class="market-list-status"
+              role="status"
+              aria-live="polite"
+              data-state="loading"
+            >
+              <span class="market-list-status-message" id="history-message">Loading price history…</span>
+              <button
+                class="text-button"
+                id="history-retry"
+                type="button"
+                hidden
+                aria-label="Retry loading price history"
+              >Retry <span aria-hidden="true">↻</span></button>
+            </div>
+            <div class="chart"><div class="grid-line one"></div><div class="grid-line two"></div><div class="grid-line three"></div><svg viewBox="0 0 640 220" preserveAspectRatio="none" role="img" aria-label="Market price history chart showing spot and TWAP observations"><defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#e56b52" stop-opacity=".24" /><stop offset="1" stop-color="#e56b52" stop-opacity="0" /></linearGradient></defs><path class="chart-area" d="" /><path class="chart-line" d="" /><path class="chart-twap" d="" /><path class="chart-interp" d="" /></svg><div class="axis" id="history-axis" aria-hidden="true"><span>10:00</span><span>14:00</span><span>18:00</span><span>22:00</span></div></div>
+            <p class="chart-note" id="history-note" role="note">Solid lines are on-chain observations; dashed segments are client-side interpolation between observations and never fill missing history.</p>
           </div>
         </div>
         <div id="ledger-freshness" class="ledger-freshness" aria-live="polite" hidden>
@@ -132,73 +166,86 @@
         </div>
       </section>
 
-      <section class="trace-viewer reveal" id="trace-viewer" aria-labelledby="trace-viewer-heading">
+      <section class="workspace reveal" id="lifecycle-panel" aria-labelledby="lifecycle-heading">
         <div class="section-heading">
           <div>
-            <p class="eyebrow">Paid trace viewer / x402</p>
-            <h2 id="trace-viewer-heading">Verified reasoning trail</h2>
+            <p class="eyebrow">Market lifecycle</p>
+            <h2 id="lifecycle-heading">Resolution evidence</h2>
           </div>
-          <button class="text-button" id="trace-export" type="button" aria-label="Export verified trace evidence" disabled>Export evidence <span aria-hidden="true">↓</span></button>
+          <button class="text-button" type="button" id="lifecycle-refresh" aria-label="Refresh lifecycle and resolution evidence">Refresh evidence <span aria-hidden="true">↻</span></button>
         </div>
-
-        <form class="trace-request" id="trace-request-form" aria-label="Request a paid trace">
-          <label class="trace-field" for="trace-id">Trace ID
-            <input id="trace-id" name="traceId" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. trace-0001" required aria-describedby="trace-request-hint" />
-          </label>
-          <button class="text-button" id="trace-request-submit" type="submit">Request trace</button>
-          <p class="trace-hint" id="trace-request-hint">Requesting a trace may require an x402 payment. You will be asked to confirm before any payment is initiated.</p>
-        </form>
-
-        <div class="trace-states" role="group" aria-label="Trace verification states">
-          <div class="trace-state" id="trace-payment-state" data-state="idle" role="status" aria-live="polite">
-            <span class="trace-state-label">Payment</span>
-            <span class="trace-state-value" id="trace-payment-value">Not required yet</span>
-          </div>
-          <div class="trace-state" id="trace-retrieval-state" data-state="idle" role="status" aria-live="polite">
-            <span class="trace-state-label">Retrieval</span>
-            <span class="trace-state-value" id="trace-retrieval-value">No trace requested</span>
-          </div>
-          <div class="trace-state" id="trace-hash-state" data-state="idle" role="status" aria-live="polite">
-            <span class="trace-state-label">Hash verification</span>
-            <span class="trace-state-value" id="trace-hash-value">Not verified</span>
-          </div>
-          <div class="trace-state" id="trace-provenance-state" data-state="idle" role="status" aria-live="polite">
-            <span class="trace-state-label">Provenance</span>
-            <span class="trace-state-value" id="trace-provenance-value">Unknown</span>
-          </div>
+        <div
+          id="lifecycle-status"
+          class="market-list-status"
+          role="status"
+          aria-live="polite"
+          data-state="loading"
+        >
+          <span class="market-list-status-message" id="lifecycle-message">Loading lifecycle evidence…</span>
+          <button
+            class="text-button"
+            id="lifecycle-retry"
+            type="button"
+            hidden
+            aria-label="Retry loading lifecycle evidence"
+          >Retry <span aria-hidden="true">↻</span></button>
         </div>
-
-        <div class="trace-payment-confirm" id="trace-payment-confirm" role="alertdialog" aria-modal="true" aria-labelledby="trace-payment-confirm-title" aria-describedby="trace-payment-confirm-detail" hidden>
-          <h3 id="trace-payment-confirm-title">Confirm x402 payment</h3>
-          <p id="trace-payment-confirm-detail">This trace requires a payment before it can be retrieved. No payment has been sent yet.</p>
-          <dl class="trace-payment-detail">
-            <dt>Amount</dt><dd id="trace-payment-amount">—</dd>
-            <dt>Asset</dt><dd id="trace-payment-asset">—</dd>
-            <dt>Network</dt><dd id="trace-payment-network">—</dd>
-            <dt>Recipient</dt><dd id="trace-payment-recipient">—</dd>
-          </dl>
-          <div class="trace-payment-actions">
-            <button class="text-button" id="trace-payment-confirm-button" type="button">Confirm and pay</button>
-            <button class="text-button" id="trace-payment-cancel-button" type="button">Cancel</button>
+        <div id="lifecycle-freshness" class="ledger-freshness" aria-live="polite" hidden>
+          <span class="ledger-freshness-label">Ledger sequence</span>
+          <span id="lifecycle-ledger-sequence">—</span>
+          <span class="divider"></span>
+          <span class="ledger-freshness-label">Indexed at</span>
+          <span id="lifecycle-indexed-at">—</span>
+          <span class="divider"></span>
+          <span
+            id="lifecycle-staleness"
+            class="ledger-staleness"
+            data-state="fresh"
+            role="status"
+            aria-live="polite"
+          ></span>
+        </div>
+        <dl class="lifecycle-grid" id="lifecycle-grid" aria-label="Market lifecycle and resolution evidence">
+          <div class="lifecycle-item">
+            <dt>Close time</dt>
+            <dd id="lifecycle-close-time">—</dd>
           </div>
-        </div>
-
-        <div class="trace-recovery" id="trace-recovery" hidden>
-          <button class="text-button" id="trace-retry" type="button">Retry trace request</button>
-        </div>
-
-        <div class="trace-content" id="trace-content" hidden aria-live="polite">
-          <h3 class="trace-content-heading">Verified trace content</h3>
-          <pre class="trace-content-body" id="trace-content-body" tabindex="0"></pre>
-          <dl class="trace-content-meta">
-            <dt>Verified content hash</dt><dd><code id="trace-content-hash">—</code></dd>
-            <dt>Network</dt><dd id="trace-content-network">—</dd>
-            <dt>Source</dt><dd id="trace-content-source">—</dd>
-          </dl>
-        </div>
+          <div class="lifecycle-item">
+            <dt>Resolution rule / version</dt>
+            <dd id="lifecycle-rule">—</dd>
+          </div>
+          <div class="lifecycle-item">
+            <dt>Proposal</dt>
+            <dd id="lifecycle-proposal">—</dd>
+          </div>
+          <div class="lifecycle-item">
+            <dt>Dispute / fallback timing</dt>
+            <dd id="lifecycle-dispute">—</dd>
+          </div>
+          <div class="lifecycle-item">
+            <dt>Final outcome</dt>
+            <dd id="lifecycle-outcome">—</dd>
+          </div>
+          <div class="lifecycle-item">
+            <dt>Evidence</dt>
+            <dd id="lifecycle-evidence">—</dd>
+          </div>
+        </dl>
+        <p class="chart-note" id="lifecycle-note" role="note">Lifecycle fields are sourced from verified chain and indexer state. Missing optional data is shown as unavailable rather than inferred.</p>
       </section>
-    </main>
 
-    <script type="module" src="/app.js"></script>
-  </body>
-</html>
+      <section class="workspace reveal" id="exposure-dashboard" aria-labelledby="exposure-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Treasury exposure</p>
+            <h2 id="exposure-heading">Exposure dashboard</h2>
+          </div>
+          <button class="text-button" type="button" id="exposure-refresh" aria-label="Refresh exposure data">Refresh exposure <span aria-hidden="true">↻</span></button>
+        </div>
+        <div
+          id="exposure-status"
+          class="market-list-status"
+          role="status"
+   
+
+/* … truncated 2135 chars — edit only what you need near the top … */

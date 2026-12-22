@@ -13,6 +13,19 @@ import { createJournalRecord, type TransactionJournal } from "./journal.js";
 import { verifySignedTransaction } from "./signers/local.js";
 import { submitSorobanTransaction, transactionFromJournal } from "./submit.js";
 
+export interface SnapshotOptions {
+  /** Resolver contract that stores historical oracle snapshots. */
+  resolver: string;
+  /** Committed oracle feed the snapshot is sampled from. */
+  feed: string;
+  /** Maximum age (seconds) of a feed sample before it is reported stale. */
+  maxFeedAgeSeconds: number;
+  /** Seconds before oracle retention expiry at which a snapshot must be taken. */
+  snapshotLeadSeconds: number;
+  /** Optional clock override used by deterministic tests. */
+  now?: () => number;
+}
+
 export interface KeeperOptions {
   server: Pick<rpc.Server, "getAccount" | "simulateTransaction" | "sendTransaction" | "getTransaction">;
   marketCore: string;
@@ -24,6 +37,9 @@ export interface KeeperOptions {
   sign?: (unsignedXdr: string) => Promise<string>;
   report: (outcome: { marketId?: string; status: string; detail?: string }) => void;
   checkpoint: (cursor: bigint) => Promise<void>;
+  /** When present, the keeper also samples closing price markets into the
+   * resolver before the oracle's bounded history expires. */
+  snapshots?: SnapshotOptions;
 }
 
 const skipped = new Map([
@@ -33,6 +49,27 @@ const skipped = new Map([
   [29, "already-finalized"],
   [30, "legacy"],
 ]);
+
+const snapshotSkipped = new Map([
+  [7, "missing"],
+  [29, "already-finalized"],
+  [30, "legacy"],
+  [31, "snapshot-exists"],
+  [32, "snapshot-not-authorized"],
+  [33, "snapshot-before-close"],
+  [34, "snapshot-oracle-expired"],
+]);
+
+interface SnapshotPlan {
+  marketId: string;
+  closeTime: bigint;
+  oracleExpiry: bigint;
+  sampleTime: bigint;
+}
+
+function snapshotId(marketId: string): string {
+  return `snapshot:${marketId}`;
+}
 
 function archivedKeys(sim: rpc.Api.SimulateTransactionSuccessResponse): xdr.LedgerKey[] {
   const data = sim.transactionData.build();
@@ -63,6 +100,7 @@ export async function runSettlementKeeper(options: KeeperOptions, cursor: bigint
   };
   const broadcast = (id: string, transaction: Transaction) =>
     submitSorobanTransaction({ id, transaction, server, journal, maxAttempts: 2, maxPollsPerAttempt: 5, retryDelayMs: 1_000 });
+  const nowSeconds = () => BigInt(Math.floor((options.snapshots?.now?.() ?? Date.now()) / 1_000));
 
   if (sign) {
     for (const entry of (await journal.latestById()).values()) {
@@ -87,6 +125,88 @@ export async function runSettlementKeeper(options: KeeperOptions, cursor: bigint
     if (BigInt(tx.fee) > options.maxFee) throw new Error("transaction fee exceeds the operator cap");
     const signed = await sign(tx.toXDR());
     await broadcast(id, verifySignedTransaction(signed, tx.hash().toString("hex"), source, networkPassphrase));
+  };
+
+  const snapshot = options.snapshots;
+  const resolver = snapshot ? new Contract(snapshot.resolver) : undefined;
+
+  /** Reads the market's close time and the oracle's retention expiry so the
+   * snapshot can be scheduled before the feed history is pruned. */
+  const planSnapshot = async (marketId: string): Promise<SnapshotPlan | undefined> => {
+    if (!snapshot) return undefined;
+    const market = await build(core.call("get_market", xdr.ScVal.scvU64(xdr.Uint64.fromString(marketId))));
+    const marketSim = await server.simulateTransaction(market);
+    if (!rpc.Api.isSimulationSuccess(marketSim) || !marketSim.result) {
+      report({ marketId, status: "snapshot-plan-failed", detail: "market lookup failed" });
+      return undefined;
+    }
+    const closeTime = marketSim.result.retval.u64().toBigInt();
+    const feed = new Contract(snapshot.feed);
+    const feedTx = await build(feed.call("retention_expiry"));
+    const feedSim = await server.simulateTransaction(feedTx);
+    if (!rpc.Api.isSimulationSuccess(feedSim) || !feedSim.result) {
+      report({ marketId, status: "snapshot-plan-failed", detail: "feed retention lookup failed" });
+      return undefined;
+    }
+    const oracleExpiry = feedSim.result.retval.u64().toBigInt();
+    const now = nowSeconds();
+    const sampleTime = closeTime > now ? closeTime : now;
+    return { marketId, closeTime, oracleExpiry, sampleTime };
+  };
+
+  const runSnapshot = async (plan: SnapshotPlan) => {
+    if (!snapshot || !resolver) return;
+    const { marketId, closeTime, oracleExpiry, sampleTime } = plan;
+    const now = nowSeconds();
+    if (sampleTime < closeTime) {
+      report({ marketId, status: "snapshot-before-close" });
+      return;
+    }
+    if (now > oracleExpiry) {
+      report({ marketId, status: "snapshot-missed", detail: "oracle retention expired before sampling" });
+      return;
+    }
+    if (oracleExpiry - now <= BigInt(snapshot.snapshotLeadSeconds)) {
+      report({ marketId, status: "snapshot-due", detail: "oracle retention closing" });
+    }
+    const feed = new Contract(snapshot.feed);
+    const sampleTx = await build(feed.call("latest_price"));
+    const sampleSim = await server.simulateTransaction(sampleTx);
+    if (!rpc.Api.isSimulationSuccess(sampleSim) || !sampleSim.result) {
+      report({ marketId, status: "snapshot-stale", detail: "feed sample unavailable" });
+      return;
+    }
+    const sample = sampleSim.result.retval;
+    const sampleAge = sample.u64().toBigInt();
+    if (sampleAge > BigInt(snapshot.maxFeedAgeSeconds)) {
+      report({ marketId, status: "snapshot-stale", detail: `feed age ${sampleAge}s exceeds ${snapshot.maxFeedAgeSeconds}s` });
+      return;
+    }
+    const id = snapshotId(marketId);
+    const call = resolver.call(
+      "record_snapshot",
+      xdr.ScVal.scvU64(xdr.Uint64.fromString(marketId)),
+      xdr.ScVal.scvU64(xdr.Uint64.fromString(sampleTime.toString())),
+      sample,
+    );
+    const tx = await build(call);
+    const simulation = await server.simulateTransaction(tx);
+    if (rpc.Api.isSimulationError(simulation)) {
+      const code = /Error\(Contract,\s*#(\d+)\)/.exec(simulation.error);
+      const status = code && snapshotSkipped.get(Number(code[1]));
+      report({ marketId, status: status || "snapshot-failed", detail: simulation.error });
+      return;
+    }
+    if (rpc.Api.isSimulationRestore(simulation) || archivedKeys(simulation).length > 0) {
+      report({ marketId, status: "snapshot-restore-required" });
+      return;
+    }
+    if (!simulation.result) {
+      report({ marketId, status: "snapshot-failed", detail: "missing simulation result" });
+      return;
+    }
+    if (sign) await submit(id, rpc.assembleTransaction(tx, simulation).build());
+    report({ marketId, status: sign ? "snapshot-recorded" : "snapshot-eligible" });
   };
 
   const restore = async (
@@ -157,6 +277,10 @@ export async function runSettlementKeeper(options: KeeperOptions, cursor: bigint
         report({ marketId, status: sign ? "finalized" : "eligible" });
       } else {
         report({ marketId, status: "simulation-failed", detail: "missing simulation result" });
+      }
+      if (snapshot) {
+        const plan = await planSnapshot(marketId);
+        if (plan) await runSnapshot(plan);
       }
     } catch (error) {
       report({ marketId, status: "failed", detail: String(error) });
