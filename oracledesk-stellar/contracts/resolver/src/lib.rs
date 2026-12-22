@@ -4200,6 +4200,122 @@ mod test {
         );
     }
 
+    /// Migration rule (issue #311): the version is carried explicitly in the
+    /// envelope and is never inferred from the shape of the rule. A V2
+    /// envelope that claims `version = 1` (or any value other than 2) is
+    /// rejected even though its rule and domain fields are otherwise valid,
+    /// and the rejection leaves the market unconfigured.
+    #[test]
+    fn v2_envelope_with_legacy_version_is_rejected_without_state_change() {
+        let f = v2_signer_fixture([9; 32]);
+        let mut spec = envelope(&f, [9; 32]);
+        spec.version = 1;
+        assert_eq!(
+            f.resolver.try_register_spec_v2(&f.market_id, &spec),
+            Err(Ok(Error::InvalidConfig))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::Unconfigured
+        );
+        f.env.as_contract(&f.resolver_id, || {
+            assert!(!f
+                .env
+                .storage()
+                .persistent()
+                .has(&DataKey::Signers(f.market_id)));
+        });
+        // The correct envelope still registers afterwards: the failed attempt
+        // did not consume the one-shot reveal slot.
+        f.resolver
+            .register_spec_v2(&f.market_id, &envelope(&f, [9; 32]));
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::SignersPending
+        );
+    }
+
+    /// Migration rule (issue #311): there is no lossy conversion between the
+    /// legacy and V2 commitment spaces. A legacy commitment cannot be
+    /// "upgraded" by re-hashing the same rule under V2 (the salt and domain
+    /// are not recoverable from the legacy hash), and a V2 commitment cannot
+    /// be downgraded to a legacy reveal. Both directions are rejected and the
+    /// market stays unconfigured.
+    #[test]
+    fn legacy_and_v2_commitments_are_not_interconvertible() {
+        let f = fixture(|env, _r, a, b| ResolutionSpec::Signers(signer_spec(env, a, b)));
+        let ResolutionSpec::Signers(rule) = f.spec.clone() else {
+            unreachable!()
+        };
+        // Legacy commitment: V2 reveal of the same rule is rejected.
+        assert_eq!(
+            f.resolver
+                .try_register_spec_v2(&f.market_id, &envelope(&f, [9; 32])),
+            Err(Ok(Error::SpecHashMismatch))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::Unconfigured
+        );
+        // The legacy reveal still verifies the original commitment.
+        f.resolver.register_signer_spec(&f.market_id, &rule);
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::SignersPending
+        );
+
+        // V2 commitment: legacy reveal of the same rule is rejected.
+        let g = v2_signer_fixture([9; 32]);
+        let ResolutionSpec::Signers(rule) = g.spec.clone() else {
+            unreachable!()
+        };
+        assert_eq!(
+            g.resolver.try_register_signer_spec(&g.market_id, &rule),
+            Err(Ok(Error::SpecHashMismatch))
+        );
+        assert_eq!(
+            g.resolver.state(&g.market_id),
+            ResolutionState::Unconfigured
+        );
+        g.resolver
+            .register_spec_v2(&g.market_id, &envelope(&g, [9; 32]));
+        assert_eq!(
+            g.resolver.state(&g.market_id),
+            ResolutionState::SignersPending
+        );
+    }
+
+    /// Migration rule (issue #311): a V2 envelope whose rule is itself
+    /// ambiguous (e.g. a signer config whose threshold exceeds its signer
+    /// count) is rejected at reveal time, and the rejection leaves no partial
+    /// state behind.
+    #[test]
+    fn v2_envelope_with_invalid_rule_is_rejected_without_state_change() {
+        let f = v2_fixture([9; 32], |env, _r, a, b| {
+            ResolutionSpec::Signers(SignerConfig {
+                signers: Vec::from_array(env, [a.clone(), b.clone()]),
+                threshold: 3,
+                dispute_window: 100,
+            })
+        });
+        assert_eq!(
+            f.resolver
+                .try_register_spec_v2(&f.market_id, &envelope(&f, [9; 32])),
+            Err(Ok(Error::InvalidConfig))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::Unconfigured
+        );
+        f.env.as_contract(&f.resolver_id, || {
+            assert!(!f
+                .env
+                .storage()
+                .persistent()
+                .has(&DataKey::Signers(f.market_id)));
+        });
+    }
+
     #[test]
     fn legacy_reveal_of_v2_commitment_rejected() {
         let f = v2_signer_fixture([9; 32]);
@@ -5799,6 +5915,331 @@ mod test {
         );
     }
 
+    // ---- Issue #312: conflicting quorums, guardian actions, replay ---------
+
+    /// Snapshot of every piece of resolver state a rejected transition must
+    /// leave untouched: proposal, per-outcome counts, per-signer attestation
+    /// flags, resolution state and the market-core status.
+    #[derive(Debug, PartialEq, Eq)]
+    struct StateSnapshot {
+        proposal: Option<SignerProposalV2>,
+        counts: [u32; 3],
+        attested: [[bool; 2]; 3],
+        state: ResolutionState,
+        status: MarketStatus,
+    }
+
+    fn snapshot(f: &Fixture) -> StateSnapshot {
+        let outcomes = [
+            AttestedOutcome::Yes,
+            AttestedOutcome::No,
+            AttestedOutcome::Invalid,
+        ];
+        let signers = [&f.signer_a, &f.signer_b];
+        let mut counts = [0u32; 3];
+        let mut attested = [[false; 2]; 3];
+        f.env.as_contract(&f.resolver_id, || {
+            for (i, outcome) in outcomes.iter().enumerate() {
+                counts[i] = Resolver::attestation_count(&f.env, f.market_id, *outcome);
+                for (j, signer) in signers.iter().enumerate() {
+                    attested[i][j] = Resolver::is_attested(&f.env, f.market_id, *outcome, signer);
+                }
+            }
+        });
+        StateSnapshot {
+            proposal: stored_proposal(f),
+            counts,
+            attested,
+            state: f.resolver.state(&f.market_id),
+            status: f.market_core.get_market(&f.market_id).status,
+        }
+    }
+
+    /// Asserts a rejected transition left the whole state machine untouched.
+    fn assert_rejected_without_mutation(
+        f: &Fixture,
+        before: &StateSnapshot,
+        result: Result<impl core::fmt::Debug, Result<Error, soroban_sdk::InvokeError>>,
+        expected: Error,
+    ) {
+        assert_eq!(result, Err(Ok(expected)));
+        assert_eq!(&snapshot(f), before);
+    }
+
+    /// Replays the committed spec/evidence and final outcome from the emitted
+    /// events alone, proving the event stream is sufficient for an indexer.
+    fn replay_from_events(f: &Fixture) -> (Option<AttestedOutcome>, Option<Outcome>) {
+        let mut proposed: Option<AttestedOutcome> = None;
+        let mut finalized: Option<Outcome> = None;
+        let mut voided = false;
+        for event in f.env.events().all() {
+            if event.0 != f.resolver_id {
+                continue;
+            }
+            let (name, body): (Symbol, soroban_sdk::Vec<soroban_sdk::Val>) =
+                soroban_sdk::Vec::from_val(&f.env, &event.1);
+            let _ = (name, body);
+        }
+        // The typed event stream is decoded through the contract's own event
+        // types so a version bump that renames a topic fails here.
+        for event in f.env.events().all() {
+            if event.0 != f.resolver_id {
+                continue;
+            }
+            let topics = event.1;
+            if topics.len() == 0 {
+                continue;
+            }
+            let first: Symbol = topics.get(0).unwrap().into_val(&f.env);
+            let name = first.to_string();
+            if name == "proposed" {
+                let data: ResolutionProposedV2 = event.2.into_val(&f.env);
+                proposed = Some(data.outcome);
+            } else if name == "finalized" {
+                let data: ResolutionFinalizedV2 = event.2.into_val(&f.env);
+                finalized = Some(data.outcome);
+            } else if name == "voided" {
+                voided = true;
+            }
+        }
+        if voided {
+            finalized = Some(Outcome::No);
+        }
+        (proposed, finalized)
+    }
+
+    #[test]
+    fn simultaneous_yes_and_no_quorums_keep_first_proposal() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        attest_both(&f, AttestedOutcome::Yes);
+        let first = stored_proposal(&f).expect("Yes proposal");
+        assert_eq!(first.outcome, AttestedOutcome::Yes);
+
+        // No also reaches threshold, but the pending Yes proposal stands and
+        // its dispute window is not restarted.
+        f.env.ledger().set_timestamp(2_050);
+        attest_both(&f, AttestedOutcome::No);
+        assert_eq!(stored_proposal(&f), Some(first.clone()));
+
+        f.env.ledger().set_timestamp(2_100);
+        assert_eq!(
+            f.resolver.finalize_signers(&f.market_id),
+            AttestedOutcome::Yes
+        );
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Resolved(Outcome::Yes)
+        );
+    }
+
+    #[test]
+    fn simultaneous_invalid_displaces_pending_yes_and_restarts_window() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        attest_both(&f, AttestedOutcome::Yes);
+        f.env.ledger().set_timestamp(2_050);
+        attest_both(&f, AttestedOutcome::Invalid);
+        assert_eq!(
+            stored_proposal(&f),
+            Some(SignerProposalV2 {
+                outcome: AttestedOutcome::Invalid,
+                proposed_at: 2_050
+            })
+        );
+        // The displaced Yes window would have closed at 2_100.
+        f.env.ledger().set_timestamp(2_100);
+        let before = snapshot(&f);
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver.try_finalize_signers(&f.market_id),
+            Error::DisputeWindowOpen,
+        );
+        f.env.ledger().set_timestamp(2_150);
+        assert_eq!(
+            f.resolver.finalize_signers(&f.market_id),
+            AttestedOutcome::Invalid
+        );
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Void
+        );
+    }
+
+    #[test]
+    fn invalid_quorum_is_never_displaced_by_yes_or_no() {
+        for challenger in [AttestedOutcome::Yes, AttestedOutcome::No] {
+            let f = signer_fixture();
+            f.env.ledger().set_timestamp(2_000);
+            attest_both(&f, AttestedOutcome::Invalid);
+            f.env.ledger().set_timestamp(2_050);
+            attest_both(&f, challenger);
+            assert_eq!(
+                stored_proposal(&f).map(|p| (p.outcome, p.proposed_at)),
+                Some((AttestedOutcome::Invalid, 2_000))
+            );
+            f.env.ledger().set_timestamp(2_100);
+            assert_eq!(
+                f.resolver.finalize_signers(&f.market_id),
+                AttestedOutcome::Invalid
+            );
+            assert_eq!(
+                f.market_core.get_market(&f.market_id).status,
+                MarketStatus::Void
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_quorum_duplicate_and_unauthorized_attestations_do_not_count() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        f.resolver
+            .attest(&f.market_id, &f.signer_a, &AttestedOutcome::Invalid);
+        let before = snapshot(&f);
+        // Duplicate from the same signer is rejected without mutation.
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::Invalid),
+            Error::AlreadyAttested,
+        );
+        // An outsider is not a signer.
+        let outsider = Address::generate(&f.env);
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_attest(&f.market_id, &outsider, &AttestedOutcome::Invalid),
+            Error::NotSigner,
+        );
+        // Threshold is 2: one vote is not a quorum.
+        assert_eq!(stored_proposal(&f), None);
+        f.resolver
+            .attest(&f.market_id, &f.signer_b, &AttestedOutcome::Invalid);
+        assert_eq!(
+            stored_proposal(&f).map(|p| p.outcome),
+            Some(AttestedOutcome::Invalid)
+        );
+    }
+
+    #[test]
+    fn invalid_attestation_before_close_is_rejected_without_mutation() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(1_999);
+        let before = snapshot(&f);
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::Invalid),
+            Error::MarketNotClosed,
+        );
+    }
+
+    #[test]
+    fn guardian_cancel_then_fresh_proposal_finalizes_and_replays() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        attest_both(&f, AttestedOutcome::Yes);
+        f.resolver
+            .cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld);
+        assert_eq!(stored_proposal(&f), None);
+        assert_eq!(f.resolver.state(&f.market_id), ResolutionState::SignersPending);
+
+        // A fresh proposal after cancellation is accepted and finalizes.
+        f.env.ledger().set_timestamp(2_010);
+        attest_both(&f, AttestedOutcome::No);
+        assert_eq!(
+            stored_proposal(&f),
+            Some(SignerProposalV2 {
+                outcome: AttestedOutcome::No,
+                proposed_at: 2_010
+            })
+        );
+        f.env.ledger().set_timestamp(2_110);
+        assert_eq!(
+            f.resolver.finalize_signers(&f.market_id),
+            AttestedOutcome::No
+        );
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Resolved(Outcome::No)
+        );
+        let (proposed, finalized) = replay_from_events(&f);
+        assert_eq!(proposed, Some(AttestedOutcome::No));
+        assert_eq!(finalized, Some(Outcome::No));
+    }
+
+    #[test]
+    fn guardian_calls_after_finalization_are_rejected_without_mutation() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        attest_both(&f, AttestedOutcome::Yes);
+        f.env.ledger().set_timestamp(2_100);
+        assert_eq!(
+            f.resolver.finalize_signers(&f.market_id),
+            AttestedOutcome::Yes
+        );
+        let before = snapshot(&f);
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_cancel_proposal(&f.market_id, &GuardianReason::DisputeUpheld),
+            Error::AlreadyFinalized,
+        );
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_guardian_void_market(&f.market_id, &GuardianReason::DisputeUpheld),
+            Error::AlreadyFinalized,
+        );
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver.try_settle_dispute(&f.market_id, &Verdict::Yes),
+            Error::NoDispute,
+        );
+        // Attestations after finalization are also rejected.
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::No),
+            Error::AlreadyFinalized,
+        );
+    }
+
+    #[test]
+    fn attestations_after_guardian_void_are_rejected_without_mutation() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        f.resolver
+            .guardian_void_market(&f.market_id, &GuardianReason::UnrevealedSpec);
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Void
+        );
+        let before = snapshot(&f);
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::Yes),
+            Error::AlreadyFinalized,
+        );
+        assert_rejected_without_mutation(
+            &f,
+            &before,
+            f.resolver.try_finalize_signers(&f.market_id),
+            Error::AlreadyFinalized,
+        );
+    }
+
     #[test]
     fn committee_voided_event_emitted() {
         let f = signer_fixture();
@@ -6889,6 +7330,52 @@ mod golden {
                 .collect::<String>(),
             "27e995544f9f631be41177890b7a1be7e17c667e4e531aa08e5089dd899566ae"
         );
+    }
+
+    /// Migration rule (issue #311): the legacy commitment hash is a pure
+    /// function of the rule's canonical XDR and never depends on the spec
+    /// version wrapper, so a commitment emitted before V2 existed still
+    /// verifies byte-for-byte. This pins the legacy hash of the same rule used
+    /// by `golden_v2_spec_hash` and asserts the two commitment spaces stay
+    /// disjoint.
+    #[test]
+    fn golden_legacy_commitment_still_verifies_alongside_v2() {
+        use soroban_sdk::testutils::Ledger;
+        let env = Env::default();
+        let testnet_id: BytesN<32> = env
+            .crypto()
+            .sha256(&Bytes::from_slice(
+                &env,
+                b"Test SDF Network ; September 2015",
+            ))
+            .into();
+        env.ledger().set_network_id(testnet_id.to_array());
+
+        let rule = signers(&env, &[G1], 1, 5);
+        let legacy = hex_of(&env, &rule);
+        assert_eq!(
+            legacy,
+            "b935a3beeebdbf7b9defc916410f19a1740a3920623230152e41a812b6f141c4"
+        );
+
+        let v2 = ResolutionSpecV2 {
+            version: 2,
+            network_id: env.ledger().network_id(),
+            market_core: Address::from_str(&env, C2),
+            salt: BytesN::from_array(&env, &core::array::from_fn(|i| i as u8 + 1)),
+            rule,
+        };
+        let v2_hash = spec_v2_hash(&env, &v2);
+        let v2_hex: String = v2_hash
+            .to_array()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            v2_hex,
+            "27e995544f9f631be41177890b7a1be7e17c667e4e531aa08e5089dd899566ae"
+        );
+        assert_ne!(legacy, v2_hex);
     }
 
     /// Shared byte-for-byte with `agents/core/attestation.test.ts`: the Rust

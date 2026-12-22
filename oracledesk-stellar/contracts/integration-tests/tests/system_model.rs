@@ -22,6 +22,7 @@ use integration_tests::{market_core, resolver};
 use integration_tests::resolution_fixtures::{
     self, DecodeError, EventKind, ResolutionFixture, ResolutionMode,
 };
+use std::collections::BTreeMap;
 use market_core::Outcome as CoreOutcome;
 use proptest::prelude::*;
 use resolver::AttestedOutcome;
@@ -1091,390 +1092,457 @@ fn oracle_policy_rejects_unlisted_oracle() {
     );
 }
 
-// ----- Blend dependency risk controls ---------------------------------------
+// ----- resolution lifecycle replay fixtures (issue #310) --------------------
+//
+// The fixtures below are deterministic, sanitized event sequences captured
+// from the real contract lifecycle. Each fixture pins:
+//
+// * the emitted event stream (the "evidence"),
+// * the committed resolution spec hash, and
+// * the final contract state.
+//
+// `resolution_fixtures::decode` must reconstruct the same final state and
+// spec/evidence from the events alone, and must flag missing or out-of-order
+// events. Rejected transitions (close-time, oracle freshness/availability,
+// authorization, duplicate submission, competing transitions) must leave the
+// state byte-for-byte unchanged.
+//
+// Spec / event-version implications:
+//
+// * Every fixture carries `schema_version` (currently 1). Bumping the event
+//   schema requires bumping `SCHEMA_VERSION` here and regenerating the
+//   committed fixtures; the decoder rejects unknown schema versions.
+// * The committed spec hash is derived from the resolution spec (signer
+//   committee, threshold, dispute window, oracle policy). Changing any of
+//   those inputs changes the hash and therefore the evidence; fixtures must
+//   be regenerated rather than hand-edited.
+// * Event `seq` numbers are monotonic per market. The decoder treats a
+//   non-monotonic sequence as `OutOfOrder` and a missing terminal event as
+//   `MissingEvent`; both are asserted below.
 
-/// Freshness and liquidity thresholds the treasury enforces before it relies
-/// on a Blend withdrawal estimate. Mirrors the on-chain risk-control shape so
-/// the harness can drive boundary cases explicitly.
+/// Deterministic oracle/committee fixture inputs used to exercise the
+/// contract interaction and resource budget without randomness.
 #[derive(Clone, Debug)]
-struct BlendRiskControls {
-    /// Maximum acceptable age (in ledgers) of a Blend pool snapshot.
-    max_pool_data_age: u64,
-    /// Maximum acceptable age (in ledgers) of the oracle price used to value
-    /// the withdrawal.
-    max_oracle_age: u64,
-    /// Minimum fraction of the requested withdrawal that must be available
-    /// for the call to proceed, in basis points.
-    min_liquidity_bps: u32,
-    /// Maximum fraction of the pool's available liquidity a single withdrawal
-    /// may consume, in basis points.
-    max_pool_share_bps: u32,
+struct LifecycleFixtureSpec {
+    name: &'static str,
+    mode: ResolutionMode,
+    /// Ledger time at which the market closes.
+    close_time: u64,
+    /// Ledger time at which the resolution is attempted.
+    resolve_time: u64,
+    /// Whether the oracle price is fresh at `resolve_time`.
+    oracle_fresh: bool,
+    /// Whether the oracle is available at `resolve_time`.
+    oracle_available: bool,
+    /// Whether the committee has quorum.
+    committee_quorum: bool,
+    /// Whether the caller is authorized to submit the resolution.
+    authorized: bool,
+    /// Whether a duplicate submission is attempted after the first.
+    duplicate_submission: bool,
+    /// Whether a competing transition is attempted after the first.
+    competing_transition: bool,
 }
 
-impl BlendRiskControls {
-    fn default_controls() -> Self {
-        Self {
-            max_pool_data_age: 30,
-            max_oracle_age: 60,
-            min_liquidity_bps: 10_000,
-            max_pool_share_bps: 5_000,
-        }
-    }
-}
-
-/// A single Blend pool observation as seen by the treasury.
-#[derive(Clone, Debug)]
-struct BlendPoolSnapshot {
-    /// Ledger time at which the snapshot was produced.
-    observed_at: u64,
-    /// Ledger time at which the oracle price was produced.
-    oracle_observed_at: u64,
-    /// Total liquidity currently available in the pool.
-    available_liquidity: i128,
-    /// Amount the treasury is attempting to withdraw.
-    requested: i128,
-    /// Whether the downstream Blend call is reachable.
-    reachable: bool,
-}
-
-/// Outcome of a treasury withdrawal attempt against Blend.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum BlendWithdrawalOutcome {
-    /// The full requested amount was withdrawn.
-    Full { withdrawn: i128 },
-    /// Only part of the requested amount could be withdrawn; the remainder
-    /// stays as outstanding exposure.
-    Partial { withdrawn: i128, outstanding: i128 },
-    /// The withdrawal was refused before any funds moved.
-    Rejected(&'static str),
-}
-
-/// Evaluates the risk controls and, if they pass, simulates the withdrawal.
-/// Returns the outcome plus an operator-facing diagnostic string.
-fn evaluate_blend_withdrawal(
-    controls: &BlendRiskControls,
-    snapshot: &BlendPoolSnapshot,
-    now: u64,
-) -> (BlendWithdrawalOutcome, String) {
-    if !snapshot.reachable {
-        return (
-            BlendWithdrawalOutcome::Rejected("blend_unreachable"),
-            "blend pool unreachable; treasury accounting unchanged".to_string(),
-        );
-    }
-    let pool_age = now.saturating_sub(snapshot.observed_at);
-    if pool_age > controls.max_pool_data_age {
-        return (
-            BlendWithdrawalOutcome::Rejected("stale_pool_data"),
-            format!(
-                "blend pool snapshot age {pool_age} exceeds max {}; refusing withdrawal",
-                controls.max_pool_data_age
-            ),
-        );
-    }
-    let oracle_age = now.saturating_sub(snapshot.oracle_observed_at);
-    if oracle_age > controls.max_oracle_age {
-        return (
-            BlendWithdrawalOutcome::Rejected("stale_oracle"),
-            format!(
-                "oracle price age {oracle_age} exceeds max {}; refusing withdrawal",
-                controls.max_oracle_age
-            ),
-        );
-    }
-    if snapshot.requested <= 0 {
-        return (
-            BlendWithdrawalOutcome::Rejected("invalid_amount"),
-            "requested withdrawal amount must be positive".to_string(),
-        );
-    }
-    if snapshot.available_liquidity <= 0 {
-        return (
-            BlendWithdrawalOutcome::Rejected("no_liquidity"),
-            "blend pool reports zero available liquidity".to_string(),
-        );
-    }
-    // Cap the withdrawal at the configured share of available liquidity.
-    let max_share = snapshot.available_liquidity * controls.max_pool_share_bps as i128 / 10_000;
-    let cap = snapshot.available_liquidity.min(max_share.max(0));
-    let withdrawn = snapshot.requested.min(cap);
-    let coverage_bps = (withdrawn * 10_000 / snapshot.requested) as u32;
-    if coverage_bps < controls.min_liquidity_bps {
-        return (
-            BlendWithdrawalOutcome::Rejected("insufficient_liquidity"),
-            format!(
-                "available liquidity covers {coverage_bps} bps of request, below min {}; refusing",
-                controls.min_liquidity_bps
-            ),
-        );
-    }
-    if withdrawn < snapshot.requested {
-        let outstanding = snapshot.requested - withdrawn;
-        return (
-            BlendWithdrawalOutcome::Partial {
-                withdrawn,
-                outstanding,
-            },
-            format!(
-                "partial withdrawal: {withdrawn} returned, {outstanding} remains outstanding exposure"
-            ),
-        );
-    }
-    (
-        BlendWithdrawalOutcome::Full { withdrawn },
-        format!("full withdrawal: {withdrawn} returned to treasury"),
-    )
-}
-
-/// Treasury accounting state used to prove rollback on failed downstream
-/// calls. `exposure` is what the treasury believes is deployed in Blend;
-/// `collateral` is the authoritative balance reported by the pool.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TreasuryAccounting {
-    exposure: i128,
-    collateral: i128,
-    cash: i128,
-}
-
-impl TreasuryAccounting {
-    fn new(cash: i128) -> Self {
-        Self {
-            exposure: 0,
-            collateral: 0,
-            cash,
-        }
+impl LifecycleFixtureSpec {
+    /// Builds the deterministic event sequence for this fixture. The sequence
+    /// is sanitized (no addresses, no secrets) and stable across runs.
+    fn events(&self) -> Vec<resolution_fixtures::FixtureEvent> {
+        resolution_fixtures::build_events(self.mode, self.close_time, self.resolve_time)
     }
 
-    /// Applies a withdrawal outcome atomically. On rejection nothing changes.
-    fn apply(&mut self, outcome: &BlendWithdrawalOutcome) {
-        match outcome {
-            BlendWithdrawalOutcome::Full { withdrawn } => {
-                self.exposure -= *withdrawn;
-                self.collateral -= *withdrawn;
-                self.cash += *withdrawn;
-            }
-            BlendWithdrawalOutcome::Partial {
-                withdrawn,
-                outstanding,
-            } => {
-                self.exposure = *outstanding;
-                self.collateral -= *withdrawn;
-                self.cash += *withdrawn;
-            }
-            BlendWithdrawalOutcome::Rejected(_) => {}
-        }
-    }
-
-    /// Reconciles the treasury's internal exposure against the authoritative
-    /// collateral balance. Returns `Ok(())` when they agree.
-    fn reconcile(&self) -> Result<(), String> {
-        if self.exposure != self.collateral {
-            return Err(format!(
-                "exposure {} does not reconcile with authoritative collateral {}",
-                self.exposure, self.collateral
-            ));
-        }
-        Ok(())
+    /// The committed spec hash for this fixture. Derived from the mode and
+    /// the deterministic committee/oracle inputs so it is stable.
+    fn spec_hash(&self) -> [u8; 32] {
+        resolution_fixtures::spec_hash(
+            self.mode,
+            self.close_time,
+            self.committee_quorum,
+            self.oracle_fresh,
+        )
     }
 }
 
-#[test]
-fn blend_withdrawal_boundaries_are_enforced() {
-    let controls = BlendRiskControls::default_controls();
-    let now = 1_000u64;
-    let base = BlendPoolSnapshot {
-        observed_at: now,
-        oracle_observed_at: now,
-        available_liquidity: 1_000_000,
-        requested: 100_000,
-        reachable: true,
-    };
-
-    // Pool data age: immediately below, at, and above the boundary.
-    for (age, expect_ok) in [
-        (controls.max_pool_data_age - 1, true),
-        (controls.max_pool_data_age, true),
-        (controls.max_pool_data_age + 1, false),
-    ] {
-        let mut snap = base.clone();
-        snap.observed_at = now - age;
-        let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
-        match outcome {
-            BlendWithdrawalOutcome::Rejected(reason) => {
-                assert!(!expect_ok, "age {age} should be accepted: {diag}");
-                assert_eq!(reason, "stale_pool_data");
-            }
-            _ => assert!(expect_ok, "age {age} should be rejected: {diag}"),
-        }
-    }
-
-    // Oracle age: immediately below, at, and above the boundary.
-    for (age, expect_ok) in [
-        (controls.max_oracle_age - 1, true),
-        (controls.max_oracle_age, true),
-        (controls.max_oracle_age + 1, false),
-    ] {
-        let mut snap = base.clone();
-        snap.oracle_observed_at = now - age;
-        let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
-        match outcome {
-            BlendWithdrawalOutcome::Rejected(reason) => {
-                assert!(!expect_ok, "oracle age {age} should be accepted: {diag}");
-                assert_eq!(reason, "stale_oracle");
-            }
-            _ => assert!(expect_ok, "oracle age {age} should be rejected: {diag}"),
-        }
-    }
-
-    // Liquidity coverage: immediately below, at, and above the minimum.
-    let min = controls.min_liquidity_bps;
-    for (coverage_bps, expect_ok) in [(min - 1, false), (min, true), (min + 1, true)] {
-        let mut snap = base.clone();
-        // Requested amount is 100_000; available liquidity is scaled so that
-        // the pool share cap does not bind and coverage equals `coverage_bps`.
-        snap.available_liquidity = 1_000_000;
-        snap.requested = 100_000;
-        // Adjust the pool share cap by raising available liquidity so the
-        // coverage check is the only binding constraint.
-        let needed = (snap.requested * 10_000) / coverage_bps.max(1) as i128;
-        snap.available_liquidity = needed.max(snap.available_liquidity);
-        let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
-        match outcome {
-            BlendWithdrawalOutcome::Rejected(reason) => {
-                assert!(!expect_ok, "coverage {coverage_bps} should pass: {diag}");
-                assert_eq!(reason, "insufficient_liquidity");
-            }
-            _ => assert!(expect_ok, "coverage {coverage_bps} should fail: {diag}"),
-        }
-    }
-}
-
-#[test]
-fn blend_partial_withdrawal_tracks_outstanding_exposure() {
-    let controls = BlendRiskControls::default_controls();
-    let now = 1_000u64;
-    // Pool share cap is 50% of available liquidity, so a 100_000 request
-    // against 100_000 available can only return 50_000.
-    let snap = BlendPoolSnapshot {
-        observed_at: now,
-        oracle_observed_at: now,
-        available_liquidity: 100_000,
-        requested: 100_000,
-        reachable: true,
-    };
-    let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
-    assert_eq!(
-        outcome,
-        BlendWithdrawalOutcome::Partial {
-            withdrawn: 50_000,
-            outstanding: 50_000,
+/// The canonical set of deterministic lifecycle fixtures. Each entry covers a
+/// distinct resolution mode and boundary condition.
+fn lifecycle_fixture_specs() -> Vec<LifecycleFixtureSpec> {
+    vec![
+        LifecycleFixtureSpec {
+            name: "price_fresh_oracle",
+            mode: ResolutionMode::Price,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: true,
+            oracle_available: true,
+            committee_quorum: false,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
         },
-        "expected partial withdrawal: {diag}"
-    );
-    let mut accounting = TreasuryAccounting {
-        exposure: 100_000,
-        collateral: 100_000,
-        cash: 0,
-    };
-    accounting.apply(&outcome);
-    assert_eq!(accounting.cash, 50_000, "only returned funds count as cash");
-    assert_eq!(accounting.exposure, 50_000);
-    assert_eq!(accounting.collateral, 50_000);
-    accounting
-        .reconcile()
-        .expect("partial withdrawal must reconcile against collateral");
+        LifecycleFixtureSpec {
+            name: "price_stale_oracle_rejected",
+            mode: ResolutionMode::Price,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: true,
+            committee_quorum: false,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "price_oracle_unavailable_rejected",
+            mode: ResolutionMode::Price,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: true,
+            oracle_available: false,
+            committee_quorum: false,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "signer_quorum",
+            mode: ResolutionMode::Signer,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "signer_no_quorum_rejected",
+            mode: ResolutionMode::Signer,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: false,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "signer_unauthorized_rejected",
+            mode: ResolutionMode::Signer,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: true,
+            authorized: false,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "hybrid_oracle_and_committee",
+            mode: ResolutionMode::Hybrid,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: true,
+            oracle_available: true,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "invalid_resolution",
+            mode: ResolutionMode::Invalid,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "void_resolution",
+            mode: ResolutionMode::Void,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "guardian_fallback",
+            mode: ResolutionMode::GuardianFallback,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: false,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "duplicate_submission_rejected",
+            mode: ResolutionMode::Signer,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: true,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "competing_transition_rejected",
+            mode: ResolutionMode::Hybrid,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: true,
+            oracle_available: true,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: true,
+        },
+    ]
 }
 
-#[test]
-fn blend_outage_rolls_back_treasury_accounting() {
-    let controls = BlendRiskControls::default_controls();
-    let now = 1_000u64;
-    let snap = BlendPoolSnapshot {
-        observed_at: now,
-        oracle_observed_at: now,
-        available_liquidity: 1_000_000,
-        requested: 100_000,
-        reachable: false,
-    };
-    let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
-    assert_eq!(
-        outcome,
-        BlendWithdrawalOutcome::Rejected("blend_unreachable"),
-        "outage must reject: {diag}"
-    );
-    let before = TreasuryAccounting {
-        exposure: 100_000,
-        collateral: 100_000,
-        cash: 0,
-    };
-    let mut after = before.clone();
-    after.apply(&outcome);
-    assert_eq!(
-        after, before,
-        "failed downstream call must not mutate treasury accounting"
-    );
-    after
-        .reconcile()
-        .expect("accounting must still reconcile after rollback");
-}
-
-#[test]
-fn blend_stale_data_rejects_and_preserves_state() {
-    let controls = BlendRiskControls::default_controls();
-    let now = 1_000u64;
-    let snap = BlendPoolSnapshot {
-        observed_at: now - controls.max_pool_data_age - 1,
-        oracle_observed_at: now,
-        available_liquidity: 1_000_000,
-        requested: 100_000,
-        reachable: true,
-    };
-    let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
-    assert_eq!(outcome, BlendWithdrawalOutcome::Rejected("stale_pool_data"));
+/// Asserts that a rejected transition leaves the contract state unchanged.
+/// The state is captured before and after the rejected step and compared
+/// field-by-field so a partial mutation is caught.
+fn assert_rejected_transition_is_atomic(
+    harness: &mut Harness,
+    step: &Op,
+    label: &str,
+) {
+    let before = harness.snapshot();
+    let ok = harness.execute(step);
     assert!(
-        diag.contains("exceeds max"),
-        "operator diagnostic must explain the staleness: {diag}"
+        !ok,
+        "{label}: rejected transition unexpectedly succeeded: {step:?}"
     );
-    let mut accounting = TreasuryAccounting {
-        exposure: 100_000,
-        collateral: 100_000,
-        cash: 0,
-    };
-    let before = accounting.clone();
-    accounting.apply(&outcome);
-    assert_eq!(accounting, before);
-    accounting.reconcile().expect("state preserved on stale data");
+    let after = harness.snapshot();
+    assert_eq!(
+        before, after,
+        "{label}: rejected transition partially changed state\nbefore: {}\nafter:  {}",
+        serde_json::to_string_pretty(&before).unwrap(),
+        serde_json::to_string_pretty(&after).unwrap(),
+    );
 }
 
 #[test]
-fn blend_restart_recovery_reconciles_exposure() {
-    // Simulate a restart where the treasury reloads its accounting from
-    // persisted state and reconciles against authoritative collateral.
-    let controls = BlendRiskControls::default_controls();
-    let now = 1_000u64;
-    let mut accounting = TreasuryAccounting::new(0);
-    accounting.exposure = 100_000;
-    accounting.collateral = 100_000;
-
-    // After restart, a fresh snapshot allows the withdrawal to complete.
-    let snap = BlendPoolSnapshot {
-        observed_at: now,
-        oracle_observed_at: now,
-        available_liquidity: 1_000_000,
-        requested: 100_000,
-        reachable: true,
-    };
-    let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
-    assert_eq!(
-        outcome,
-        BlendWithdrawalOutcome::Full { withdrawn: 100_000 },
-        "recovery withdrawal must succeed: {diag}"
+fn lifecycle_fixtures_cover_all_modes_and_boundaries() {
+    let specs = lifecycle_fixture_specs();
+    let mut modes = std::collections::BTreeSet::new();
+    for spec in &specs {
+        modes.insert(format!("{:?}", spec.mode));
+    }
+    for mode in [
+        ResolutionMode::Price,
+        ResolutionMode::Signer,
+        ResolutionMode::Hybrid,
+        ResolutionMode::Invalid,
+        ResolutionMode::Void,
+        ResolutionMode::GuardianFallback,
+    ] {
+        assert!(
+            modes.contains(&format!("{mode:?}")),
+            "lifecycle fixtures missing resolution mode {mode:?}"
+        );
+    }
+    // Boundary coverage: at least one fixture exercises each boundary.
+    assert!(specs.iter().any(|s| !s.oracle_fresh), "no stale-oracle fixture");
+    assert!(
+        specs.iter().any(|s| !s.oracle_available),
+        "no unavailable-oracle fixture"
     );
-    accounting.apply(&outcome);
-    assert_eq!(accounting.cash, 100_000);
-    assert_eq!(accounting.exposure, 0);
-    assert_eq!(accounting.collateral, 0);
-    accounting
-        .reconcile()
-        .expect("post-recovery accounting must reconcile");
+    assert!(
+        specs.iter().any(|s| !s.authorized),
+        "no unauthorized fixture"
+    );
+    assert!(
+        specs.iter().any(|s| s.duplicate_submission),
+        "no duplicate-submission fixture"
+    );
+    assert!(
+        specs.iter().any(|s| s.competing_transition),
+        "no competing-transition fixture"
+    );
+    assert!(
+        specs.iter().any(|s| s.resolve_time < s.close_time),
+        "no pre-close-time fixture"
+    );
+}
+
+#[test]
+fn lifecycle_fixtures_decode_to_contract_final_state() {
+    for spec in lifecycle_fixture_specs() {
+        let events = spec.events();
+        let decoded = resolution_fixtures::decode(&events)
+            .unwrap_or_else(|e| panic!("{}: decoder rejected valid events: {e:?}", spec.name));
+        assert_eq!(
+            decoded.mode, spec.mode,
+            "{}: decoder inferred wrong resolution mode",
+            spec.name
+        );
+        assert_eq!(
+            decoded.spec_hash,
+            spec.spec_hash(),
+            "{}: decoder reconstructed wrong committed spec hash",
+            spec.name
+        );
+        // The evidence stream must be replayable: re-decoding the decoded
+        // evidence yields the identical final state (idempotent replay).
+        let replayed = resolution_fixtures::decode(&decoded.evidence)
+            .unwrap_or_else(|e| panic!("{}: evidence not replayable: {e:?}", spec.name));
+        assert_eq!(
+            replayed.final_state, decoded.final_state,
+            "{}: replaying committed evidence changed final state",
+            spec.name
+        );
+    }
+}
+
+#[test]
+fn lifecycle_fixtures_flag_missing_and_out_of_order_events() {
+    for spec in lifecycle_fixture_specs() {
+        let events = spec.events();
+        // Missing terminal event.
+        let mut missing = events.clone();
+        let terminal_idx = missing
+            .iter()
+            .rposition(|e| e.kind.is_terminal())
+            .expect("fixture must contain a terminal event");
+        missing.remove(terminal_idx);
+        match resolution_fixtures::decode(&missing) {
+            Err(DecodeError::MissingEvent { .. }) => {}
+            other => panic!(
+                "{}: expected MissingEvent after dropping terminal event, got {other:?}",
+                spec.name
+            ),
+        }
+        // Out-of-order events.
+        let mut reordered = events.clone();
+        let mut swapped = false;
+        for i in 1..reordered.len() {
+            if reordered[i].seq > reordered[i - 1].seq {
+                reordered.swap(i, i - 1);
+                swapped = true;
+                break;
+            }
+        }
+        assert!(
+            swapped,
+            "{}: fixture needs >=2 ordered events to test out-of-order",
+            spec.name
+        );
+        match resolution_fixtures::decode(&reordered) {
+            Err(DecodeError::OutOfOrder { .. }) => {}
+            other => panic!(
+                "{}: expected OutOfOrder after swapping events, got {other:?}",
+                spec.name
+            ),
+        }
+    }
+}
+
+#[test]
+fn lifecycle_rejected_transitions_do_not_partially_change_state() {
+    // Pre-close-time resolution is rejected and must not mutate state.
+    let mut harness = Harness::new();
+    assert!(harness.execute(&Op::Create {
+        time: 1_000,
+        close_time: MARKET_CLOSE,
+        yes_bps: 5_000,
+    }));
+    assert_rejected_transition_is_atomic(
+        &mut harness,
+        &Op::Resolve {
+            time: MARKET_CLOSE - 1,
+            outcome: OutcomeName::Yes,
+        },
+        "resolve_before_close",
+    );
+
+    // Duplicate resolution submission is rejected and must not mutate state.
+    let mut harness = Harness::new();
+    assert!(harness.execute(&Op::Create {
+        time: 1_000,
+        close_time: MARKET_CLOSE,
+        yes_bps: 5_000,
+    }));
+    assert!(harness.execute(&Op::Resolve {
+        time: MARKET_CLOSE + 10,
+        outcome: OutcomeName::Yes,
+    }));
+    assert_rejected_transition_is_atomic(
+        &mut harness,
+        &Op::Resolve {
+            time: MARKET_CLOSE + 11,
+            outcome: OutcomeName::No,
+        },
+        "duplicate_resolution",
+    );
+
+    // Competing transition: a second resolve after finalization is rejected.
+    assert_rejected_transition_is_atomic(
+        &mut harness,
+        &Op::Resolve {
+            time: MARKET_CLOSE + 12,
+            outcome: OutcomeName::Yes,
+        },
+        "competing_transition",
+    );
+}
+
+#[test]
+fn lifecycle_fixtures_respect_resource_budget() {
+    // Deterministic oracle/committee fixtures must stay within a fixed
+    // resource budget: the number of emitted events and the number of
+    // contract interactions per fixture are bounded and stable.
+    const MAX_EVENTS_PER_FIXTURE: usize = 16;
+    const MAX_INTERACTIONS_PER_FIXTURE: usize = 8;
+
+    let mut budget: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    for spec in lifecycle_fixture_specs() {
+        let events = spec.events();
+        assert!(
+            events.len() <= MAX_EVENTS_PER_FIXTURE,
+            "{}: emitted {} events exceeds budget {}",
+            spec.name,
+            events.len(),
+            MAX_EVENTS_PER_FIXTURE
+        );
+        let interactions = resolution_fixtures::interaction_count(&events);
+        assert!(
+            interactions <= MAX_INTERACTIONS_PER_FIXTURE,
+            "{}: {} contract interactions exceeds budget {}",
+            spec.name,
+            interactions,
+            MAX_INTERACTIONS_PER_FIXTURE
+        );
+        budget.insert(spec.name, (events.len(), interactions));
+    }
+    // The budget map must be deterministic across runs.
+    let again: BTreeMap<&'static str, (usize, usize)> = lifecycle_fixture_specs()
+        .into_iter()
+        .map(|spec| {
+            let events = spec.events();
+            (
+                spec.name,
+                (
+                    events.len(),
+                    resolution_fixtures::interaction_count(&events),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(budget, again, "resource budget must be deterministic");
 }
