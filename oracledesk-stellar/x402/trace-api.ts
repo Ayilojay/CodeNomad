@@ -79,6 +79,95 @@ export interface TracePaymentNetwork {
   facilitatorUrl: string;
   facilitatorApiKey?: string;
 }
+/**
+ * Freshness label attached to every dashboard value. `unavailable` is never
+ * collapsed into `0`: a missing upstream read yields `value: null`.
+ */
+export type DashboardFreshness = "on-chain" | "estimated" | "stale" | "unavailable";
+
+export interface DashboardValue {
+  /** `null` whenever freshness is `unavailable`. */
+  value: string | null;
+  freshness: DashboardFreshness;
+  /** Ledger sequence the value was read at, when known. */
+  asOfLedgerSequence?: number;
+  /** ISO timestamp of the underlying observation, when known. */
+  observedAt?: string;
+}
+
+export interface DashboardMarketRow {
+  marketId: string;
+  network: string;
+  deployment: string;
+  /** Collateral locked in the market, read from the treasury view. */
+  exposure: DashboardValue;
+  /** Daily usage against the market's cap. */
+  dailyUsage: DashboardValue;
+  /** Realized PnL accumulated for the market. */
+  realizedPnl: DashboardValue;
+  /** Idle capital not currently deployed. */
+  idleCapital: DashboardValue;
+  /** Yield-bearing capital, when the deployment reports it. */
+  yieldCapital: DashboardValue;
+  /** Market price used to value the row, when available. */
+  price: DashboardValue;
+}
+
+export interface DashboardPage {
+  items: DashboardMarketRow[];
+  /** Opaque cursor for the next page; absent on the last page. */
+  next?: string;
+  /** Ledger sequence the whole page was reconciled against. */
+  asOfLedgerSequence: number | null;
+  /** Networks/deployments this response is scoped to. */
+  scope: { network: string; deployment: string };
+}
+
+export interface DashboardQuery {
+  network: string;
+  deployment: string;
+  /** Filter by market id prefix; stable and case-sensitive. */
+  marketIdPrefix?: string;
+  /** Opaque cursor returned by a previous page. */
+  cursor?: string;
+  limit?: number;
+}
+
+/**
+ * Read-only treasury view. Implementations must return `null` (not `0`) for
+ * values they cannot read, so the dashboard can label them `unavailable`.
+ */
+export interface TreasuryDashboardSource {
+  /** Ledger sequence the treasury view is consistent with. */
+  ledgerSequence(network: string): Promise<number>;
+  /** Ordered, stable listing of market ids for a deployment. */
+  listMarkets(args: {
+    network: string;
+    deployment: string;
+    after?: string;
+    limit: number;
+  }): Promise<{ marketIds: string[]; hasMore: boolean }>;
+  /** Raw treasury view for a single market; fields may be null. */
+  marketView(args: {
+    network: string;
+    deployment: string;
+    marketId: string;
+  }): Promise<{
+    exposure: string | null;
+    dailyUsage: string | null;
+    realizedPnl: string | null;
+    idleCapital: string | null;
+    yieldCapital: string | null;
+    observedAt?: string;
+  } | null>;
+  /** Market price for valuation; null when no price is available. */
+  marketPrice(args: {
+    network: string;
+    deployment: string;
+    marketId: string;
+  }): Promise<{ price: string | null; observedAt?: string } | null>;
+}
+
 export interface TraceApiOptions {
   repository: TraceRepository;
   /** Present only when the deployment has a reasoning-registry configured. */
@@ -94,6 +183,10 @@ export interface TraceApiOptions {
   ledger?: PaymentLedger;
   adminToken?: string;
   ledgerSequence?: (network: string) => Promise<number>;
+  /** Optional read-only treasury dashboard source. */
+  dashboard?: TreasuryDashboardSource;
+  /** Maximum age (ms) before a treasury observation is labelled `stale`. */
+  dashboardStaleAfterMs?: number;
 }
 export class MapTraceRepository implements TraceRepository {
   constructor(private readonly records: ReadonlyMap<string, TraceRecord>) {}
@@ -588,6 +681,173 @@ export function createTraceApi(options: TraceApiOptions): Express {
           ...(paymentId ? { paymentId } : {}),
         });
     }
+  });
+  const dashboardStaleAfterMs = options.dashboardStaleAfterMs ?? 60_000;
+  const dashboardLimitDefault = 50;
+  const dashboardLimitMax = 200;
+  function encodeCursor(marketId: string): string {
+    return Buffer.from(JSON.stringify({ after: marketId }), "utf8").toString(
+      "base64url",
+    );
+  }
+  function decodeCursor(cursor: string): string | undefined {
+    try {
+      const parsed = JSON.parse(
+        Buffer.from(cursor, "base64url").toString("utf8"),
+      ) as { after?: unknown };
+      return typeof parsed.after === "string" && parsed.after.length > 0
+        ? parsed.after
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  function labelValue(
+    raw: string | null | undefined,
+    observedAt: string | undefined,
+    asOfLedgerSequence: number | null,
+    now: number,
+    source: "on-chain" | "estimated",
+  ): DashboardValue {
+    if (raw === null || raw === undefined)
+      return { value: null, freshness: "unavailable" };
+    const observedMs = observedAt ? Date.parse(observedAt) : NaN;
+    const stale =
+      !Number.isFinite(observedMs) || now - observedMs > dashboardStaleAfterMs;
+    return {
+      value: raw,
+      freshness: stale ? "stale" : source,
+      ...(asOfLedgerSequence !== null ? { asOfLedgerSequence } : {}),
+      ...(observedAt ? { observedAt } : {}),
+    };
+  }
+  app.get("/dashboard/exposure", async (req, res) => {
+    const source = options.dashboard;
+    if (!source) {
+      res.status(503).json({ error: "Dashboard source unavailable" });
+      return;
+    }
+    const network = typeof req.query.network === "string" ? req.query.network : "";
+    const deployment =
+      typeof req.query.deployment === "string" ? req.query.deployment : "";
+    if (!network || !deployment) {
+      res
+        .status(400)
+        .json({ error: "network and deployment query parameters are required" });
+      return;
+    }
+    const marketIdPrefix =
+      typeof req.query.marketIdPrefix === "string"
+        ? req.query.marketIdPrefix
+        : undefined;
+    let after: string | undefined;
+    if (typeof req.query.cursor === "string" && req.query.cursor.length > 0) {
+      after = decodeCursor(req.query.cursor);
+      if (after === undefined) {
+        res.status(400).json({ error: "Invalid cursor" });
+        return;
+      }
+    }
+    let limit = dashboardLimitDefault;
+    if (req.query.limit !== undefined) {
+      const parsed = Number(req.query.limit);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        res.status(400).json({ error: "limit must be a positive integer" });
+        return;
+      }
+      limit = Math.min(parsed, dashboardLimitMax);
+    }
+    let asOfLedgerSequence: number | null = null;
+    try {
+      asOfLedgerSequence = await source.ledgerSequence(network);
+    } catch {
+      asOfLedgerSequence = null;
+    }
+    let listing: { marketIds: string[]; hasMore: boolean };
+    try {
+      listing = await source.listMarkets({
+        network,
+        deployment,
+        after,
+        limit,
+      });
+    } catch {
+      res.status(503).json({ error: "Treasury view unavailable" });
+      return;
+    }
+    const marketIds = marketIdPrefix
+      ? listing.marketIds.filter((id) => id.startsWith(marketIdPrefix))
+      : listing.marketIds;
+    const now = Date.now();
+    const items = await Promise.all(
+      marketIds.map(async (marketId): Promise<DashboardMarketRow> => {
+        const [view, price] = await Promise.all([
+          source
+            .marketView({ network, deployment, marketId })
+            .catch(() => null),
+          source
+            .marketPrice({ network, deployment, marketId })
+            .catch(() => null),
+        ]);
+        const observedAt = view?.observedAt;
+        return {
+          marketId,
+          network,
+          deployment,
+          exposure: labelValue(
+            view?.exposure,
+            observedAt,
+            asOfLedgerSequence,
+            now,
+            "on-chain",
+          ),
+          dailyUsage: labelValue(
+            view?.dailyUsage,
+            observedAt,
+            asOfLedgerSequence,
+            now,
+            "on-chain",
+          ),
+          realizedPnl: labelValue(
+            view?.realizedPnl,
+            observedAt,
+            asOfLedgerSequence,
+            now,
+            "on-chain",
+          ),
+          idleCapital: labelValue(
+            view?.idleCapital,
+            observedAt,
+            asOfLedgerSequence,
+            now,
+            "on-chain",
+          ),
+          yieldCapital: labelValue(
+            view?.yieldCapital,
+            observedAt,
+            asOfLedgerSequence,
+            now,
+            "on-chain",
+          ),
+          price: labelValue(
+            price?.price,
+            price?.observedAt,
+            asOfLedgerSequence,
+            now,
+            "estimated",
+          ),
+        };
+      }),
+    );
+    const page: DashboardPage = {
+      items,
+      ...(listing.hasMore && marketIds.length > 0
+        ? { next: encodeCursor(marketIds[marketIds.length - 1]) }
+        : {}),
+      asOfLedgerSequence,
+      scope: { network, deployment },
+    };
+    res.set("Cache-Control", "no-store").json(page);
   });
   app.get("/admin/payments/:paymentId", async (req, res) => {
     const actual = Buffer.from(req.get("authorization") ?? "");

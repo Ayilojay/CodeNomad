@@ -344,8 +344,14 @@ export async function recoverTraceContent(
   return resolveVerifiedTraceContent(verifier, { cid: entry.cid, traceHash: entry.traceHash }, signal);
 }
 
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+export interface TraceContentCache {
+  get(cid: string): Uint8Array | undefined;
+  set(cid: string, bytes: Uint8Array): void;
+}
+
+export interface TraceRetrievalResult extends TraceContentResult {
+  /** Per-gateway probe outcomes observed during retrieval. */
+  probes: GatewayProbeResult[];
 }
 
 /**

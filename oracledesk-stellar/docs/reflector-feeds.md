@@ -117,15 +117,51 @@ Feed addresses and cadences can change (contract upgrades, new deployments, depr
 
 ---
 
-## 6. Compatibility & behavior notes
+## 6. Historical oracle snapshots (operator guidance)
+
+Price-mode resolution can outlive a Reflector feed's bounded history: a market may close at `T_close` while the resolution dispute window extends past the point where the feed still retains the price at `T_close`. To keep such markets resolvable, a **historical snapshot service** samples the committed feed *before* retention expires, stores the contract snapshot, and records missed or stale feeds for operator action.
+
+### 6.1 Retention windows and snapshot deadlines
+
+- **Retention window (`R`).** The number of seconds a feed keeps historical price entries queryable. Read it from the feed's on-chain metadata (see §4.1 step 2) or from Reflector's published documentation; record it in the Provenance column when it is known. If unknown, assume the most conservative (shortest) value Reflector documents for that network.
+- **Snapshot deadline.** For a market closing at `T_close`, the snapshot for `T_close` must be committed no later than `T_close + R - SAFETY_MARGIN`, where `SAFETY_MARGIN` absorbs RPC lag, ledger close jitter and transaction inclusion delay. A default `SAFETY_MARGIN` of `max(60s, cadence)` is recommended; operators may raise it but should document the deviation.
+- **Sampling cadence.** The service should sample at least once per `cadence` while any open market's `T_close` falls inside the retention window, and must sample at least once inside `[T_close, T_close + SAFETY_MARGIN]` so the committed price is the one the feed reported at close.
+- **Snapshot content.** A snapshot records the feed address, asset, the sampled price and decimals, the feed's own update timestamp, the ledger/time of the sampling transaction, and the market/close time it is bound to. The snapshot is the evidence resolution replays; it is not a substitute for the feed's `max_staleness` bound at sample time.
+
+### 6.2 Interaction with feed configuration
+
+- **Feed address and `max_staleness` still come from operator configuration.** The snapshot service reads the same price-mode configuration the contract uses (feed address + staleness bound). It never hardcodes addresses and never overrides the configured bound.
+- **Staleness is evaluated at sample time.** A sample whose feed update timestamp is older than the configured `max_staleness` relative to the sample time is recorded as **stale** and is *not* stored as a usable snapshot.
+- **Changing a feed address invalidates pending snapshots.** If an operator rotates a feed address (see §4.2), snapshots already committed for the old address remain valid evidence for the markets they were bound to, but no new snapshots are taken against the old address. Re-run the service against the new address for markets that have not yet reached their snapshot deadline.
+- **No contract changes implied.** Snapshot storage and replay use the existing price-mode resolution interface; this section documents operational behavior only.
+
+### 6.3 Missed or stale feeds — operator actions
+
+The service emits an event for every market it could not snapshot, and records the reason. Operators must treat these as actionable:
+
+| Condition | Meaning | Operator action |
+| --- | --- | --- |
+| **Missed deadline** | `T_close + R - SAFETY_MARGIN` passed with no committed snapshot. | Check service liveness and RPC health; if the feed still retains `T_close`, take a manual snapshot immediately and record it. If retention has expired, the market cannot be price-resolved from the feed — escalate per the resolution runbook. |
+| **Stale feed** | Feed's last update at sample time exceeded the configured `max_staleness`. | Confirm with Reflector whether the feed is halted or the cadence changed; re-verify the catalog entry (§4.1). Do not lower `max_staleness` to force a snapshot through. |
+| **Feed unavailable** | RPC or feed contract returned an error / no data. | Retry with backoff; if the outage outlasts the safety margin, follow the missed-deadline path. |
+| **Duplicate submission** | A snapshot for the same market and close time already exists. | No action; the service treats this as idempotent and does not overwrite committed evidence. |
+
+- **Restartability.** The service is safe to restart at any time: it re-derives pending markets from on-chain state, skips markets that already have a committed snapshot, and resumes sampling. A restart must never produce a second, conflicting snapshot for the same market and close time.
+- **Replayability.** Every committed snapshot and every missed/stale record is emitted as an event carrying the market id, close time, feed address, sampled price/decimals, feed update timestamp, and outcome. Resolution outcomes must remain replayable from these events alone.
+
+---
+
+## 7. Compatibility & behavior notes
 
 - **No contract changes implied.** This catalog is documentation only. Contracts continue to accept operator-supplied feed addresses and `max_staleness` bounds; nothing here is compiled into or enforced by deployed bytecode.
 - **Deployed-interface guarantee unchanged.** The price-mode resolution interface (feed address + staleness bound inputs) is unchanged by this document. Existing deployments remain compatible.
 - **Intentional behavior:** none. This change adds documentation and a verification/refresh process; it does not alter runtime behavior. Any future change to the `STALENESS_MULTIPLIER` default or to how operators are expected to source addresses will be documented here and in the changelog.
+- **Event-version implications:** the snapshot service's events (committed snapshot, missed deadline, stale feed, feed unavailable) are additive. Consumers that ignore unknown event types remain compatible; consumers that replay resolution must handle the snapshot event type described in §6.1.
 
 ---
 
-## 7. Validation
+## 8. Validation
 
 - **Documentation review:** a maintainer confirms the procedure in §4 is followable and that every catalog row carries a resolvable Provenance link.
 - **Testnet read-only feed query:** when a verified testnet feed is available, perform the read-only metadata query in §4.1 step 2 against it, confirm the returned asset matches the catalog row, and record the `Verified at` timestamp. This is the reproducible verification used in lieu of an automated test (the catalog is data/documentation, not executable code).
+- **Snapshot service tests:** deterministic fixtures cover scheduling (snapshot taken before the deadline), stale data (feed older than `max_staleness` is recorded, not stored), and retry after an RPC interruption (restart resumes without duplicating a committed snapshot).

@@ -20,6 +20,62 @@
     "write_bytes": 0.01,
     "events_bytes": 0.0
   },
+  "cross_contract_limits": {
+    "router.route_treasury_resolver.representative": {
+      "cpu_insns": 3248210,
+      "mem_bytes": 2467135,
+      "read_entries": 24,
+      "write_entries": 11,
+      "read_bytes": 186,
+      "write_bytes": 4161,
+      "events_bytes": 1860
+    },
+    "router.route_treasury_resolver.max_size": {
+      "cpu_insns": 4209912,
+      "mem_bytes": 2737998,
+      "read_entries": 29,
+      "write_entries": 13,
+      "read_bytes": 279,
+      "write_bytes": 6246,
+      "events_bytes": 2480
+    },
+    "treasury.deposit_resolver_settle.representative": {
+      "cpu_insns": 2189234,
+      "mem_bytes": 2027201,
+      "read_entries": 18,
+      "write_entries": 8,
+      "read_bytes": 93,
+      "write_bytes": 2990,
+      "events_bytes": 1240
+    },
+    "treasury.deposit_resolver_settle.max_size": {
+      "cpu_insns": 2929379,
+      "mem_bytes": 2254898,
+      "read_entries": 22,
+      "write_entries": 10,
+      "read_bytes": 186,
+      "write_bytes": 4573,
+      "events_bytes": 1720
+    },
+    "resolver.authorize_treasury_release.representative": {
+      "cpu_insns": 1913948,
+      "mem_bytes": 1797587,
+      "read_entries": 15,
+      "write_entries": 7,
+      "read_bytes": 93,
+      "write_bytes": 2408,
+      "events_bytes": 1080
+    },
+    "resolver.authorize_treasury_release.max_size": {
+      "cpu_insns": 2548282,
+      "mem_bytes": 1984794,
+      "read_entries": 19,
+      "write_entries": 9,
+      "read_bytes": 186,
+      "write_bytes": 3749,
+      "events_bytes": 1520
+    }
+  },
   "scenarios": {
     "market_core.buy.existing_position": {
       "cpu_insns": 1236706,

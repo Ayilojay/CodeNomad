@@ -62,6 +62,27 @@ export interface RawXdr {
   value: string;
 }
 
+/**
+ * Stable identity for a persisted raw event (#383).
+ *
+ * Keyed by network, ledger, transaction and event identity so the same event
+ * delivered twice (or replayed after a restart) maps to one row and upserts
+ * idempotently. `network` isolates testnet/mainnet and `contractId` isolates
+ * deployments of the same contract name.
+ */
+export interface EventIdentity {
+  network: string;
+  ledger: number;
+  txHash: string;
+  eventId: string;
+  contractId: string;
+}
+
+/** Deterministic, collision-resistant key for an event identity. */
+export function eventKey(identity: EventIdentity): string {
+  return [identity.network, identity.ledger, identity.txHash, identity.eventId, identity.contractId].join(":");
+}
+
 export type OracleDeskEvent = EventMeta &
   (
     | {
@@ -82,6 +103,25 @@ export type OracleDeskEvent = EventMeta &
     | { kind: "ResolutionProposed"; marketId: bigint; outcome: AttestedOutcome; proposedAt: bigint }
     | { kind: "ResolutionFinalized"; marketId: bigint; outcome: AttestedOutcome; finalizedAt: bigint }
     | { kind: "PriceResolution"; marketId: bigint; price: bigint; priceTimestamp: bigint; outcome: Side; fromSnapshot: boolean }
+    /**
+     * A committed historical oracle snapshot (#309). Carries the committed
+     * spec/evidence and the attested outcome so resolution stays replayable
+     * from emitted events alone.
+     */
+    | {
+        kind: "OracleSnapshotCommitted";
+        marketId: bigint;
+        feed: string;
+        price: bigint;
+        priceTimestamp: bigint;
+        /** Ledger close time (unix seconds) at which the snapshot was taken. */
+        sampledAt: bigint;
+        /** Digest of the committed spec/evidence; stable across replays. */
+        specHash: string;
+        /** Evidence reference (e.g. CID) for the committed snapshot. */
+        evidence: string;
+        outcome: AttestedOutcome;
+      }
     | { kind: "TracePublished"; traceId: bigint; marketId: bigint; agent: string; action: string; traceHash: string; ipfsCid: string }
     /**
      * Not a typed variant: `name` is the spec event name when it decoded.
@@ -284,39 +324,82 @@ export class EventDecoder {
     try {
       parsed = known.spec.parseEvent(raw.topic, raw.value);
     } catch {
-      // Undecodable payload: retain raw XDR rather than fabricating a variant.
+      // Malformed payload or unknown event version: retain raw XDR, never fabricate.
       return { ...meta, kind: "Unknown", raw: rawXdr };
     }
-    if (!parsed) return { ...meta, kind: "Unknown", raw: rawXdr };
-    const d = parsed.data as Record<string, unknown>;
-    switch (`${known.name}.${parsed.name}`) {
-      case "market_core.Trade":
+    const name = parsed.name;
+    const data = parsed.data as Record<string, unknown>;
+    switch (name) {
+      case "Trade":
         return {
           ...meta,
           kind: "Trade",
-          marketId: d.market_id as bigint,
-          trader: d.trader as string,
-          outcome: side(d.outcome),
-          isBuy: d.is_buy as boolean,
-          collateral: d.collateral as bigint,
-          shares: d.shares as bigint,
-          fee: d.fee as bigint,
-          reserveYes: d.reserve_yes as bigint,
-          reserveNo: d.reserve_no as bigint,
+          marketId: data.marketId as bigint,
+          trader: data.trader as string,
+          outcome: side(data.outcome),
+          isBuy: data.isBuy as boolean,
+          collateral: data.collateral as bigint,
+          shares: data.shares as bigint,
+          fee: data.fee as bigint,
+          reserveYes: data.reserveYes as bigint,
+          reserveNo: data.reserveNo as bigint,
         };
-      case "market_core.MarketCreated":
+      case "MarketCreated":
         return {
           ...meta,
           kind: "MarketCreated",
-          marketId: d.market_id as bigint,
-          creator: d.creator as string,
-          closeTime: d.close_time as bigint,
-          seedAmount: d.seed_amount as bigint,
-          initialYesBps: d.initial_yes_bps as number,
+          marketId: data.marketId as bigint,
+          creator: data.creator as string,
+          closeTime: data.closeTime as bigint,
+          seedAmount: data.seedAmount as bigint,
+          initialYesBps: Number(data.initialYesBps),
         };
       case "market_core.MarketResolved":
         return { ...meta, kind: "MarketResolved", marketId: d.market_id as bigint, outcome: d.outcome == null ? null : side(d.outcome) };
+      case "resolver.OracleSnapshotCommitted":
+        return {
+          ...meta,
+          kind: "OracleSnapshotCommitted",
+          marketId: d.market_id as bigint,
+          feed: d.feed as string,
+          price: d.price as bigint,
+          priceTimestamp: d.price_timestamp as bigint,
+          sampledAt: d.sampled_at as bigint,
+          specHash: d.spec_hash as string,
+          evidence: d.evidence as string,
+          outcome: tag(d.outcome) as AttestedOutcome,
+        };
       case "resolver.ResolutionProposedV2":
+        return { ...meta, kind: "ResolutionProposed", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, proposedAt: d.proposed_at as bigint };
+      case "resolver.ResolutionFinalizedV2":
+        return { ...meta, kind: "ResolutionFinalized", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, finalizedAt: d.finalized_at as bigint };
+      case "resolver.PriceResolution":
+        return {
+          ...meta,
+          kind: "PriceResolution",
+          marketId: d.market_id as bigint,
+          price: d.price as bigint,
+          priceTimestamp: d.price_timestamp as bigint,
+          outcome: side(d.outcome),
+          fromSnapshot: d.from_snapshot as boolean,
+        };
+      case "reasoning_registry.TracePublished":
+        return {
+          ...meta,
+          kind: "TracePublished",
+          traceId: d.trace_id as bigint,
+          marketId: d.market_id as bigint,
+          agent: d.agent as string,
+          action: d.action as string,
+          traceHash: d.trace_hash as string,
+          ipfsCid: d.ipfs_cid as string,
+        };
+      default:
+        // Unknown event variant: retain the decoded name/data plus raw XDR.
+        return { ...meta, kind: "Unknown", name: parsed.name, data: d, raw: rawXdr };
+    }
+  }
+}
         return { ...meta, kind: "ResolutionProposed", marketId: d.market_id as bigint, outcome: tag(d.outcome) as At
 
 /* … truncated 2022 chars — edit only what you need near the top … */

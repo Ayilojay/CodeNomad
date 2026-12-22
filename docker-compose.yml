@@ -42,6 +42,12 @@ services:
       X402_RATE_LIMIT_PER_CLIENT: "120"
       X402_RATE_LIMIT_GLOBAL: "2000"
       X402_TRUSTED_PROXIES: ""
+      # Transport hardening: explicit body limit, request/response timeouts,
+      # and secure response headers applied to all x402 responses.
+      X402_MAX_BODY_BYTES: "1048576"
+      X402_REQUEST_TIMEOUT_MS: "15000"
+      X402_RESPONSE_TIMEOUT_MS: "15000"
+      X402_SECURE_HEADERS_ENABLED: "true"
       # Health checks: liveness is dependency-free; readiness probes RPC,
       # registry, facilitator and storage with a per-dependency timeout.
       X402_HEALTH_READINESS_TIMEOUT_MS: "2000"
@@ -89,6 +95,12 @@ services:
       X402_RATE_LIMIT_PER_CLIENT: "120"
       X402_RATE_LIMIT_GLOBAL: "2000"
       X402_TRUSTED_PROXIES: ""
+      # Transport hardening: explicit body limit, request/response timeouts,
+      # and secure response headers applied to all x402 responses.
+      X402_MAX_BODY_BYTES: "1048576"
+      X402_REQUEST_TIMEOUT_MS: "15000"
+      X402_RESPONSE_TIMEOUT_MS: "15000"
+      X402_SECURE_HEADERS_ENABLED: "true"
       # Health checks: liveness is dependency-free; readiness probes RPC,
       # registry, facilitator and storage with a per-dependency timeout.
       X402_HEALTH_READINESS_TIMEOUT_MS: "2000"

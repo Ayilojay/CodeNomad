@@ -262,96 +262,180 @@ export function replayArchivedObservation(
 // share market liquidity and can draw down simultaneously, then reports the
 // worst-case capital at risk across the whole treasury.
 //
-// Operator-visible behavior:
-// - Each deployment has a notional exposure and a per-deployment loss rate.
-// - `correlation` in [0, 1] scales how much deployments move together: 0 means
-//   independent losses, 1 means a fully correlated simultaneous drawdown.
-// - `sharedLiquidity` caps the fraction of aggregate notional that can be
-//   exited at once; illiquid shared markets amplify realized losses.
-// - `worstCaseCapitalAtRisk` is the aggregate notional exposed under the
-//   worst-case (fully correlated) scenario, bounded by the treasury budget.
+// Versioned scenario input for prices, volume and outcomes. Replay adapters
+// convert a scenario into strictly causal observation series so that no
+// future information can leak into earlier decisions.
 // ---------------------------------------------------------------------------
 
-export interface Deployment {
-  /** Stable identifier for the agent deployment. */
+export const SCENARIO_SCHEMA_VERSION = 1 as const;
+
+export interface ScenarioPoint {
+  /** Monotonically increasing timestamp/index. */
+  t: number;
+  /** Price at this point; null means missing data. */
+  price: number | null;
+  /** Traded volume at this point. */
+  volume: number;
+  /** Realized outcome label for this point (e.g. "up"/"down"). */
+  outcome?: string;
+}
+
+export interface ScenarioInput {
+  /** Schema version; adapters reject unknown versions. */
+  version: typeof SCENARIO_SCHEMA_VERSION;
+  /** Stable scenario identifier. */
   id: string;
-  /** Notional capital deployed into this instance. */
-  notional: number;
-  /** Fractional loss applied to notional in a stress event (0..1]. */
-  lossRate: number;
+  /** Fixed seed for deterministic replay. */
+  seed: number;
+  /** Strictly time-ordered scenario points. */
+  points: ReadonlyArray<ScenarioPoint>;
 }
 
-export interface StressScenario {
-  deployments: ReadonlyArray<Deployment>;
-  /** Correlation of outcomes across deployments/markets, in [0, 1]. */
-  correlation: number;
-  /** Fraction of aggregate notional exitable at once, in (0, 1]. */
-  sharedLiquidity: number;
-  /** Total treasury budget available to absorb losses. */
-  treasuryBudget: number;
+export interface ReplayAdapter {
+  /** Convert a scenario into causal observations for the backtest runner. */
+  toObservations(scenario: ScenarioInput): Observation[];
 }
 
-export interface StressResult {
-  /** Aggregate notional across all deployments. */
-  totalNotional: number;
-  /** Worst-case loss under a fully correlated simultaneous drawdown. */
-  worstCaseLoss: number;
-  /** Worst-case capital at risk, bounded by the treasury budget. */
-  worstCaseCapitalAtRisk: number;
-  /** Losses realized when shared liquidity cannot absorb the exit. */
-  liquidityAdjustedLoss: number;
-  /** Whether the treasury budget covers the worst-case loss. */
-  withinBudget: boolean;
+export class ScenarioValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ScenarioValidationError";
+  }
 }
 
-function clamp01(x: number): number {
-  if (!Number.isFinite(x)) return 0;
-  return Math.max(0, Math.min(1, x));
+/**
+ * Validate a scenario for strict temporal causality and schema version.
+ * Rejects non-monotonic timestamps and any point that references future data.
+ */
+export function validateScenario(scenario: ScenarioInput): void {
+  if (scenario.version !== SCENARIO_SCHEMA_VERSION) {
+    throw new ScenarioValidationError(
+      `Unsupported scenario version: ${String(scenario.version)}`,
+    );
+  }
+  if (!Number.isFinite(scenario.seed)) {
+    throw new ScenarioValidationError("Scenario seed must be finite");
+  }
+  let prevT = -Infinity;
+  for (let i = 0; i < scenario.points.length; i++) {
+    const p = scenario.points[i];
+    if (!Number.isFinite(p.t) || p.t <= prevT) {
+      throw new ScenarioValidationError(
+        `Non-monotonic timestamp at index ${i}: ${p.t} <= ${prevT}`,
+      );
+    }
+    if (p.price !== null && !Number.isFinite(p.price)) {
+      throw new ScenarioValidationError(`Non-finite price at index ${i}`);
+    }
+    if (!Number.isFinite(p.volume) || p.volume < 0) {
+      throw new ScenarioValidationError(`Invalid volume at index ${i}`);
+    }
+    prevT = p.t;
+  }
 }
 
-export function runTreasuryStress(scenario: StressScenario): StressResult {
-  const correlation = clamp01(scenario.correlation);
-  const liquidity = Math.max(1e-9, clamp01(scenario.sharedLiquidity));
+/**
+ * Default historical replay adapter. Produces observations that expose only
+ * price data up to each point; outcomes are never surfaced to the strategy.
+ */
+export const historicalReplayAdapter: ReplayAdapter = {
+  toObservations(scenario: ScenarioInput): Observation[] {
+    validateScenario(scenario);
+    return scenario.points.map((p) => ({ t: p.t, price: p.price }));
+  },
+};
 
-  const totalNotional = scenario.deployments.reduce(
-    (sum, d) => sum + Math.max(0, d.notional),
-    0,
-  );
+/**
+ * Deterministic pseudo-random generator seeded by the scenario seed, used to
+ * build reproducible market/agent fixtures.
+ */
+export function seededRandom(seed: number): () => number {
+  let state = (seed >>> 0) || 1;
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+}
 
-  // Independent component: sum of individual expected losses.
-  const independentLoss = scenario.deployments.reduce(
-    (sum, d) => sum + Math.max(0, d.notional) * clamp01(d.lossRate),
-    0,
-  );
+/**
+ * Build a deterministic scenario fixture with favorable or adverse price
+ * drift, configurable liquidity (volume) and fee conditions.
+ */
+export function buildScenarioFixture(opts: {
+  id: string;
+  seed: number;
+  length: number;
+  startPrice: number;
+  drift: number;
+  volatility: number;
+  volume: number;
+}): ScenarioInput {
+  const rand = seededRandom(opts.seed);
+  const points: ScenarioPoint[] = [];
+  let price = opts.startPrice;
+  for (let i = 0; i < opts.length; i++) {
+    const shock = (rand() - 0.5) * 2 * opts.volatility;
+    price = Math.max(0.0001, price * (1 + opts.drift + shock));
+    points.push({
+      t: i + 1,
+      price: Number(price.toFixed(6)),
+      volume: opts.volume,
+      outcome: opts.drift >= 0 ? "up" : "down",
+    });
+  }
+  return {
+    version: SCENARIO_SCHEMA_VERSION,
+    id: opts.id,
+    seed: opts.seed,
+    points,
+  };
+}
 
-  // Correlated component: all deployments draw down simultaneously at the
-  // worst per-deployment loss rate, applied to the full aggregate notional.
-  const worstLossRate = scenario.deployments.reduce(
-    (max, d) => Math.max(max, clamp01(d.lossRate)),
-    0,
-  );
-  const correlatedLoss = totalNotional * worstLossRate;
+// ---------------------------------------------------------------------------
+// Strategy tournament evaluation with risk-adjusted scoring
+//
+// Variants are compared across a shared set of fixed seeds. Unpaired
+// comparisons (variants evaluated on different seed sets) are rejected so
+// scores are always apples-to-apples. Uncertainty is reported as a bootstrap
+// confidence interval over the per-seed scores.
+// ---------------------------------------------------------------------------
 
-  // Blend independent and correlated outcomes by correlation.
-  const worstCaseLoss =
-    independentLoss * (1 - correlation) + correlatedLoss * correlation;
+export interface TournamentVariant {
+  /** Stable variant identifier. */
+  id: string;
+  /** Strategy under evaluation. */
+  strategy: Strategy;
+}
 
   // Illiquid shared markets amplify realized losses when the exit cannot be
   // absorbed at once.
   const liquidityAdjustedLoss = worstCaseLoss / liquidity;
 
-  const worstCaseCapitalAtRisk = Math.min(
-    totalNotional,
-    Math.max(0, scenario.treasuryBudget),
-  );
+export interface RiskAdjustedScore {
+  /** Mean total return across seeds. */
+  meanReturn: number;
+  /** Mean max drawdown across seeds. */
+  meanDrawdown: number;
+  /** Mean tail loss (worst 5% of per-seed returns, as a positive loss). */
+  tailLoss: number;
+  /** Mean turnover (trades per seed). */
+  meanTurnover: number;
+  /** Mean calibration (directional hit rate). */
+  meanCalibration: number;
+  /** Mean capital use (average |position| proxy via trades/return). */
+  meanCapitalUse: number;
+  /** Composite risk-adjusted score (higher is better). */
+  score: number;
+}
 
-  return {
-    totalNotional,
-    worstCaseLoss,
-    worstCaseCapitalAtRisk,
-    liquidityAdjustedLoss,
-    withinBudget: worstCaseLoss <= scenario.treasuryBudget,
-  };
+export interface TournamentResult {
+  variantId: string;
+  seeds: number[];
+  score: RiskAdjustedScore;
+  /** Lower/upper confidence bounds on the composite score. */
+  scoreInterval: [number, number];
+  /** Per-seed composite scores, in seed order. */
+  perSeedScores: number[];
 }
 
 // ---------------------------------------------------------------------------

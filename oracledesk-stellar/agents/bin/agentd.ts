@@ -152,6 +152,192 @@ function defaultFactories(scope: { treasury?: string }): Record<string, TaskFact
 }
 
 // ---------------------------------------------------------------------------
+// Versioned runtime state files (issue #363)
+// ---------------------------------------------------------------------------
+
+/**
+ * Current on-disk state schema version. Bump this and add a sequential
+ * migration entry in STATE_MIGRATIONS whenever the persisted shape changes.
+ */
+export const STATE_SCHEMA_VERSION = 2;
+
+/** Number of previous state snapshots retained alongside the live file. */
+export const STATE_BACKUP_RETENTION = 3;
+
+/**
+ * A persisted intent that has not yet been resolved on-chain. `status`
+ * "submitted" means the submit result was ambiguous (timeout / RPC error) and
+ * must be reconciled before any new work is attempted; it is never blindly
+ * re-submitted.
+ */
+export interface PersistedIntent {
+  id: string;
+  status: "pending" | "submitted" | "confirmed" | "failed";
+  submittedAt?: number;
+  txHash?: string;
+}
+
+export interface RuntimeStateFile {
+  version: number;
+  intents: PersistedIntent[];
+  /** Free-form task bookkeeping (bounded, non-secret). */
+  tasks?: Record<string, unknown>;
+}
+
+export class StateVersionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StateVersionError";
+  }
+}
+
+type StateMigration = (raw: Record<string, unknown>) => Record<string, unknown>;
+
+/**
+ * Sequential migrations keyed by the version they upgrade FROM. Each step
+ * receives the previous shape and returns the next shape; the runner applies
+ * them in order until STATE_SCHEMA_VERSION is reached.
+ */
+export const STATE_MIGRATIONS: Record<number, StateMigration> = {
+  // v1 -> v2: intents were stored as a bare array of ids; promote to objects.
+  1: (raw) => {
+    const legacy = Array.isArray(raw.intents) ? raw.intents : [];
+    const intents: PersistedIntent[] = legacy.map((entry) => {
+      if (typeof entry === "string") return { id: entry, status: "pending" };
+      const obj = (entry ?? {}) as Record<string, unknown>;
+      return {
+        id: String(obj.id ?? ""),
+        status: (obj.status as PersistedIntent["status"]) ?? "pending",
+        submittedAt: typeof obj.submittedAt === "number" ? obj.submittedAt : undefined,
+        txHash: typeof obj.txHash === "string" ? obj.txHash : undefined,
+      };
+    });
+    return { ...raw, version: 2, intents };
+  },
+};
+
+function validateStateShape(raw: unknown): RuntimeStateFile {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new StateVersionError("state file is not a JSON object");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.version !== "number" || !Number.isInteger(obj.version) || obj.version < 1) {
+    throw new StateVersionError("state file is missing a valid integer version");
+  }
+  if (!Array.isArray(obj.intents)) {
+    throw new StateVersionError("state file is missing an intents array");
+  }
+  for (const intent of obj.intents) {
+    if (typeof intent !== "object" || intent === null) {
+      throw new StateVersionError("state file contains a malformed intent");
+    }
+    const i = intent as Record<string, unknown>;
+    if (typeof i.id !== "string" || i.id.length === 0) {
+      throw new StateVersionError("state file contains an intent without an id");
+    }
+    if (i.status !== "pending" && i.status !== "submitted" && i.status !== "confirmed" && i.status !== "failed") {
+      throw new StateVersionError(`state file contains an intent with unknown status ${String(i.status)}`);
+    }
+  }
+  return obj as unknown as RuntimeStateFile;
+}
+
+/**
+ * Parses and migrates a raw state file to the current schema version.
+ *
+ * Fails closed: a version newer than STATE_SCHEMA_VERSION (an unknown future
+ * version) or a corrupted/unparseable file throws StateVersionError so the
+ * caller never overwrites unresolved intents with a downgraded shape.
+ */
+export function migrateStateFile(rawText: string): RuntimeStateFile {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new StateVersionError("state file is not valid JSON");
+  }
+  let state = validateStateShape(parsed);
+  if (state.version > STATE_SCHEMA_VERSION) {
+    throw new StateVersionError(
+      `state file version ${state.version} is newer than supported version ${STATE_SCHEMA_VERSION}; refusing to overwrite`,
+    );
+  }
+  while (state.version < STATE_SCHEMA_VERSION) {
+    const step = STATE_MIGRATIONS[state.version];
+    if (!step) {
+      throw new StateVersionError(`no migration registered from state version ${state.version}`);
+    }
+    state = validateStateShape(step(state as unknown as Record<string, unknown>));
+  }
+  return state;
+}
+
+/**
+ * Atomically replaces the state file: writes a temp file in the same directory
+ * then renames it over the target, so a crash mid-write never leaves a
+ * truncated state file. Previous snapshots are retained up to
+ * STATE_BACKUP_RETENTION.
+ */
+export function writeStateFileAtomic(path: string, state: RuntimeStateFile, now: number = Date.now()): void {
+  const dir = path.slice(0, path.lastIndexOf("/") + 1) || "./";
+  const base = path.slice(path.lastIndexOf("/") + 1);
+  const tmp = `${dir}.${base}.tmp-${process.pid}-${now}`;
+  writeFileSync(tmp, JSON.stringify(state, null, 2));
+  try {
+    // Retain a timestamped backup of the previous file before replacing it.
+    try {
+      const previous = readFileSync(path, "utf8");
+      writeFileSync(`${dir}${base}.bak-${now}`, previous);
+    } catch {
+      // No previous file (first write) — nothing to back up.
+    }
+    renameSync(tmp, path);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // best effort cleanup
+    }
+    throw err;
+  }
+  pruneStateBackups(dir, base);
+}
+
+function pruneStateBackups(dir: string, base: string): void {
+  try {
+    const prefix = `${base}.bak-`;
+    const backups = readdirSync(dir)
+      .filter((name) => name.startsWith(prefix))
+      .sort()
+      .reverse();
+    for (const stale of backups.slice(STATE_BACKUP_RETENTION)) {
+      try {
+        unlinkSync(`${dir}${stale}`);
+      } catch {
+        // best effort retention
+      }
+    }
+  } catch {
+    // directory listing failure must not fail the write
+  }
+}
+
+/**
+ * Reconciles persisted intents on restart before any new work is scheduled.
+ * Intents whose submit result was ambiguous (status "submitted") are reported
+ * as uncertain and are never blindly re-submitted; the caller must resolve
+ * them against chain state first.
+ */
+export function reconcilePersistedIntents(state: RuntimeStateFile): {
+  unresolved: PersistedIntent[];
+  uncertain: PersistedIntent[];
+} {
+  const unresolved = state.intents.filter((i) => i.status === "pending" || i.status === "submitted");
+  const uncertain = state.intents.filter((i) => i.status === "submitted");
+  return { unresolved, uncertain };
+}
+
+// ---------------------------------------------------------------------------
 // Remote signing service operational controls (issue #68)
 // ---------------------------------------------------------------------------
 
@@ -193,249 +379,4 @@ export interface SigningResult {
 export interface SigningServiceOverrides {
   /** Verifies a bearer token. Default: deny everything (no token configured). */
   authenticate?: (token: string | undefined) => boolean | Promise<boolean>;
-  /** Performs the actual signing. Default: rejects (no signer wired). */
-  sign?: (payload: string) => Promise<string>;
-  /** Durable audit sink. Default: in-memory (tests); production must inject. */
-  audit?: SigningAuditSink;
-  /** Replay store. Default: in-memory bounded set. */
-  replay?: SigningReplayStore;
-  /** Clock (tests inject deterministic time). */
-  now?: () => number;
-  /** Max payload bytes accepted (default 64 KiB). */
-  maxPayloadBytes?: number;
-  /** Max wall-clock ms for a signing request (default 5s). */
-  timeoutMs?: number;
-  /** Logger; secrets and raw signing material are never passed to it. */
-  log?: Logger;
-}
-
-/** Replay store: records request ids so duplicates are rejected. */
-export interface SigningReplayStore {
-  /** Returns true if the id was already seen (and records it if not). */
-  claim(requestId: string): boolean | Promise<boolean>;
-}
-
-/** Bounded in-memory replay store (default; production should persist). */
-export class MemoryReplayStore implements SigningReplayStore {
-  private readonly seen = new Set<string>();
-  constructor(private readonly max = 10_000) {}
-  claim(requestId: string): boolean {
-    if (this.seen.has(requestId)) return true;
-    if (this.seen.size >= this.max) {
-      // Evict oldest insertion to keep memory bounded.
-      const oldest = this.seen.values().next().value;
-      if (oldest !== undefined) this.seen.delete(oldest);
-    }
-    this.seen.add(requestId);
-    return false;
-  }
-}
-
-/** In-memory audit sink (default; production must inject a durable sink). */
-export class MemoryAuditSink implements SigningAuditSink {
-  readonly entries: SigningAuditEntry[] = [];
-  async record(entry: SigningAuditEntry): Promise<void> {
-    this.entries.push(entry);
-  }
-}
-
-/**
- * Remote signing service with operational controls: default-deny auth,
- * bounded payload size and request time, replay rejection, durable audit
- * (fail closed), and a readiness check. Never logs tokens or raw signing
- * material.
- */
-export class SigningService {
-  private readonly authenticate: (token: string | undefined) => boolean | Promise<boolean>;
-  private readonly sign: (payload: string) => Promise<string>;
-  private readonly audit: SigningAuditSink;
-  private readonly replay: SigningReplayStore;
-  private readonly now: () => number;
-  private readonly maxPayloadBytes: number;
-  private readonly timeoutMs: number;
-  private readonly log?: Logger;
-
-  constructor(overrides: SigningServiceOverrides = {}) {
-    // Default-deny: with no authenticate hook configured, every request fails.
-    this.authenticate = overrides.authenticate ?? (() => false);
-    // Default: no signer wired, so signing is refused rather than faked.
-    this.sign = overrides.sign ?? (async () => {
-      throw new Error("no signer configured");
-    });
-    this.audit = overrides.audit ?? new MemoryAuditSink();
-    this.replay = overrides.replay ?? new MemoryReplayStore();
-    this.now = overrides.now ?? (() => Date.now());
-    this.maxPayloadBytes = overrides.maxPayloadBytes ?? 64 * 1024;
-    this.timeoutMs = overrides.timeoutMs ?? 5_000;
-    this.log = overrides.log;
-  }
-
-  /** Readiness: audit sink must be present and signer configured. */
-  async ready(): Promise<boolean> {
-    try {
-      await this.audit.record({
-        requestId: "readiness",
-        operation: "readiness",
-        outcome: "accepted",
-        at: this.now(),
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async handle(req: SigningRequest): Promise<SigningResult> {
-    const at = this.now();
-    const reject = async (reason: SigningResult["reason"]): Promise<SigningResult> => {
-      await this.safeAudit({ requestId: req.requestId, operation: "sign", outcome: "rejected", reason, at });
-      return { ok: false, reason };
-    };
-
-    // 1. Authentication (default-deny).
-    let authed = false;
-    try {
-      authed = await this.authenticate(req.token);
-    } catch {
-      authed = false;
-    }
-    if (!authed) return reject("auth");
-
-    // 2. Bounded payload size before any signing work.
-    if (Buffer.byteLength(req.payload, "utf8") > this.maxPayloadBytes) {
-      return reject("size");
-    }
-
-    // 3. Replay handling: duplicate request ids are rejected.
-    let duplicate = false;
-    try {
-      duplicate = await this.replay.claim(req.requestId);
-    } catch {
-      duplicate = true;
-    }
-    if (duplicate) return reject("replay");
-
-    // 4. Bounded request time.
-    let signature: string;
-    try {
-      signature = await this.withTimeout(this.sign(req.payload), this.timeoutMs);
-    } catch (err) {
-      const reason = err instanceof SigningTimeoutError ? "timeout" : "audit";
-      return reject(reason);
-    }
-
-    // 5. Durable audit (fail closed): if the record cannot be stored, the
-    //    request is not reported as accepted.
-    try {
-      await this.audit.record({ requestId: req.requestId, operation: "sign", outcome: "accepted", at });
-    } catch {
-      return { ok: false, reason: "audit" };
-    }
-
-    return { ok: true, signature };
-  }
-
-  private async safeAudit(entry: SigningAuditEntry): Promise<void> {
-    try {
-      await this.audit.record(entry);
-    } catch {
-      // Audit failure on a rejection must not mask the rejection reason.
-      this.log?.warn?.("signing audit write failed", { requestId: entry.requestId, reason: entry.reason });
-    }
-  }
-
-  private withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new SigningTimeoutError()), ms);
-      p.then(
-        (v) => {
-          clearTimeout(timer);
-          resolve(v);
-        },
-        (e) => {
-          clearTimeout(timer);
-          reject(e);
-        },
-      );
-    });
-  }
-}
-
-class SigningTimeoutError extends Error {
-  constructor() {
-    super("signing request timed out");
-  }
-}
-
-// ---------------------------------------------------------------------------
-// End remote signing service operational controls
-// ---------------------------------------------------------------------------
-
-/** Redacts any secret-looking material before it reaches a log line. */
-function safeLog(log: Logger, msg: string, fields?: Record<string, unknown>): void {
-  log.info(redactString(msg), fields);
-}
-
-export async function runAgentd(args: AgentdArgs, overrides: AgentdOverrides = {}): Promise<number> {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  if (args.config) {
-    const raw = JSON.parse(readFileSync(args.config, "utf8")) as Record<string, string>;
-    for (const [k, v] of Object.entries(raw)) env[k] = String(v);
-  }
-  const log = overrides.log ?? jsonLogger({ level: env.AGENTD_LOG_LEVEL ?? "info" });
-  const metrics = overrides.metrics ?? emptyMetrics();
-  const scope: { treasury?: string } = {};
-  const factories = overrides.taskFactories ?? defaultFactories(scope);
-  const tasks: Task[] = [];
-  for (const name of args.tasks) {
-    const factory = factories[name];
-    if (!factory) throw new ConfigError(`unknown task ${name}`);
-    tasks.push(await factory(env));
-  }
-  const state = overrides.state ?? createStateStore(env, scope.treasury);
-  const lease = overrides.lease ?? createLease(env);
-  const runtime = new Runtime(tasks, {
-    ...runtimeOptions(env),
-    state,
-    lease,
-    log,
-    metrics,
-    handleSignals: overrides.handleSignals ?? !args.once,
-  });
-  try {
-    await runtime.start();
-    if (args.once) {
-      await runtime.runOnce();
-      return 0;
-    }
-    await runtime.waitForStop();
-    return runtime.exitCode();
-  } catch (err) {
-    if (err instanceof LeaseHeldError) {
-      safeLog(log, "lease held by another instance");
-      return EXIT_TEMPFAIL;
-    }
-    if (err instanceof ConfigError) {
-      safeLog(log, redactString(err.message));
-      return EXIT_CONFIG;
-    }
-    safeLog(log, `agentd failed: ${err instanceof Error ? err.message : String(err)}`);
-    return 1;
-  }
-}
-
-async function main(): Promise<void> {
-  let args: AgentdArgs;
-  try {
-    args = parseArgs(process.argv.slice(2));
-  } catch (err) {
-    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
-    process.exit(EXIT_CONFIG);
-  }
-  const code = await runAgentd(args);
-  process.exit(code);
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  void main();
-}
+  /** Performs the actual signing. Default: rejects (no signer w
