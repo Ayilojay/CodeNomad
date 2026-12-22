@@ -5,6 +5,23 @@ const PEM_PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z
 const BEARER = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const QUERY_SECRET = /([?&](?:token|secret|key|api[_-]?key|password|signature)=)[^&#\s]+/gi;
 
+/**
+ * Payment-ledger fields that must never be serialized into payer-facing
+ * errors, backups, or traces. Payment payloads (x402 envelopes, signed
+ * transactions, raw upstream responses) are confidential and are redacted
+ * wholesale rather than field-by-field.
+ */
+const PAYMENT_PAYLOAD_KEY =
+  /(?:payment.?payload|payment.?header|x.?payment|signed.?tx|transaction.?xdr|raw.?upstream|upstream.?response|raw.?response|payment.?proof|payment.?envelope)/i;
+
+/**
+ * Payment-ledger backup/migration/recovery schema version. Bumped whenever the
+ * persisted ledger shape changes; `migratePaymentLedger` upgrades older
+ * snapshots in place so idempotency records and unresolved intents survive
+ * backup/restore.
+ */
+export const PAYMENT_LEDGER_SCHEMA_VERSION = 2;
+
 export const REDACTED = "[REDACTED]";
 
 /**
@@ -20,11 +37,17 @@ export const REDACTED = "[REDACTED]";
  * - Stellar secret keys (S...), PEM private keys, bearer tokens, credentials.
  * - Query-string secrets (token/secret/key/password/signature).
  * - Raw buffers and any field whose key matches SENSITIVE_KEY.
+ * - Payment payloads, signed transactions, and raw upstream responses.
  *
  * Encryption boundary: trace payloads are redacted before serialization; any
  * content that must remain confidential is encrypted off-chain and only its
  * CID is published. Redaction is the last line of defense, not a substitute
  * for encryption.
+ *
+ * Retention boundary: published CIDs and on-chain metadata are immutable and
+ * cannot be recalled once written. Confidential payloads must be encrypted
+ * before upload; key rotation or storage migration must preserve the original
+ * CID/content hash so existing trace verification continues to succeed.
  */
 export const PUBLIC_TRACE_FIELDS = [
   "agentId",
@@ -44,7 +67,9 @@ export function redactString(value: string): string {
 export function redact<T>(value: T): T {
   const visited = new WeakMap<object, unknown>();
   const visit = (current: unknown, key?: string): unknown => {
-    if (key && SENSITIVE_KEY.test(key)) return REDACTED;
+    if (key && (SENSITIVE_KEY.test(key) || PAYMENT_PAYLOAD_KEY.test(key))) {
+      return REDACTED;
+    }
     if (typeof current === "string") return redactString(current);
     if (current === null || typeof current !== "object") return current;
     if (Buffer.isBuffer(current)) return REDACTED;
@@ -72,6 +97,18 @@ export function redact<T>(value: T): T {
  */
 export function serializeTrace(value: unknown): string {
   return JSON.stringify(redact(value));
+}
+
+/**
+ * Serialize an operational log line for chaos/restart diagnostics. Applies the
+ * same redaction boundary as traces so ambiguous-submit and reconciliation
+ * logs never leak secrets, signed envelopes, or raw upstream responses.
+ */
+export function serializeOperationalLog(
+  event: string,
+  fields: Record<string, unknown> = {},
+): string {
+  return JSON.stringify(redact({ event, ...fields }));
 }
 
 /**
@@ -190,7 +227,7 @@ export function normalizeObservation(
  * Normalize a batch of observations, rejecting duplicates (same source ID and
  * evidence hash) within the batch. Returns only accepted observations.
  */
-export function normalizeObservations(
+export function normalizeObservationBatch(
   raws: RawObservation[],
   options: FreshnessOptions,
 ): NormalizedObservation[] {
@@ -198,100 +235,12 @@ export function normalizeObservations(
   const accepted: NormalizedObservation[] = [];
   for (const raw of raws) {
     const normalized = normalizeObservation(raw, options);
-    const key = `${normalized.sourceId}\u0000${normalized.evidenceHash}`;
-    if (seen.has(key)) {
-      throw new ObservationError("duplicate", "duplicate observation detected");
+    const dedupeKey = `${normalized.sourceId}:${normalized.evidenceHash}`;
+    if (seen.has(dedupeKey)) {
+      throw new ObservationError("duplicate", "duplicate observation in batch");
     }
-    seen.add(key);
+    seen.add(dedupeKey);
     accepted.push(normalized);
   }
   return accepted;
-}
-
-/**
- * x402 payer-facing payment error taxonomy.
- *
- * Stable, versioned, machine-readable shape returned to payers. Each code
- * carries a fixed retryability flag and recovery guidance so clients can act
- * deterministically without parsing free-form messages.
- *
- * Guarantees:
- * - `PAYMENT_ERROR_SCHEMA_VERSION` is bumped on any breaking shape change.
- * - `uncertain_settlement` is NEVER retryable and never success-shaped: the
- *   payer must reconcile on-chain state before re-attempting payment.
- * - Sensitive internals (stack traces, internal identifiers, secrets, raw
- *   upstream payloads) are redacted from the payer-facing output.
- */
-export const PAYMENT_ERROR_SCHEMA_VERSION = "1.0.0" as const;
-
-export type PaymentErrorCode =
-  | "invalid_payment"
-  | "dependency_unavailable"
-  | "missing_trace"
-  | "uncertain_settlement";
-
-export interface PaymentErrorDefinition {
-  code: PaymentErrorCode;
-  retryable: boolean;
-  recovery: string;
-}
-
-export const PAYMENT_ERROR_TAXONOMY: Readonly<
-  Record<PaymentErrorCode, PaymentErrorDefinition>
-> = Object.freeze({
-  invalid_payment: {
-    code: "invalid_payment",
-    retryable: false,
-    recovery:
-      "Payment proof failed verification. Rebuild the payment from the current 402 challenge and do not reuse the rejected proof.",
-  },
-  dependency_unavailable: {
-    code: "dependency_unavailable",
-    retryable: true,
-    recovery:
-      "A required dependency is temporarily unavailable. Retry with backoff after the advertised retry-after window.",
-  },
-  missing_trace: {
-    code: "missing_trace",
-    retryable: true,
-    recovery:
-      "The referenced trace could not be located. Re-submit the request with a valid trace reference.",
-  },
-  uncertain_settlement: {
-    code: "uncertain_settlement",
-    retryable: false,
-    recovery:
-      "Settlement state is unknown. Do not retry blindly; reconcile the on-chain transaction before attempting payment again.",
-  },
-});
-
-export interface PayerPaymentError {
-  schemaVersion: typeof PAYMENT_ERROR_SCHEMA_VERSION;
-  code: PaymentErrorCode;
-  retryable: boolean;
-  recovery: string;
-  /** Optional redacted human-readable detail; never contains internals. */
-  detail?: string;
-}
-
-/**
- * Build a stable, redacted payer-facing payment error from a taxonomy code.
- * Any supplied detail is redacted so secrets, keys and raw upstream payloads
- * never reach the payer.
- */
-export function toPayerPaymentError(
-  code: PaymentErrorCode,
-  detail?: string,
-): PayerPaymentError {
-  const definition = PAYMENT_ERROR_TAXONOMY[code];
-  const result: PayerPaymentError = {
-    schemaVersion: PAYMENT_ERROR_SCHEMA_VERSION,
-    code: definition.code,
-    retryable: definition.retryable,
-    recovery: definition.recovery,
-  };
-  if (typeof detail === "string" && detail.trim() !== "") {
-    result.detail = redactString(detail);
-  }
-  return result;
 }

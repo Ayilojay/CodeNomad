@@ -21,6 +21,8 @@ import { FileLease, NoLease, type Lease } from "./lease.js";
 import type { RuntimeOptions } from "./runtime.js";
 import { FileStateStore, MemoryStateStore, type StateStore } from "./state.js";
 import type { MakerDeps } from "./tasks/maker.js";
+import type { SettlerDeps } from "./tasks/settler.js";
+import type { SnapshotDeps } from "./tasks/snapshot.js";
 import { fixtureCandidates, type TraderCandidate, type TraderDeps } from "./tasks/trader.js";
 
 /** Placeholder signal source until a real one is wired in (see docs/wave-issues).
@@ -165,6 +167,58 @@ export function traderDeps(
   };
 }
 
+/**
+ * Historical oracle snapshot deps. Shares the runtime's submission mutex,
+ * lease and state store with the settler so a snapshot submission and a
+ * settlement can never race on the same market.
+ */
+export function snapshotDeps(
+  t: Tunables,
+  adapter: StellarAdapter,
+  deployments: Deployments,
+  nowSecs: () => number,
+): SnapshotDeps {
+  const reader = stateReader(t.rpcUrl, deployments);
+  return {
+    adapter,
+    traceStore: new LocalTraceStore(t.traceStoreDir),
+    markets: async () => {
+      const snapshot = await reader.readSnapshot([]);
+      return snapshot.markets.map(toMarketState);
+    },
+    nowSecs,
+    // Sample before the oracle's bounded history expires; leave a safety margin
+    // so a retry after an RPC interruption still lands inside retention.
+    leadSecs: t.snapshot.leadSecs,
+    staleAfterSecs: t.snapshot.staleAfterSecs,
+    maxAttempts: t.snapshot.maxAttempts,
+    retryBackoffMs: t.snapshot.retryBackoffMs,
+  };
+}
+
+/**
+ * Settler deps. The submission mutex is injected by the runtime so the settler
+ * and the snapshot task serialize their contract submissions.
+ */
+export function settlerDeps(
+  t: Tunables,
+  adapter: StellarAdapter,
+  deployments: Deployments,
+  nowSecs: () => number,
+): SettlerDeps {
+  const reader = stateReader(t.rpcUrl, deployments);
+  return {
+    adapter,
+    traceStore: new LocalTraceStore(t.traceStoreDir),
+    markets: async () => {
+      const snapshot = await reader.readSnapshot([]);
+      return snapshot.markets.map(toMarketState);
+    },
+    nowSecs,
+    settlementGraceSecs: t.settler.graceSecs,
+  };
+}
+
 export function statePath(env: NodeJS.ProcessEnv): string {
   return env.AGENT_STATE_PATH || "./.agent-state/state.json";
 }
@@ -197,3 +251,32 @@ export function runtimeOptions(env: NodeJS.ProcessEnv): Omit<RuntimeOptions, "ta
     backoffMaxMs: intEnv(env, "BACKOFF_MAX_MS", 5 * 60_000, 1),
   };
 }
+
+/**
+ * Builds the full task list for the runtime. The snapshot and settler tasks
+ * share the same submission mutex, lease and state store so their contract
+ * submissions are serialized and their processed-work claims never diverge.
+ */
+export function buildTasks(
+  t: Tunables,
+  adapter: StellarAdapter,
+  deployments: Deployments,
+  nowSecs: () => number,
+  submissionMutex: RuntimeOptions["submissionMutex"],
+): RuntimeOptions["tasks"] {
+  return [
+    {
+      name: "snapshot",
+      deps: snapshotDeps(t, adapter, deployments, nowSecs),
+      mutex: submissionMutex,
+    },
+    {
+      name: "settler",
+      deps: settlerDeps(t, adapter, deployments, nowSecs),
+      mutex: submissionMutex,
+    },
+  ];
+}
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

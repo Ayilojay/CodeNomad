@@ -106,3 +106,59 @@ All commands above are exercised against a local network (`--network local`). To
 ```
 
 Document the observed `get_admin` / `get_pending_admin` values at each step in the change ticket as the reproducible verification record.
+
+## Emergency Pause Authority and Recovery Invariants
+
+Emergency pause is a **containment** control, not a value-transfer control. The matrix below is the authoritative definition of who may pause/unpause, what delay guarantees apply, and how far each action can reach.
+
+### Emergency-action matrix
+
+| Action | Authorized role | Delay / quorum | Blast radius | Can move assets? | Can bypass spend caps? |
+| --- | --- | --- | --- | --- | --- |
+| `pause` (contract) | Current admin (or designated pause guardian) | Immediate; single authorized signer | Halts state-changing entrypoints on the target contract only | No | No |
+| `unpause` (contract) | Current admin | Timelock delay (same as timelocked config) | Re-enables the target contract only | No | No |
+| `pause` (timelock) | Current admin | Immediate | Halts timelock execution; queued ops remain queued | No | No |
+| `unpause` (timelock) | Current admin | Timelock delay | Resumes timelock execution | No | No |
+| Treasury migration | Current admin **and** timelock | Timelock delay + quorum | Reassigns treasury target; does not transfer balances | No | No |
+| Timelocked configuration | Current admin | Timelock delay | Updates a single config key | No | No |
+
+### Authority invariants
+
+- **Pause is not a transfer.** Pausing a contract or the timelock must never move assets, mint, burn, or alter balances. Any pause path that touches balances is a defect.
+- **Pause cannot bypass spend caps.** Spend caps are enforced independently of pause state; pausing must not raise, disable, or short-circuit cap checks, and unpausing must not reset accumulated spend.
+- **Unpause is timelocked.** Pausing may be immediate to contain an incident, but unpausing always waits the timelock delay so a compromised pause key cannot silently re-enable flows.
+- **Treasury migration is never emergency-only.** It requires the timelock delay and quorum; it cannot be executed through the pause path.
+- **Single-key blast radius is bounded.** A pause guardian can only pause; it cannot unpause, migrate treasury, or change timelocked configuration.
+
+### Unpause requirements
+
+Before unpausing, the operator must record and verify all of the following in the incident ticket:
+
+1. **Root cause resolved** — the condition that triggered the pause is fixed or mitigated, with a link to the fix.
+2. **State integrity** — `get_admin`, `get_pending_admin`, and pause state read back as expected; no pending admin transfer or queued timelock op is unaccounted for.
+3. **Spend-cap check** — confirm caps are unchanged and accumulated spend was not reset by the pause/unpause cycle.
+4. **Timelock elapsed** — the unpause proposal has passed the timelock delay; record the queued and executed ledger/timestamp.
+5. **Dual confirmation** — unpause is proposed by the current admin and executed only after the delay; the resulting `get_paused` (or equivalent) reads `false`.
+
+### Atomicity, restartability, and evidence
+
+- Pause/unpause and admin transitions are **atomic**: a failed or reverted call leaves authority and pause state unchanged.
+- Transitions are **restartable**: if a pause/unpause or rotation is interrupted, re-running the documented step from a clean read of `get_admin` / `get_pending_admin` / pause state converges to the intended state without manual state surgery.
+- **Replay and expiry**: a stale or replayed pause/unpause or admin proposal must be rejected; expired pending transfers require a fresh proposal (see step 6 above).
+- **Evidence**: every pause, unpause, and admin transition emits an event and is reflected in the manifest (`get_admin`, `get_pending_admin`, pause state). Operators record these values at each step so the resulting authority and configuration can be independently verified.
+
+### Localnet emergency scenario
+
+Reproduce the full proposal-to-execution and recovery path on localnet:
+
+```bash
+# 1. Pause the target contract (immediate) and assert get_paused == true
+# 2. Attempt a spend / transfer while paused and assert it is rejected (no asset movement)
+# 3. Attempt unpause before the timelock delay and assert it is rejected
+# 4. Propose unpause, wait the timelock delay, execute, and assert get_paused == false
+# 5. Attempt treasury migration via the pause path and assert it is rejected
+# 6. Attempt an unauthorized pause/unpause from a non-admin signer and assert rejection
+# 7. Cancel a pending admin transfer and assert get_admin is unchanged
+```
+
+Record the observed pause state, `get_admin`, `get_pending_admin`, and emitted events at each step in the incident ticket as the reproducible verification record.

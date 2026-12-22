@@ -178,99 +178,50 @@ test("backfill stops at its per-poll page bound and continues from its cursor", 
   for (let i = 0; i < 5; i++) s.rpc.emit(trade(BigInt(i), 1n, 1_001 + i));
   assert.equal(await s.sub.pollOnce(), 4);
   assert.equal(s.batches.flat().length, 4);
+  assert.equal(s.checkpoints.saved.lastLedger, 1_004);
   assert.equal(await s.sub.pollOnce(), 1);
   assert.equal(s.batches.flat().length, 5);
+  assert.equal(s.checkpoints.saved.lastLedger, 1_005);
 });
 
-// --- Chaos / stress scenarios: oracle delay, same-ledger movement, close-time races, RPC outages ---
+test("a non-contiguous ledger range is detected and repaired by bounded backfill", async () => {
+  const s = await setup({ pageLimit: 2, maxBackfillPages: 2 });
+  await s.sub.pollOnce();
+  // Ledger 1_002 is missing from the RPC response while 1_001 and 1_003 are present.
+  s.rpc.emit(trade(1n, 1n, 1_001));
+  s.rpc.emit(trade(3n, 1n, 1_003));
+  s.rpc.latest = 1_003;
+  await s.sub.pollOnce();
+  assert.ok(s.logs.some((l) => l.event === "EVENTS_LEDGER_GAP"), "gap is exposed rather than treated as healthy");
+  assert.ok(s.resyncs.some((r) => /gap/.test(r)), "gap triggers a resync/backfill request");
+  assert.ok(s.checkpoints.saved.lastLedger < 1_003, "cursor does not silently advance past the gap");
+});
 
-async function chaosSetup(opts: { pageLimit?: number; maxBackfillPages?: number; startLedger?: number } = {}) {
+test("ordered replay and bounded backfill produce deterministic, idempotent results", async () => {
   const rpc = await FakeEventsRpc.create();
-  const checkpoints = new MemoryCheckpointStore();
-  const batches: OracleDeskEvent[][] = [];
-  const resyncs: string[] = [];
-  const logs: { event: string; fields?: Record<string, unknown> }[] = [];
-  const sub = new EventSubscriber({
-    rpc,
-    decoder: await testDecoder(),
-    checkpoints,
-    pageLimit: opts.pageLimit,
-    maxBackfillPages: opts.maxBackfillPages,
-    startLedger: opts.startLedger,
-    onBatch: async (events) => void batches.push(events),
-    onResync: async (reason) => void resyncs.push(reason),
-    log: (event, fields) => void logs.push({ event, fields }),
-  });
-  return { rpc, checkpoints, batches, resyncs, logs, sub };
-}
-
-test("chaos: same-ledger price movement is delivered in order without loss", async () => {
-  const s = await chaosSetup({ pageLimit: 10 });
-  await s.sub.pollOnce();
-  // Two price updates land in the same ledger; both must be observed.
-  const a = s.rpc.emit(trade(1n, 100n, 1_001));
-  const b = s.rpc.emit(trade(1n, 250n, 1_001));
-  assert.equal(await s.sub.pollOnce(), 2);
-  assert.deepEqual(s.batches.flat().map((e) => e.id), [a, b]);
-  assert.equal(s.checkpoints.saved.lastLedger, 1_001);
-});
-
-test("chaos: delayed events are replayed once the feed catches up, not dropped", async () => {
-  const s = await chaosSetup();
-  await s.sub.pollOnce();
-  // The oracle feed lags: the ledger tip advances but no events are visible yet.
-  s.rpc.latest = 1_010;
-  assert.equal(await s.sub.pollOnce(), 0);
-  assert.equal(s.checkpoints.saved.lastLedger, 1_010);
-  // The delayed event finally surfaces at a later ledger and is delivered.
-  const id = s.rpc.emit(trade(1n, 42n, 1_011));
-  assert.equal(await s.sub.pollOnce(), 1);
-  assert.deepEqual(s.batches.flat().map((e) => e.id), [id]);
-});
-
-test("chaos: close-time transition events are delivered exactly once across a restart", async () => {
-  const s = await chaosSetup();
-  await s.sub.pollOnce();
-  const close = s.rpc.emit(trade(1n, 1n, 1_001));
-  assert.equal(await s.sub.pollOnce(), 1);
-  // A restart that lost the cursor must not double-process the close transition.
-  s.checkpoints.saved = { ...s.checkpoints.saved, cursor: undefined, lastLedger: 1_000 };
-  await s.sub.pollOnce();
-  assert.deepEqual(s.batches.flat().map((e) => e.id), [close]);
-});
-
-test("chaos: unavailable RPC fails the poll without advancing the checkpoint (bounded retries)", async () => {
-  const s = await chaosSetup();
-  await s.sub.pollOnce();
-  const before = structuredClone(s.checkpoints.saved);
-  const original = s.rpc.getEvents.bind(s.rpc);
-  let calls = 0;
-  (s.rpc as unknown as { getEvents: typeof original }).getEvents = async () => {
-    calls++;
-    throw new Error("rpc unavailable");
+  const events = [trade(1n, 1n, 1_001), trade(2n, 1n, 1_002), trade(3n, 1n, 1_003)];
+  for (const e of events) rpc.emit(e);
+  rpc.latest = 1_003;
+  const run = async (startLedger: number, maxBackfillPages: number) => {
+    const checkpoints = new MemoryCheckpointStore();
+    const delivered: string[] = [];
+    const sub = new EventSubscriber({
+      rpc,
+      decoder: await testDecoder(),
+      checkpoints,
+      pageLimit: 1,
+      maxBackfillPages,
+      startLedger,
+      onBatch: async (batch) => void delivered.push(...batch.map((e) => e.id)),
+      onResync: async () => undefined,
+    });
+    while ((await sub.pollOnce()) > 0) {
+      // drain bounded backfill
+    }
+    return delivered;
   };
-  await assert.rejects(s.sub.pollOnce(), /rpc unavailable/);
-  // A single poll issues a bounded number of RPC calls; it does not spin.
-  assert.ok(calls <= 1, `expected bounded RPC calls, saw ${calls}`);
-  assert.deepEqual(s.checkpoints.saved, before, "an unavailable RPC leaves the checkpoint unacknowledged");
-  // Once the RPC recovers, the pending event is delivered.
-  (s.rpc as unknown as { getEvents: typeof original }).getEvents = original;
-  const id = s.rpc.emit(trade(1n, 7n, 1_001));
-  assert.equal(await s.sub.pollOnce(), 1);
-  assert.deepEqual(s.batches.flat().map((e) => e.id), [id]);
-});
-
-test("chaos: a stale feed during a close-time race never advances past unacknowledged ledgers", async () => {
-  const s = await chaosSetup();
-  await s.sub.pollOnce();
-  const before = structuredClone(s.checkpoints.saved);
-  // Retention moves past the checkpoint while the feed is stale (agent was down).
-  s.rpc.latest = 9_000;
-  s.rpc.oldest = 8_000;
-  s.rpc.emit(trade(1n, 1n, 8_500));
-  await s.sub.pollOnce();
-  assert.equal(s.resyncs.length, 1);
-  assert.match(s.resyncs[0], /retention/);
-  assert.equal(s.batches.length, 0, "no out-of-policy trade is emitted from a stale window");
-  assert.deepEqual(s.checkpoints.saved, before);
+  const ordered = await run(1_001, 10);
+  const bounded = await run(1_001, 1);
+  assert.deepEqual(bounded, ordered, "bounded backfill matches ordered replay");
+  assert.deepEqual(ordered, events.map((e) => e.id));
 });

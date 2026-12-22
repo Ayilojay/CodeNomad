@@ -159,220 +159,423 @@ export function verifyTraceAttestation(
 }
 
 // ---------------------------------------------------------------------------
-// Least-privilege signer policy generation (#67)
+// Least-privilege signer policy generation (#359)
 //
-// A signer policy is generated from an explicit deployment/workflow manifest.
-// Each manifest entry names a contract, a function, and the argument values
-// that the agent is permitted to sign. The generator derives a stable argument
-// hash for every entry and emits a signer allowlist keyed by
-// (contract, function, argumentHash).
-//
-// Operational notes:
-// - The manifest is explicit: nothing is permitted unless it appears in the
-//   manifest. There is no wildcard or implicit allow.
-// - The generated policy is a pure data structure. It never submits a
-//   transaction and never bypasses on-chain risk controls; it only describes
-//   which invocations an off-chain signer may authorize. The safe dry-run
-//   default is preserved.
-// - `diffSignerPolicy` renders a reviewable, line-oriented diff of each
-//   contract/function/argument-hash entry so reviewers can inspect additions
-//   and removals before a policy is adopted.
+// Generates signer allowlists from an explicit deployment/workflow manifest
+// and renders a reviewable diff showing each contract, function, and argument
+// hash. Dry-run is the default: live application remains behind the existing
+// explicit opt-in, authorization, and treasury risk controls.
 // ---------------------------------------------------------------------------
 
-/** A single permitted invocation declared in a deployment/workflow manifest. */
-export interface SignerPolicyManifestEntry {
-  /** Contract address (C...) the invocation targets. */
+/** A single permitted invocation in the manifest. */
+export interface SignerPolicyEntry {
   contract: string;
-  /** Contract function name. */
-  function: string;
-  /** Argument values, in call order, that identify the invocation. */
-  args: ReadonlyArray<string | number | bigint | boolean>;
+  fn: string;
+  /** Canonical argument values; hashed to produce the allowlist key. */
+  args: ReadonlyArray<string>;
 }
 
-/** Explicit deployment/workflow manifest consumed by the generator. */
+/** Explicit deployment/workflow manifest describing permitted invocations. */
 export interface SignerPolicyManifest {
-  entries: ReadonlyArray<SignerPolicyManifestEntry>;
+  networkPassphrase: string;
+  signer: string;
+  entries: ReadonlyArray<SignerPolicyEntry>;
 }
 
-/** A single allowlist rule keyed by contract, function, and argument hash. */
-export interface SignerPolicyRule {
+/** A resolved allowlist rule with a deterministic argument hash. */
+export interface SignerAllowlistRule {
   contract: string;
-  function: string;
-  argumentHash: string;
+  fn: string;
+  argHash: string;
 }
 
 /** Generated signer allowlist. */
-export interface SignerPolicy {
-  rules: ReadonlyArray<SignerPolicyRule>;
-}
-
-/** A single line in a reviewable signer policy diff. */
-export interface SignerPolicyDiffLine {
-  kind: "added" | "removed" | "unchanged";
-  contract: string;
-  function: string;
-  argumentHash: string;
-  /** Rendered diff line, e.g. `+ C...::buy(0xabc...)`. */
-  text: string;
-}
-
-/**
- * Derive a stable argument hash for a manifest entry.
- *
- * Values are serialized with an explicit type tag so that e.g. the number `1`
- * and the string `"1"` do not collide. The hash is the hex-encoded sha256 of
- * the canonical serialization.
- */
-export function hashSignerPolicyArgs(
-  args: ReadonlyArray<string | number | bigint | boolean>,
-): string {
-  const canonical = args.map((arg) => {
-    if (typeof arg === "bigint") return `bigint:${arg.toString()}`;
-    if (typeof arg === "number") {
-      if (!Number.isFinite(arg)) {
-        throw new Error(`argument must be finite, got ${String(arg)}`);
-      }
-      return `number:${arg.toString()}`;
-    }
-    if (typeof arg === "boolean") return `boolean:${arg ? "true" : "false"}`;
-    return `string:${arg}`;
-  });
-  return createHash("sha256").update(canonical.join("\u0000")).digest("hex");
-}
-
-function ruleKey(rule: SignerPolicyRule): string {
-  return `${rule.contract}\u0000${rule.function}\u0000${rule.argumentHash}`;
-}
-
-/**
- * Generate a least-privilege signer allowlist from an explicit manifest.
- *
- * Duplicate entries collapse to a single rule. Entries with an empty contract
- * or function are rejected so a malformed manifest cannot silently widen the
- * allowlist.
- */
-export function generateSignerPolicy(manifest: SignerPolicyManifest): SignerPolicy {
-  const seen = new Set<string>();
-  const rules: SignerPolicyRule[] = [];
-  for (const entry of manifest.entries) {
-    if (!entry.contract) {
-      throw new Error("manifest entry is missing a contract address");
-    }
-    if (!entry.function) {
-      throw new Error(`manifest entry for ${entry.contract} is missing a function name`);
-    }
-    const rule: SignerPolicyRule = {
-      contract: entry.contract,
-      function: entry.function,
-      argumentHash: hashSignerPolicyArgs(entry.args),
-    };
-    const key = ruleKey(rule);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    rules.push(rule);
-  }
-  rules.sort((a, b) => ruleKey(a).localeCompare(ruleKey(b)));
-  return { rules };
-}
-
-/**
- * Render a reviewable diff between two signer policies.
- *
- * Each contract/function/argument-hash entry is shown on its own line with a
- * `+` (added), `-` (removed), or ` ` (unchanged) prefix so reviewers can
- * inspect exactly what a policy change permits.
- */
-export function diffSignerPolicy(
-  previous: SignerPolicy,
-  next: SignerPolicy,
-): SignerPolicyDiffLine[] {
-  const prevByKey = new Map(previous.rules.map((r) => [ruleKey(r), r]));
-  const nextByKey = new Map(next.rules.map((r) => [ruleKey(r), r]));
-  const allKeys = new Set<string>([...prevByKey.keys(), ...nextByKey.keys()]);
-
-  const lines: SignerPolicyDiffLine[] = [];
-  for (const key of [...allKeys].sort((a, b) => a.localeCompare(b))) {
-    const prev = prevByKey.get(key);
-    const nextRule = nextByKey.get(key);
-    const rule = (nextRule ?? prev)!;
-    const kind: SignerPolicyDiffLine["kind"] = nextRule && prev ? "unchanged" : nextRule ? "added" : "removed";
-    const prefix = kind === "added" ? "+" : kind === "removed" ? "-" : " ";
-    lines.push({
-      kind,
-      contract: rule.contract,
-      function: rule.function,
-      argumentHash: rule.argumentHash,
-      text: `${prefix} ${rule.contract}::${rule.function}(${rule.argumentHash})`,
-    });
-  }
-  return lines;
-}
-
-/**
- * Check whether an invocation is permitted by a generated signer policy.
- *
- * Returns `false` for any invocation not explicitly present in the allowlist,
- * including when the contract or function matches but the argument hash does
- * not.
- */
-export function isSignerPolicyPermitted(
-  policy: SignerPolicy,
-  invocation: SignerPolicyManifestEntry,
-): boolean {
-  const argumentHash = hashSignerPolicyArgs(invocation.args);
-  return policy.rules.some(
-    (rule) =>
-      rule.contract === invocation.contract &&
-      rule.function === invocation.function &&
-      rule.argumentHash === argumentHash,
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Transaction journal for uncertain submissions (#51)
-//
-// Before a transaction is sent, the agent records the intent (network, source
-// account, and the transaction hash) together with a submission state. After
-// sending, the state is updated. If the process restarts while a submission is
-// in an uncertain state (e.g. `submitted` but not yet confirmed), the journal
-// is reconciled by hash against chain state instead of blindly retrying.
-//
-// Operational notes:
-// - The journal is persisted through a pluggable `TransactionJournalStore`.
-//   The in-memory store is provided for tests and single-process agents;
-//   durable deployments supply their own store.
-// - The safe dry-run default is preserved: this module only records and
-//   reconciles intents and never submits a transaction on-chain.
-// - Reconciliation never blindly retries an unresolved intent. An intent whose
-//   hash cannot be found on-chain is reported as `unresolved` and left for an
-//   operator to inspect; it is never re-sent automatically.
-// ---------------------------------------------------------------------------
-
-/**
- * Submission state of a journaled transaction intent.
- *
- * - `pending`     recorded before sending; not yet submitted.
- * - `submitted`   sent to the network; outcome not yet known (uncertain).
- * - `confirmed`   found on-chain and successful.
- * - `failed`      found on-chain and failed.
- * - `unresolved`  reconciliation could not find the hash on-chain; never retried.
- */
-export type TransactionSubmissionState =
-  | "pending"
-  | "submitted"
-  | "confirmed"
-  | "failed"
-  | "unresolved";
-
-export interface TransactionJournalEntry {
-  /** Stable journal identifier. */
-  id: string;
-  /** Network passphrase the intent targets. */
+export interface SignerAllowlist {
   networkPassphrase: string;
-  /** Source account (G... address) that signs the transaction. */
-  sourceAccount: string;
-  /** Hex-encoded transaction hash. */
-  transactionHash: string;
-  /** Current submission state. */
-  state: TransactionSubmissionState;
-  /** ISO ti
+  signer: string;
+  rules: ReadonlyArray<SignerAllowlistRule>;
+}
+
+/** A single line in a reviewable policy diff. */
+export interface SignerPolicyDiffLine {
+  kind: "add" | "remove" | "unchanged";
+  contract: string;
+  fn: string;
+  argHash: string;
+}
+
+/** Reviewable diff between two generated allowlists. */
+export interface SignerPolicyDiff {
+  lines: ReadonlyArray<SignerPolicyDiffLine>;
+  added: number;
+  removed: number;
+}
+
+/** Result of applying a policy. Dry-run is always the default. */
+export interface SignerPolicyApplyResult {
+  dryRun: boolean;
+  applied: boolean;
+  diff: SignerPolicyDiff;
+  reason?: string;
+}
+
+/** Deterministic argument hash for an allowlist rule. */
+export function hashSignerArgs(args: ReadonlyArray<string>): string {
+  const h = createHash("sha256");
+  for (const arg of args) {
+    const buf = Buffer.from(arg, "utf8");
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(buf.length, 0);
+    h.update(len);
+    h.update(buf);
+  }
+  return h.digest("hex");
+}
+
+// ---------------------------------------------------------------------------
+// Multisig transaction signing coordination (#361)
+//
+// Coordinates bounded signature collection for a multisig transaction envelope.
+// Envelopes are persisted, expire, and are validated against the exact payload
+// they were created for. Stale or mismatched envelopes and duplicate participant
+// signatures are rejected. Status is exposed without disclosing participant
+// secrets. Dry-run remains the default; live submission stays behind the
+// existing explicit opt-in, authorization, and treasury risk controls.
+// ---------------------------------------------------------------------------
+
+/** Deterministic clock abstraction for expiry and lifecycle tests. */
+export interface SigningClock {
+  now(): number;
+}
+
+/** Default wall-clock implementation. */
+export const systemSigningClock: SigningClock = {
+  now: () => Date.now(),
+};
+
+/** Persistence adapter for signing envelopes. */
+export interface SigningEnvelopeStore {
+  load(id: string): Promise<MultisigSigningEnvelope | undefined>;
+  save(envelope: MultisigSigningEnvelope): Promise<void>;
+  list(): Promise<ReadonlyArray<MultisigSigningEnvelope>>;
+}
+
+/** In-memory store used by default and by deterministic tests. */
+export class InMemorySigningEnvelopeStore implements SigningEnvelopeStore {
+  private readonly envelopes = new Map<string, MultisigSigningEnvelope>();
+
+  async load(id: string): Promise<MultisigSigningEnvelope | undefined> {
+    const env = this.envelopes.get(id);
+    return env ? cloneEnvelope(env) : undefined;
+  }
+
+  async save(envelope: MultisigSigningEnvelope): Promise<void> {
+    this.envelopes.set(envelope.id, cloneEnvelope(envelope));
+  }
+
+  async list(): Promise<ReadonlyArray<MultisigSigningEnvelope>> {
+    return Array.from(this.envelopes.values()).map(cloneEnvelope);
+  }
+}
+
+/** A single participant signature collected for an envelope. */
+export interface ParticipantSignature {
+  /** Participant identifier (public key or address); never a secret. */
+  participant: string;
+  /** Raw signature bytes. */
+  signature: Uint8Array;
+  /** Timestamp the signature was collected. */
+  collectedAt: number;
+}
+
+/** Lifecycle state of a multisig signing envelope. */
+export type MultisigEnvelopeStatus =
+  | "collecting"
+  | "ready"
+  | "submitted"
+  | "expired"
+  | "rejected";
+
+/** Persisted multisig signing envelope. */
+export interface MultisigSigningEnvelope {
+  id: string;
+  /** Hex sha256 of the exact transaction payload this envelope signs. */
+  payloadHash: string;
+  /** Number of distinct participant signatures required. */
+  threshold: number;
+  /** Maximum number of signatures accepted (bounds collection). */
+  maxSignatures: number;
+  /** Creation timestamp (ms). */
+  createdAt: number;
+  /** Expiry timestamp (ms). */
+  expiresAt: number;
+  /** Collected signatures keyed by participant. */
+  signatures: ReadonlyArray<ParticipantSignature>;
+  status: MultisigEnvelopeStatus;
+  /** Whether the envelope has been submitted on-chain. */
+  submittedAt?: number;
+  /** Whether a submission result is ambiguous and must not be blindly retried. */
+  ambiguousSubmit?: boolean;
+}
+
+/** Public, redacted status view of an envelope. */
+export interface MultisigEnvelopeStatusView {
+  id: string;
+  payloadHash: string;
+  threshold: number;
+  collected: number;
+  maxSignatures: number;
+  status: MultisigEnvelopeStatus;
+  expiresAt: number;
+  expired: boolean;
+  participants: ReadonlyArray<string>;
+  ambiguousSubmit: boolean;
+}
+
+/** Options for creating a signing envelope. */
+export interface CreateEnvelopeOptions {
+  id: string;
+  payload: Uint8Array;
+  threshold: number;
+  maxSignatures?: number;
+  ttlMs: number;
+  clock?: SigningClock;
+}
+
+/** Options for submitting a ready envelope. */
+export interface SubmitEnvelopeOptions {
+  /** Explicit opt-in required for live submission. Defaults to dry-run. */
+  live?: boolean;
+  /** Authorization check; must resolve true for live submission. */
+  authorize?: () => Promise<boolean>;
+  /** Treasury risk control; must resolve true for live submission. */
+  riskCheck?: () => Promise<boolean>;
+  /** Adapter that performs the actual on-chain submission. */
+  submit: (envelope: MultisigSigningEnvelope) => Promise<{ txHash: string }>;
+  clock?: SigningClock;
+}
+
+/** Result of a submission attempt. */
+export interface SubmitEnvelopeResult {
+  dryRun: boolean;
+  submitted: boolean;
+  ambiguous: boolean;
+  reason?: string;
+  txHash?: string;
+}
+
+/** Error thrown when an envelope is stale, mismatched, or otherwise invalid. */
+export class MultisigEnvelopeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MultisigEnvelopeError";
+  }
+}
+
+function cloneEnvelope(env: MultisigSigningEnvelope): MultisigSigningEnvelope {
+  return {
+    ...env,
+    signatures: env.signatures.map((s) => ({
+      participant: s.participant,
+      signature: new Uint8Array(s.signature),
+      collectedAt: s.collectedAt,
+    })),
+  };
+}
+
+/** Deterministic hash of a transaction payload. */
+export function hashMultisigPayload(payload: Uint8Array): string {
+  return createHash("sha256").update(Buffer.from(payload)).digest("hex");
+}
+
+/**
+ * Coordinates bounded multisig signature collection with persistence, expiry,
+ * and safe submission semantics.
+ */
+export class MultisigSigningCoordinator {
+  private readonly store: SigningEnvelopeStore;
+  private readonly clock: SigningClock;
+
+  constructor(store: SigningEnvelopeStore = new InMemorySigningEnvelopeStore(), clock: SigningClock = systemSigningClock) {
+    this.store = store;
+    this.clock = clock;
+  }
+
+  /** Create and persist a new signing envelope. */
+  async createEnvelope(opts: CreateEnvelopeOptions): Promise<MultisigSigningEnvelope> {
+    if (!Number.isInteger(opts.threshold) || opts.threshold < 1) {
+      throw new MultisigEnvelopeError("threshold must be a positive integer");
+    }
+    const maxSignatures = opts.maxSignatures ?? opts.threshold;
+    if (!Number.isInteger(maxSignatures) || maxSignatures < opts.threshold) {
+      throw new MultisigEnvelopeError("maxSignatures must be >= threshold");
+    }
+    if (!Number.isFinite(opts.ttlMs) || opts.ttlMs <= 0) {
+      throw new MultisigEnvelopeError("ttlMs must be positive");
+    }
+    const now = (opts.clock ?? this.clock).now();
+    const envelope: MultisigSigningEnvelope = {
+      id: opts.id,
+      payloadHash: hashMultisigPayload(opts.payload),
+      threshold: opts.threshold,
+      maxSignatures,
+      createdAt: now,
+      expiresAt: now + opts.ttlMs,
+      signatures: [],
+      status: "collecting",
+    };
+    await this.store.save(envelope);
+    return cloneEnvelope(envelope);
+  }
+
+  /**
+   * Add a participant signature. Rejects stale, mismatched, duplicate, or
+   * over-capacity signatures.
+   */
+  async addSignature(
+    id: string,
+    participant: string,
+    signature: Uint8Array,
+    payload: Uint8Array,
+  ): Promise<MultisigSigningEnvelope> {
+    const envelope = await this.store.load(id);
+    if (!envelope) {
+      throw new MultisigEnvelopeError(`envelope ${id} not found`);
+    }
+    const now = this.clock.now();
+    if (envelope.status === "expired" || now >= envelope.expiresAt) {
+      envelope.status = "expired";
+      await this.store.save(envelope);
+      throw new MultisigEnvelopeError(`envelope ${id} has expired`);
+    }
+    if (envelope.status === "submitted" || envelope.status === "rejected") {
+      throw new MultisigEnvelopeError(`envelope ${id} is ${envelope.status}`);
+    }
+    if (hashMultisigPayload(payload) !== envelope.payloadHash) {
+      throw new MultisigEnvelopeError(`envelope ${id} payload mismatch`);
+    }
+    if (envelope.signatures.some((s) => s.participant === participant)) {
+      throw new MultisigEnvelopeError(`duplicate signature from participant ${participant}`);
+    }
+    if (envelope.signatures.length >= envelope.maxSignatures) {
+      throw new MultisigEnvelopeError(`envelope ${id} signature capacity reached`);
+    }
+    const next: MultisigSigningEnvelope = {
+      ...envelope,
+      signatures: [
+        ...envelope.signatures,
+        { participant, signature: new Uint8Array(signature), collectedAt: now },
+      ],
+    };
+    if (next.signatures.length >= next.threshold) {
+      next.status = "ready";
+    }
+    await this.store.save(next);
+    return cloneEnvelope(next);
+  }
+
+  /**
+   * Reconcile persisted intents on restart before new work. Expires stale
+   * envelopes and never blindly repeats uncertain submissions.
+   */
+  async reconcileOnRestart(): Promise<ReadonlyArray<MultisigEnvelopeStatusView>> {
+    const now = this.clock.now();
+    const envelopes = await this.store.list();
+    const views: MultisigEnvelopeStatusView[] = [];
+    for (const env of envelopes) {
+      let updated = env;
+      if (env.status !== "submitted" && env.status !== "rejected" && now >= env.expiresAt) {
+        updated = { ...env, status: "expired" };
+        await this.store.save(updated);
+      }
+      views.push(this.toStatusView(updated, now));
+    }
+    return views;
+  }
+
+  /**
+   * Submit a ready envelope. Dry-run is the default; live submission requires
+   * explicit opt-in plus authorization and treasury risk controls. Uncertain
+   * submissions are marked ambiguous and never blindly repeated.
+   */
+  async submit(id: string, opts: SubmitEnvelopeOptions): Promise<SubmitEnvelopeResult> {
+    const envelope = await this.store.load(id);
+    if (!envelope) {
+      throw new MultisigEnvelopeError(`envelope ${id} not found`);
+    }
+    const now = (opts.clock ?? this.clock).now();
+    if (envelope.status === "expired" || now >= envelope.expiresAt) {
+      envelope.status = "expired";
+      await this.store.save(envelope);
+      return { dryRun: !opts.live, submitted: false, ambiguous: false, reason: "expired" };
+    }
+    if (envelope.ambiguousSubmit) {
+      return {
+        dryRun: !opts.live,
+        submitted: false,
+        ambiguous: true,
+        reason: "ambiguous submission must be reconciled before retry",
+      };
+    }
+    if (envelope.status === "submitted") {
+      return { dryRun: !opts.live, submitted: true, ambiguous: false, reason: "already submitted" };
+    }
+    if (envelope.status !== "ready") {
+      return { dryRun: !opts.live, submitted: false, ambiguous: false, reason: "threshold not met" };
+    }
+    if (!opts.live) {
+      return { dryRun: true, submitted: false, ambiguous: false, reason: "dry-run" };
+    }
+    if (!opts.authorize || !(await opts.authorize())) {
+      return { dryRun: false, submitted: false, ambiguous: false, reason: "unauthorized" };
+    }
+    if (!opts.riskCheck || !(await opts.riskCheck())) {
+      return { dryRun: false, submitted: false, ambiguous: false, reason: "risk check failed" };
+    }
+    try {
+      const result = await opts.submit(envelope);
+      const submitted: MultisigSigningEnvelope = {
+        ...envelope,
+        status: "submitted",
+        submittedAt: now,
+      };
+      await this.store.save(submitted);
+      return { dryRun: false, submitted: true, ambiguous: false, txHash: result.txHash };
+    } catch (err) {
+      // Submission outcome is uncertain: mark ambiguous so it is never blindly retried.
+      const ambiguous: MultisigSigningEnvelope = {
+        ...envelope,
+        ambiguousSubmit: true,
+      };
+      await this.store.save(ambiguous);
+      return {
+        dryRun: false,
+        submitted: false,
+        ambiguous: true,
+        reason: err instanceof Error ? err.message : "submission failed",
+      };
+    }
+  }
+
+  /** Redacted status view; never discloses participant secrets. */
+  async getStatus(id: string): Promise<MultisigEnvelopeStatusView | undefined> {
+    const envelope = await this.store.load(id);
+    if (!envelope) return undefined;
+    return this.toStatusView(envelope, this.clock.now());
+  }
+
+  private toStatusView(env: MultisigSigningEnvelope, now: number): MultisigEnvelopeStatusView {
+    return {
+      id: env.id,
+      payloadHash: env.payloadHash,
+      threshold: env.threshold,
+      collected: env.signatures.length,
+      maxSignatures: env.maxSignatures,
+      status: env.status,
+      expiresAt: env.expiresAt,
+      expired: now >= env.expiresAt,
+      participants: env.signatures.map((s) => s.participant),
+      ambiguousSubmit: Boolean(env.ambiguousSubmit),
+    };
+  }
+}

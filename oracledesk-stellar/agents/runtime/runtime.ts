@@ -24,6 +24,19 @@ export interface TaskContext {
   submit: <T>(fn: () => Promise<T>, intent?: string) => Promise<T>;
   log: Logger;
   now: () => number;
+  /**
+   * Per-task durable state, namespaced by task name so a restart resumes
+   * exactly where the previous process stopped. Writes are flushed to the
+   * shared store immediately, so a crash between steps never loses progress.
+   */
+  taskState: TaskState;
+}
+
+export interface TaskState {
+  get<T>(key: string): T | undefined;
+  set<T>(key: string, value: T): Promise<void>;
+  delete(key: string): Promise<void>;
+  keys(): string[];
 }
 
 export interface Task {
@@ -93,6 +106,7 @@ export class Runtime {
   private failures: number[] = [];
   private inFlight = 0;
   private readonly pending = new Map<number, string>();
+  private readonly taskStates = new Map<string, TaskState>();
   private nextIntent = 0;
   private stopping: Promise<void> | undefined;
   private done!: () => void;
@@ -122,6 +136,27 @@ export class Runtime {
     return this.inFlight;
   }
 
+  private taskStateFor(task: Task): TaskState {
+    let ts = this.taskStates.get(task.name);
+    if (!ts) {
+      const prefix = `task:${task.name}:`;
+      ts = {
+        get: <T>(key: string) => this.o.state.get<T>(`${prefix}${key}`),
+        set: async <T>(key: string, value: T) => {
+          await this.o.state.set(`${prefix}${key}`, value);
+          await this.o.state.flush().catch((err) => this.log.error("STATE_FLUSH_FAILED", { err }));
+        },
+        delete: async (key: string) => {
+          await this.o.state.delete(`${prefix}${key}`);
+          await this.o.state.flush().catch((err) => this.log.error("STATE_FLUSH_FAILED", { err }));
+        },
+        keys: () => this.o.state.keys().filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length)),
+      };
+      this.taskStates.set(task.name, ts);
+    }
+    return ts;
+  }
+
   private context(task: Task): TaskContext {
     return {
       signal: this.controller.signal,
@@ -134,6 +169,7 @@ export class Runtime {
         error: (e, f) => this.log.error(e, { task: task.name, ...f }),
       },
       now: this.now,
+      taskState: this.taskStateFor(task),
     };
   }
 
@@ -189,6 +225,12 @@ export class Runtime {
         this.log.info("TASK_ABORTED", { task: task.name });
         return true;
       }
+      // A shutdown that began while the task was running is not a failure:
+      // the task stopped between steps and will resume from persisted state.
+      if (this.controller.signal.aborted) {
+        this.log.info("TASK_ABORTED", { task: task.name, reason: "shutdown" });
+        return true;
+      }
       const n = (this.consecutive.get(task.name) ?? 0) + 1;
       this.consecutive.set(task.name, n);
       this.recordFailure(task, n, err);
@@ -240,6 +282,10 @@ export class Runtime {
           await task.run(this.context(task));
           this.log.info("TASK_OK", { task: task.name, once: true });
         } catch (err) {
+          if (this.controller.signal.aborted) {
+            this.log.info("TASK_ABORTED", { task: task.name, once: true, reason: "shutdown" });
+            break;
+          }
           this.log.error("TASK_FAILED", { task: task.name, once: true, err });
           this.exitCode = 1;
           firstError ??= err;
@@ -272,9 +318,9 @@ export class Runtime {
       let graceTimer: unknown;
       const timedOut = await Promise.race([
         Promise.allSettled([...this.loops.values()]).then(() => false),
-        new Promise<boolean>((r) => (graceTimer = setTimeout(() => r(true), this.o.shutdownGraceMs))),
+        new Promise<boolean>((r) => (graceTimer = this.timers.setTimeout(() => r(true), this.o.shutdownGraceMs))),
       ]);
-      clearTimeout(graceTimer as NodeJS.Timeout);
+      this.timers.clearTimeout(graceTimer);
       await this.o.state.flush().catch((err) => this.log.error("STATE_FLUSH_FAILED", { err }));
       if (timedOut && this.inFlight > 0) {
         this.log.error("SHUTDOWN_WITH_INFLIGHT", { pending: [...this.pending.entries()].map(([id, intent]) => ({ id, intent })) });
@@ -282,6 +328,11 @@ export class Runtime {
         // Keep the lease but let the process exit; its TTL expires on its own.
         (this.o.lease as { unref?: () => void }).unref?.();
       } else {
+        // Wait for any submission that outlived the grace window to finish and
+        // flush its state before releasing the lease, so a new instance never
+        // observes a half-recorded transaction.
+        await this.mutex.run(async () => {}).catch(() => {});
+        await this.o.state.flush().catch((err) => this.log.error("STATE_FLUSH_FAILED", { err }));
         await this.o.lease.release();
       }
       this.log.info("RUNTIME_STOPPED", { reason, exitCode: this.exitCode });

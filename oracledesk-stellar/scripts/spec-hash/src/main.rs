@@ -19,5 +19,13 @@ fn main() -> ExitCode {
             eprintln!("mismatch: expected {expected}, computed {actual}");
             ExitCode::from(1)
         }
+        Err(CliError::Version(message)) => {
+            eprintln!("version error: {message}\n\n{USAGE}");
+            ExitCode::from(2)
+        }
+        Err(CliError::Conversion(message)) => {
+            eprintln!("conversion error: {message}\n\n{USAGE}");
+            ExitCode::from(2)
+        }
     }
 }

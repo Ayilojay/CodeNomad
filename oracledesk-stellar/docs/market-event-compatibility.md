@@ -26,6 +26,7 @@ ordered, starting with the event symbol followed by the listed values.
 | `protocol_fee_share_changed` | — | `old: u32`, `new: u32` |
 | `position_transferred` | `market_id: u64`, `from: Address` | `to: Address`, `outcome: Outcome`, `amount: i128` |
 | `lp_transferred` | `market_id: u64` | `from: Address`, `to: Address` |
+| `oracle_snapshot` | `market_id: u64` | `feed: Address`, `round: u32`, `price: i128`, `timestamp: u64`, `sampled_at: u64` |
 
 A new event symbol is additive when existing events keep their wire shapes
 and emission semantics. Clients should tolerate unknown symbols and advance
@@ -47,6 +48,28 @@ The recipient is unknown from the legacy event alone.
 Both resolve and void emit `market_resolved`. A resolved event has a
 `Some(Outcome)` value and a void encodes `None`. Bulk redemption and pool
 claims emit the existing per-market event shapes for processed entries.
+
+`oracle_snapshot` is emitted by the resolver snapshot service when it
+commits a historical price snapshot for a market that is closing. It is
+additive: no existing symbol, topic order or payload shape changes, and
+the event is emitted only by the snapshot service, never by the market
+core contract. `feed` is the committed oracle contract address, `round`
+is the oracle round the sample was read from, `price` is the sampled
+value in the feed's native units, `timestamp` is the oracle-reported
+sample time and `sampled_at` is the ledger timestamp at which the
+service read the feed. Consumers that do not understand the symbol must
+skip it and advance their cursor, as with any unknown event.
+
+Replay expectations: the snapshot event is the evidence record for a
+resolution that relies on a snapshot. A replay that pairs `oracle_snapshot`
+with the subsequent `market_resolved` for the same `market_id` must
+reproduce the committed outcome; the event carries the feed, round,
+price and timestamps needed to re-derive it without re-reading the
+oracle. A missed or stale feed produces no `oracle_snapshot` event and
+is reported to operators out of band, so absence of the event is itself
+replayable evidence that no snapshot was committed. Because the payload
+is a new symbol, adding fields later requires a new symbol rather than
+extending this one.
 
 The golden fixtures under
 `contracts/integration-tests/tests/fixtures/market-events` pin the V0 spec

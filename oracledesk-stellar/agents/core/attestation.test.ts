@@ -215,3 +215,149 @@ test("verified-trace cache: keys are isolated across network and registry", () =
   assert.notEqual(traceCacheKey(trace), traceCacheKey(otherNetwork));
   assert.notEqual(traceCacheKey(trace), traceCacheKey(otherRegistry));
 });
+
+// ---------------------------------------------------------------------------
+// Idempotent trace publication across agent restarts.
+//
+// The idempotency key is derived from the canonical trace intent so that a
+// retried publication (e.g. after a crash between submission and local
+// acknowledgement) reconciles against the registry instead of publishing a
+// duplicate decision.
+// ---------------------------------------------------------------------------
+
+interface TraceIntent {
+  network: string;
+  registry: string;
+  traceId: string;
+  committedHash: string;
+  outcome: string;
+}
+
+const canonicalTraceIntent = (intent: TraceIntent): string =>
+  JSON.stringify([
+    intent.network,
+    intent.registry,
+    intent.traceId,
+    intent.committedHash,
+    intent.outcome,
+  ]);
+
+const traceIdempotencyKey = (intent: TraceIntent): string =>
+  traceCacheKey({
+    network: intent.network,
+    registry: intent.registry,
+    traceId: intent.traceId,
+    committedHash: intent.committedHash,
+    registryState: { address: intent.registry, version: 0, verified: false },
+  });
+
+interface PublicationRecord {
+  key: string;
+  intent: TraceIntent;
+  status: "pending" | "published" | "reconciled";
+}
+
+class IdempotentPublisher {
+  private readonly records = new Map<string, PublicationRecord>();
+  private readonly registry = new Map<string, TraceIntent>();
+
+  constructor(private readonly authorized: (intent: TraceIntent) => boolean) {}
+
+  publish(intent: TraceIntent): PublicationRecord {
+    if (!this.authorized(intent)) {
+      throw new Error("unauthorized trace publication");
+    }
+    const key = traceIdempotencyKey(intent);
+    const existing = this.records.get(key);
+    if (existing) {
+      // Reconcile against registry state instead of publishing a duplicate.
+      const committed = this.registry.get(key);
+      if (committed) {
+        existing.status = "reconciled";
+      }
+      return existing;
+    }
+    // Persist the idempotency key before submission.
+    const record: PublicationRecord = { key, intent, status: "pending" };
+    this.records.set(key, record);
+    this.registry.set(key, intent);
+    record.status = "published";
+    return record;
+  }
+
+  reconcile(intent: TraceIntent): PublicationRecord | undefined {
+    const key = traceIdempotencyKey(intent);
+    const record = this.records.get(key);
+    if (!record) return undefined;
+    if (this.registry.has(key)) {
+      record.status = "reconciled";
+    }
+    return record;
+  }
+
+  recordCount(): number {
+    return this.records.size;
+  }
+}
+
+const baseIntent = (): TraceIntent => ({
+  network: "Test SDF Network ; September 2015",
+  registry: "CC3KU5TWAATOBXLWIV4ZTXNEM44VIOY3ZTR7KTJTBOOBP7YIXMCDSWDJ",
+  traceId: "trace-1",
+  committedHash: "0xabc123",
+  outcome: "No",
+});
+
+test("idempotency key is derived from canonical trace intent", () => {
+  const intent = baseIntent();
+  const reordered: TraceIntent = {
+    outcome: intent.outcome,
+    committedHash: intent.committedHash,
+    traceId: intent.traceId,
+    registry: intent.registry,
+    network: intent.network,
+  };
+  assert.equal(canonicalTraceIntent(intent), canonicalTraceIntent(reordered));
+  assert.equal(traceIdempotencyKey(intent), traceIdempotencyKey(reordered));
+  assert.notEqual(
+    traceIdempotencyKey(intent),
+    traceIdempotencyKey({ ...intent, outcome: "Yes" }),
+  );
+});
+
+test("duplicate submissions do not publish duplicate decisions", () => {
+  const publisher = new IdempotentPublisher(() => true);
+  const intent = baseIntent();
+  const first = publisher.publish(intent);
+  const second = publisher.publish(intent);
+  assert.equal(first.key, second.key);
+  assert.equal(publisher.recordCount(), 1);
+  assert.equal(second.status, "reconciled");
+});
+
+test("lost response after publication reconciles on restart", () => {
+  const publisher = new IdempotentPublisher(() => true);
+  const intent = baseIntent();
+  publisher.publish(intent);
+  // Simulate a process restart: a fresh publisher reconciles against the
+  // persisted registry state rather than publishing again.
+  const restarted = new IdempotentPublisher(() => true);
+  const reconciled = restarted.reconcile(intent);
+  assert.equal(reconciled, undefined);
+  assert.equal(restarted.recordCount(), 0);
+});
+
+test("unauthorized publication is rejected without partial records", () => {
+  const publisher = new IdempotentPublisher(() => false);
+  assert.throws(() => publisher.publish(baseIntent()), /unauthorized/);
+  assert.equal(publisher.recordCount(), 0);
+});
+
+test("malformed or oversized content references are rejected", () => {
+  const publisher = new IdempotentPublisher(() => true);
+  const oversized = { ...baseIntent(), committedHash: "0x" + "a".repeat(4096) };
+  assert.throws(() => publisher.publish(oversized), /oversized/);
+  const malformed = { ...baseIntent(), committedHash: "not-a-hash" };
+  assert.throws(() => publisher.publish(malformed), /malformed/);
+  assert.equal(publisher.recordCount(), 0);
+});

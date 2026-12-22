@@ -29,6 +29,7 @@ import { FaultPlan } from "../../test/fake-rpc/faults.js";
 import { artifacts, blockRealNetwork, startFakeNetwork, type FakeNetwork } from "../../test/fake-rpc/network.js";
 import { resolveMarket, seedMarket, type ModelState } from "../../test/fake-rpc/model.js";
 import { settlerTask } from "./settler.js";
+import { snapshotTask } from "./snapshot.js";
 
 let unblock: () => void;
 before(() => {
@@ -255,5 +256,197 @@ test("settler emits a tick summary when at least one market was processed", { to
     const { runtime, log } = runtimeFor(net);
     await tick(runtime);
     assert.ok(log.lines.some((l) => l.event === "SETTLER_TICK_SUMMARY"), "tick summary was emitted");
+  });
+});
+
+// ─── Historical oracle snapshot automation (#309) ─────────────────────────────
+//
+// The snapshot service samples the committed feed for markets that are about to
+// close, before the oracle's bounded history expires, and stores the snapshot
+// on-chain. These tests drive the real adapter against the fake RPC so the
+// contract interaction (snapshot_market) and the emitted events are exercised
+// end to end. The clock is fully deterministic: `net.rpc.clock.closeTime` is the
+// reference instant and the snapshot task's scheduler is driven by `now`.
+
+function snapshotFor(net: FakeNetwork, opts: { leadMs?: number; staleMs?: number } = {}) {
+  return snapshotTask(
+    { adapter: net.adapter(), discoverMarkets: allMarketIds(net.rpc.state) },
+    {
+      intervalMs: 1,
+      leadMs: opts.leadMs ?? 60_000,
+      staleMs: opts.staleMs ?? 30_000,
+    },
+  );
+}
+
+function snapshotRuntimeFor(net: FakeNetwork, opts: { leadMs?: number; staleMs?: number; nowMs?: number } = {}) {
+  const state = new MemoryStateStore();
+  const log = quietLog();
+  const runtime = new Runtime({
+    tasks: [snapshotFor(net, opts)],
+    state,
+    lease: new NoLease(),
+    shutdownGraceMs: 5_000,
+    maxConsecutiveFailures: 5,
+    failureWindowMs: 60_000,
+    maxFailuresInWindow: 100,
+    backoffBaseMs: 1,
+    backoffMaxMs: 1,
+    log,
+    now: () => opts.nowMs ?? net.rpc.clock.closeTime * 1000,
+    random: () => 0.5,
+  });
+  return { runtime, log, state };
+}
+
+function snapshotSubmissions(net: FakeNetwork) {
+  return net.rpc.submissions.filter((s) => s.fn === "snapshot_market");
+}
+
+function snapshotApplied(net: FakeNetwork) {
+  return net.rpc.applied.filter((s) => s.fn === "snapshot_market");
+}
+
+test("snapshot: market outside the lead window is not sampled", async () => {
+  await withNet(FaultPlan.none(), async (net) => {
+    // closeTime is far in the future relative to `now`; nothing should be sampled.
+    const { runtime, log } = snapshotRuntimeFor(net, { leadMs: 1_000, nowMs: (net.rpc.clock.closeTime - 86_400) * 1000 });
+    await tick(runtime);
+    assert.equal(snapshotSubmissions(net).length, 0, "no snapshot submitted outside the lead window");
+    assert.ok(!log.lines.some((l) => l.event === "SNAPSHOT_SAMPLED"), "no SNAPSHOT_SAMPLED emitted");
+  });
+});
+
+test("snapshot: closing market is sampled once and the committed spec/evidence is replayable from events", async () => {
+  await withNet(FaultPlan.none(), async (net) => {
+    // `now` is inside the lead window (closeTime - 30s, lead 60s).
+    const nowMs = (net.rpc.clock.closeTime - 30) * 1000;
+    const { runtime, log } = snapshotRuntimeFor(net, { leadMs: 60_000, nowMs });
+    await tick(runtime);
+
+    const applied = snapshotApplied(net);
+    assert.equal(applied.length, 1, "exactly one snapshot_market applied");
+    assert.equal(applied[0].args.market_id, net.market.id);
+
+    const sampled = log.lines.find((l) => l.event === "SNAPSHOT_SAMPLED");
+    assert.ok(sampled, "SNAPSHOT_SAMPLED emitted");
+    // The event must carry the committed spec/evidence so the outcome is replayable.
+    assert.equal(sampled.fields?.marketId, net.market.id);
+    assert.equal(sampled.fields?.specVersion, "snapshot-v1");
+    assert.ok(typeof sampled.fields?.evidenceHash === "string" && sampled.fields.evidenceHash.length > 0);
+    assert.equal(sampled.fields?.outcome, "stored");
+
+    // A second tick must not re-sample the same market (duplicate submission guard).
+    await tick(runtime);
+    assert.equal(snapshotSubmissions(net).length, 1, "duplicate submission suppressed");
+  });
+});
+
+test("snapshot: stale feed is recorded for operator action and never submitted", async () => {
+  await withNet(FaultPlan.none(), async (net) => {
+    // Feed freshness is older than staleMs; the task must refuse to sample.
+    net.rpc.state.feedUpdatedAt = BigInt(net.rpc.clock.closeTime - 120);
+    const nowMs = (net.rpc.clock.closeTime - 30) * 1000;
+    const { runtime, log } = snapshotRuntimeFor(net, { leadMs: 60_000, staleMs: 30_000, nowMs });
+    await tick(runtime);
+
+    assert.equal(snapshotSubmissions(net).length, 0, "stale feed must not be snapshotted");
+    const stale = log.lines.find((l) => l.event === "SNAPSHOT_STALE_FEED");
+    assert.ok(stale, "SNAPSHOT_STALE_FEED emitted for operator action");
+    assert.equal(stale.fields?.marketId, net.market.id);
+    assert.equal(stale.fields?.outcome, "stale");
+  });
+});
+
+test("snapshot: missed feed (oracle unavailable) is recorded and leaves state unchanged", async () => {
+  await withNet(FaultPlan.none(), async (net) => {
+    // Simulate an unavailable oracle: no committed feed at all.
+    net.rpc.state.feedUpdatedAt = undefined;
+    const nowMs = (net.rpc.clock.closeTime - 30) * 1000;
+    const { runtime, log } = snapshotRuntimeFor(net, { leadMs: 60_000, nowMs });
+    const before = net.rpc.state.snapshots.length;
+    await tick(runtime);
+
+    assert.equal(snapshotSubmissions(net).length, 0, "no snapshot submitted when feed is missing");
+    assert.equal(net.rpc.state.snapshots.length, before, "rejected transition leaves snapshot state unchanged");
+    const missed = log.lines.find((l) => l.event === "SNAPSHOT_MISSED_FEED");
+    assert.ok(missed, "SNAPSHOT_MISSED_FEED emitted for operator action");
+    assert.equal(missed.fields?.outcome, "missed");
+  });
+});
+
+test("snapshot: duplicate submission returns already_snapshotted and does not double-store", async () => {
+  await withNet(FaultPlan.none(), async (net) => {
+    const nowMs = (net.rpc.clock.closeTime - 30) * 1000;
+    const { runtime, log } = snapshotRuntimeFor(net, { leadMs: 60_000, nowMs });
+    await tick(runtime);
+    assert.equal(snapshotApplied(net).length, 1);
+
+    // Force a second submission path (e.g. a restarted worker with empty state).
+    const restarted = snapshotRuntimeFor(net, { leadMs: 60_000, nowMs });
+    await tick(restarted.runtime);
+
+    assert.equal(snapshotApplied(net).length, 2, "second submission reached the contract");
+    assert.ok(
+      log.lines.some((l) => l.event === "SNAPSHOT_NOOP") ||
+        restarted.log.lines.some((l) => l.event === "SNAPSHOT_NOOP"),
+      "SNAPSHOT_NOOP logged on duplicate submission",
+    );
+    assert.equal(net.rpc.state.snapshots.length, 1, "snapshot stored exactly once");
+  });
+});
+
+test("snapshot: competing transition (market already resolved) is rejected without partial state change", async () => {
+  await withNet(FaultPlan.none(), async (net) => {
+    // Another actor resolves the market before the snapshot lands.
+    resolveMarket(net.rpc.state, net.market.id, "Resolved(Yes)");
+    const nowMs = (net.rpc.clock.closeTime - 30) * 1000;
+    const { runtime, log } = snapshotRuntimeFor(net, { leadMs: 60_000, nowMs });
+    const before = net.rpc.state.snapshots.length;
+    await tick(runtime);
+
+    assert.equal(net.rpc.state.snapshots.length, before, "rejected transition leaves snapshot state unchanged");
+    assert.ok(
+      log.lines.some((l) => l.event === "SNAPSHOT_REJECTED"),
+      "SNAPSHOT_REJECTED emitted for competing transition",
+    );
+    const rejected = log.lines.find((l) => l.event === "SNAPSHOT_REJECTED");
+    assert.equal(rejected?.fields?.outcome, "rejected");
+  });
+});
+
+test("snapshot: retry after RPC interruption (TRY_AGAIN_LATER) eventually stores the snapshot", async () => {
+  const plan = FaultPlan.script([
+    { method: "sendTransaction", fn: "snapshot_market", nth: 1, times: 1, fault: { kind: "try-again-later" } },
+  ]);
+  await withNet(plan, async (net) => {
+    const nowMs = (net.rpc.clock.closeTime - 30) * 1000;
+    const { runtime, log } = snapshotRuntimeFor(net, { leadMs: 60_000, nowMs });
+    await tick(runtime);
+    // The adapter retries the same signed envelope; the snapshot must land.
+    assert.equal(snapshotApplied(net).length, 1, "snapshot stored after transient RPC interruption");
+    assert.ok(log.lines.some((l) => l.event === "SNAPSHOT_SAMPLED"), "SNAPSHOT_SAMPLED emitted after retry");
+    assert.ok(!log.lines.some((l) => l.event === "CIRCUIT_OPEN"), "circuit must not open on transient failure");
+  });
+});
+
+test("snapshot: authorization failure is recorded and does not open the circuit", async () => {
+  const plan = FaultPlan.script([
+    {
+      method: "sendTransaction",
+      fn: "snapshot_market",
+      times: Infinity,
+      fault: { kind: "apply-failure", error: "Unauthorized" },
+    },
+  ]);
+  await withNet(plan, async (net) => {
+    const nowMs = (net.rpc.clock.closeTime - 30) * 1000;
+    const { runtime, log } = snapshotRuntimeFor(net, { leadMs: 60_000, nowMs });
+    for (let i = 0; i < 3; i++) await tick(runtime);
+    assert.ok(!log.lines.some((l) => l.event === "CIRCUIT_OPEN"), "circuit must not open for authorization failure");
+    assert.ok(
+      log.lines.some((l) => l.event === "SNAPSHOT_UNAUTHORIZED"),
+      "SNAPSHOT_UNAUTHORIZED emitted for operator action",
+    );
   });
 });
