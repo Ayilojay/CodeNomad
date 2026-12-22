@@ -62,6 +62,27 @@ export interface RawXdr {
   value: string;
 }
 
+/**
+ * Stable identity for a persisted raw event (#383).
+ *
+ * Keyed by network, ledger, transaction and event identity so the same event
+ * delivered twice (or replayed after a restart) maps to one row and upserts
+ * idempotently. `network` isolates testnet/mainnet and `contractId` isolates
+ * deployments of the same contract name.
+ */
+export interface EventIdentity {
+  network: string;
+  ledger: number;
+  txHash: string;
+  eventId: string;
+  contractId: string;
+}
+
+/** Deterministic, collision-resistant key for an event identity. */
+export function eventKey(identity: EventIdentity): string {
+  return [identity.network, identity.ledger, identity.txHash, identity.eventId, identity.contractId].join(":");
+}
+
 export type OracleDeskEvent = EventMeta &
   (
     | {
@@ -303,35 +324,35 @@ export class EventDecoder {
     try {
       parsed = known.spec.parseEvent(raw.topic, raw.value);
     } catch {
-      // Undecodable payload: retain raw XDR rather than fabricating a variant.
+      // Malformed payload or unknown event version: retain raw XDR, never fabricate.
       return { ...meta, kind: "Unknown", raw: rawXdr };
     }
-    if (!parsed) return { ...meta, kind: "Unknown", raw: rawXdr };
-    const d = parsed.data as Record<string, unknown>;
-    switch (`${known.name}.${parsed.name}`) {
-      case "market_core.Trade":
+    const name = parsed.name;
+    const data = parsed.data as Record<string, unknown>;
+    switch (name) {
+      case "Trade":
         return {
           ...meta,
           kind: "Trade",
-          marketId: d.market_id as bigint,
-          trader: d.trader as string,
-          outcome: side(d.outcome),
-          isBuy: d.is_buy as boolean,
-          collateral: d.collateral as bigint,
-          shares: d.shares as bigint,
-          fee: d.fee as bigint,
-          reserveYes: d.reserve_yes as bigint,
-          reserveNo: d.reserve_no as bigint,
+          marketId: data.marketId as bigint,
+          trader: data.trader as string,
+          outcome: side(data.outcome),
+          isBuy: data.isBuy as boolean,
+          collateral: data.collateral as bigint,
+          shares: data.shares as bigint,
+          fee: data.fee as bigint,
+          reserveYes: data.reserveYes as bigint,
+          reserveNo: data.reserveNo as bigint,
         };
-      case "market_core.MarketCreated":
+      case "MarketCreated":
         return {
           ...meta,
           kind: "MarketCreated",
-          marketId: d.market_id as bigint,
-          creator: d.creator as string,
-          closeTime: d.close_time as bigint,
-          seedAmount: d.seed_amount as bigint,
-          initialYesBps: d.initial_yes_bps as number,
+          marketId: data.marketId as bigint,
+          creator: data.creator as string,
+          closeTime: data.closeTime as bigint,
+          seedAmount: data.seedAmount as bigint,
+          initialYesBps: Number(data.initialYesBps),
         };
       case "market_core.MarketResolved":
         return { ...meta, kind: "MarketResolved", marketId: d.market_id as bigint, outcome: d.outcome == null ? null : side(d.outcome) };

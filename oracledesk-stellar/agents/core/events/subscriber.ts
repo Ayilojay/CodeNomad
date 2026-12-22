@@ -147,6 +147,7 @@ export class FileCheckpointStore implements CheckpointStore {
   }
 
   async save(cp: Checkpoint): Promise<void> {
+    assertCheckpointConsistent(cp);
     const tmp = `${this.path}.tmp`;
     writeFileSync(tmp, JSON.stringify({ ...cp, identity: this.identity }, null, 2));
     renameSync(tmp, this.path);
@@ -154,7 +155,7 @@ export class FileCheckpointStore implements CheckpointStore {
 }
 
 export class MemoryCheckpointStore implements CheckpointStore {
-  saved: Checkpoint = { processed: [] };
+  saved: Checkpoint = { processed: [], version: CHECKPOINT_SCHEMA_VERSION, committedRanges: [] };
   saves = 0;
   readonly identity?: CheckpointIdentity;
 
