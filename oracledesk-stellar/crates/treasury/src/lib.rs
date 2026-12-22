@@ -26,6 +26,260 @@
 //! non-negative and every operation is monotonic, the computed withdrawable
 //! amount is always `<=` the exact rational value. See
 //! [`Nav::withdrawable_for_shares`] and the tests at the bottom of this file.
+//!
+//! # Replay, idempotency and reconciliation
+//!
+//! Canonical events are replayed from a clean start (or resumed after an
+//! interrupted run) into a [`Ledger`]. Every operation carries an
+//! [`OperationId`] so it can be applied at most once: re-applying an operation
+//! with the same id and identical payload is a no-op, while a conflicting
+//! payload surfaces [`TreasuryError::InconsistentRecord`]. Missing, duplicate
+//! and inconsistent records are reported explicitly rather than silently
+//! adjusting totals. [`reconcile`] compares the replayed ledger against
+//! on-chain balances and produces an operator-readable [`ReconciliationReport`].
+//!
+//! Legacy positions (recorded before the conservative mark-to-market model)
+//! are migrated with [`migrate_legacy_positions`], which never increases the
+//! conservative value of a position.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Identifier for a canonical treasury operation.
+///
+/// Operations are idempotently identifiable by this id: replaying the same id
+/// with the same payload is a no-op, and replaying it with a different payload
+/// is an error.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OperationId(pub String);
+
+impl OperationId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for OperationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Errors surfaced by replay, reconciliation and migration.
+///
+/// These are never swallowed: a missing, duplicate or inconsistent record is
+/// reported to the caller instead of silently adjusting totals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreasuryError {
+    /// A record referenced by an operation or reconciliation is missing.
+    MissingRecord { id: OperationId, detail: String },
+    /// The same operation id was observed with a conflicting payload.
+    DuplicateRecord { id: OperationId, detail: String },
+    /// A record is internally inconsistent (e.g. negative or mismatched totals).
+    InconsistentRecord { id: OperationId, detail: String },
+    /// Replayed totals do not match the on-chain balances.
+    ReconciliationMismatch { expected: u128, observed: u128 },
+}
+
+impl fmt::Display for TreasuryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TreasuryError::MissingRecord { id, detail } => {
+                write!(f, "missing record {id}: {detail}")
+            }
+            TreasuryError::DuplicateRecord { id, detail } => {
+                write!(f, "duplicate record {id}: {detail}")
+            }
+            TreasuryError::InconsistentRecord { id, detail } => {
+                write!(f, "inconsistent record {id}: {detail}")
+            }
+            TreasuryError::ReconciliationMismatch { expected, observed } => {
+                write!(f, "reconciliation mismatch: expected {expected}, observed {observed}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TreasuryError {}
+
+/// A canonical treasury event that can be replayed deterministically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Idle base-asset balance changed to `balance`.
+    SetIdle { id: OperationId, balance: u128 },
+    /// A position was opened or updated.
+    UpsertPosition { id: OperationId, position: Position },
+    /// A position was closed and removed.
+    ClosePosition { id: OperationId, index: usize },
+    /// Claimable fees were accrued.
+    AccrueFees { id: OperationId, amount: u128 },
+    /// Total LP shares changed to `total_shares`.
+    SetTotalShares { id: OperationId, total_shares: u128 },
+}
+
+impl Event {
+    pub fn id(&self) -> &OperationId {
+        match self {
+            Event::SetIdle { id, .. }
+            | Event::UpsertPosition { id, .. }
+            | Event::ClosePosition { id, .. }
+            | Event::AccrueFees { id, .. }
+            | Event::SetTotalShares { id, .. } => id,
+        }
+    }
+}
+
+/// Replayable ledger state derived from canonical events.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ledger {
+    nav: Nav,
+    applied: BTreeMap<OperationId, Event>,
+}
+
+impl Ledger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current NAV snapshot.
+    pub fn nav(&self) -> &Nav {
+        &self.nav
+    }
+
+    /// Number of distinct operations applied.
+    pub fn applied_count(&self) -> usize {
+        self.applied.len()
+    }
+
+    /// Apply a single canonical event idempotently.
+    ///
+    /// Re-applying an identical event is a no-op. Re-applying the same id with
+    /// a different payload returns [`TreasuryError::DuplicateRecord`].
+    pub fn apply(&mut self, event: Event) -> Result<(), TreasuryError> {
+        let id = event.id().clone();
+        if let Some(prev) = self.applied.get(&id) {
+            if prev == &event {
+                return Ok(());
+            }
+            return Err(TreasuryError::DuplicateRecord {
+                id,
+                detail: "operation id replayed with a different payload".to_string(),
+            });
+        }
+        match &event {
+            Event::SetIdle { balance, .. } => self.nav.idle = *balance,
+            Event::UpsertPosition { position, .. } => {
+                self.nav.positions.push(*position);
+            }
+            Event::ClosePosition { index, .. } => {
+                if *index >= self.nav.positions.len() {
+                    return Err(TreasuryError::MissingRecord {
+                        id,
+                        detail: format!("position index {index} out of range"),
+                    });
+                }
+                self.nav.positions.remove(*index);
+            }
+            Event::AccrueFees { amount, .. } => {
+                self.nav.fees.claimable = self.nav.fees.claimable.saturating_add(*amount);
+            }
+            Event::SetTotalShares { total_shares, .. } => {
+                self.nav.total_shares = *total_shares;
+            }
+        }
+        self.applied.insert(id, event);
+        Ok(())
+    }
+
+    /// Replay a sequence of canonical events from a clean start.
+    pub fn replay(events: impl IntoIterator<Item = Event>) -> Result<Self, TreasuryError> {
+        let mut ledger = Self::new();
+        for event in events {
+            ledger.apply(event)?;
+        }
+        Ok(ledger)
+    }
+}
+
+/// Operator-readable reconciliation report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconciliationReport {
+    /// NAV total computed from the replayed ledger.
+    pub replayed_total: u128,
+    /// On-chain base-asset balance observed.
+    pub onchain_balance: u128,
+    /// Difference `onchain_balance - replayed_total` (signed).
+    pub difference: i128,
+    /// Whether the two totals agree exactly.
+    pub reconciled: bool,
+    /// Human-readable notes describing rounding and ownership rules applied.
+    pub notes: Vec<String>,
+}
+
+impl fmt::Display for ReconciliationReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "Treasury reconciliation report")?;
+        writeln!(f, "  replayed_total:   {}", self.replayed_total)?;
+        writeln!(f, "  onchain_balance:  {}", self.onchain_balance)?;
+        writeln!(f, "  difference:       {}", self.difference)?;
+        writeln!(f, "  reconciled:       {}", self.reconciled)?;
+        for note in &self.notes {
+            writeln!(f, "  note: {note}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Reconcile a replayed ledger against an observed on-chain balance.
+///
+/// Returns an error if the totals disagree, so a mismatch is surfaced rather
+/// than silently absorbed into totals.
+pub fn reconcile(
+    ledger: &Ledger,
+    onchain_balance: u128,
+) -> Result<ReconciliationReport, TreasuryError> {
+    let replayed_total = ledger.nav().total();
+    let difference = onchain_balance as i128 - replayed_total as i128;
+    let reconciled = replayed_total == onchain_balance;
+    if !reconciled {
+        return Err(TreasuryError::ReconciliationMismatch {
+            expected: replayed_total,
+            observed: onchain_balance,
+        });
+    }
+    Ok(ReconciliationReport {
+        replayed_total,
+        onchain_balance,
+        difference,
+        reconciled,
+        notes: vec![
+            "positions valued at min(cost_basis, mark_value)".to_string(),
+            "only claimable fees counted; pending fees excluded".to_string(),
+            "all divisions round down; withdrawable never exceeds exact share".to_string(),
+        ],
+    })
+}
+
+/// Migrate a legacy position to the conservative mark-to-market model.
+///
+/// Legacy positions may have recorded a mark above cost; migration clamps the
+/// mark to the cost basis so the conservative value never increases.
+pub fn migrate_legacy_position(position: Position) -> Position {
+    Position {
+        side: position.side,
+        cost_basis: position.cost_basis,
+        mark_value: position.mark_value.min(position.cost_basis),
+    }
+}
+
+/// Migrate a batch of legacy positions.
+pub fn migrate_legacy_positions(positions: &[Position]) -> Vec<Position> {
+    positions.iter().copied().map(migrate_legacy_position).collect()
+}
 
 /// A single open position in a binary market.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

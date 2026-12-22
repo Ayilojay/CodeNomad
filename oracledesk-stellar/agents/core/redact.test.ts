@@ -109,3 +109,43 @@ test("redacts sensitive internals from payer-facing payment error payloads", () 
   assert.ok(serialized.includes("uncertain_settlement"), "error code should remain");
   assert.ok(serialized.includes("Do not resubmit"), "recovery guidance should remain");
 });
+
+// Public-data boundary inventory (#337): on-chain data, CIDs, x402 responses,
+// and logs are public. Registry metadata must stay free of secrets while
+// preserving the public identifiers needed for trace verification.
+test("registry metadata keeps public identifiers and strips secrets", () => {
+  const secretSeed = `S${"F".repeat(55)}`;
+  const metadata = {
+    traceId: "trace-001",
+    cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+    contentHash: "0xdeadbeef",
+    chainLink: { txHash: "0xfeed", ledger: 12345 },
+    x402: { response: { authorization: "Bearer x402-secret" } },
+    log: { message: `published with ${secretSeed}` },
+  };
+  const serialized = JSON.stringify(redact(metadata));
+  assert.ok(!serialized.includes(secretSeed), "secret seed leaked into metadata");
+  assert.ok(!serialized.includes("x402-secret"), "x402 credential leaked into metadata");
+  assert.ok(serialized.includes("trace-001"), "trace id should remain public");
+  assert.ok(serialized.includes("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"), "cid should remain public");
+  assert.ok(serialized.includes("0xdeadbeef"), "content hash should remain public");
+  assert.ok(serialized.includes("0xfeed"), "chain link should remain public");
+});
+
+// Redaction boundary for nested arrays and mixed-case secret field names so
+// contributors adding new fields cannot accidentally bypass the contract.
+test("redacts secret-like fields in arrays and mixed-case keys", () => {
+  const secretSeed = `S${"G".repeat(55)}`;
+  const payload = {
+    entries: [
+      { PrivateKey: secretSeed, label: "a" },
+      { API_KEY: "array-key", label: "b" },
+      { Authorization: "Bearer array-token", label: "c" },
+    ],
+  };
+  const serialized = JSON.stringify(redact(payload));
+  assert.ok(!serialized.includes(secretSeed), "secret seed leaked from array");
+  assert.ok(!serialized.includes("array-key"), "api key leaked from array");
+  assert.ok(!serialized.includes("array-token"), "bearer token leaked from array");
+  assert.ok(serialized.includes("\"a\""), "non-secret label should remain");
+});

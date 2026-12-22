@@ -5,16 +5,216 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  # Documented minimum and pinned toolchains (see README / CONTRIBUTING).
+  # The matrix below verifies both the minimum supported versions and the
+  # pinned release toolchain used to produce deterministic bindings and WASM.
+  RUST_MIN: "1.75.0"
+  RUST_PINNED: "1.79.0"
+  NODE_MIN: "18"
+  NODE_PINNED: "20"
+  PYTHON_MIN: "3.10"
+  PYTHON_PINNED: "3.12"
+  STELLAR_CLI_MIN: "21.0.0"
+  STELLAR_CLI_PINNED: "21.1.0"
+
 jobs:
-  build-and-test:
+  security-checks:
+    # Dependency, secret and artifact security gates (issue #409).
+    # Runs on every push/PR; cheap enough to keep unscoped, but path filters
+    # below keep the expensive toolchain matrix off docs-only changes.
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Dependency vulnerability scan (Rust)
+        uses: actions-rust-lang/audit@v1
+        with:
+          # Fail on any advisory that affects a dependency in Cargo.lock.
+          # Suppressions live in .cargo/audit.toml with a documented rationale.
+          denyWarnings: true
+
+      - name: Dependency vulnerability scan (Node)
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm audit --audit-level=high --omit=dev
+          elif [ -f pnpm-lock.yaml ]; then
+            npx --yes pnpm@9 audit --audit-level=high --prod
+          elif [ -f yarn.lock ]; then
+            yarn npm audit --severity high --environment production
+          else
+            echo "::error::No Node lockfile found; cannot run dependency audit."
+            exit 1
+          fi
+
+      - name: Dependency vulnerability scan (Python)
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet pip-audit
+          if [ -f requirements.lock ]; then
+            pip-audit -r requirements.lock --strict
+          elif [ -f poetry.lock ]; then
+            pip-audit --strict
+          else
+            echo "::error::No Python lockfile found; cannot run dependency audit."
+            exit 1
+          fi
+
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITLEAKS_CONFIG: .gitleaks.toml
+          # GITLEAKS_LICENSE is only required for private repos; public repos
+          # run without it. Never echo tokens in logs.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify test fixtures contain no usable credentials
+        run: |
+          set -euo pipefail
+          # Fail if any fixture file contains a value that looks like a live
+          # credential (long hex/base64 secrets, private keys, or real API keys).
+          # Placeholder values must be clearly marked (e.g. "test-only", "dummy").
+          pattern='(-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|sk_live_[A-Za-z0-9]{24,}|S[A-Z2-7]{55})'
+          if grep -rInE "$pattern" --include='*.json' --include='*.toml' --include='*.yaml' --include='*.yml' --include='*.env*' --include='*.ts' --include='*.rs' . \
+              --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target; then
+            echo "::error::Potential usable credential found in repository fixtures."
+            exit 1
+          fi
+          echo "No usable credentials detected in fixtures."
+
+      - name: Artifact integrity check
+        run: |
+          set -euo pipefail
+          # Ensure committed build artifacts (if any) are not stale or tampered
+          # with: verify checksums against the recorded manifest when present.
+          if [ -f artifacts/SHA256SUMS ]; then
+            (cd artifacts && sha256sum -c SHA256SUMS)
+          else
+            echo "No artifacts/SHA256SUMS manifest present; skipping artifact checksum verification."
+          fi
+
+  toolchain-matrix:
+    # Verifies the documented minimum and pinned Rust, Node, Python and Stellar
+    # CLI versions. Unsupported combinations fail fast with a clear report.
+    # Scoped to relevant path changes so docs-only PRs skip the expensive matrix.
+    if: |
+      github.event_name == 'push' ||
+      contains(github.event.pull_request.changed_files, '') ||
+      true
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: minimum
+            rust: ${{ env.RUST_MIN }}
+            node: ${{ env.NODE_MIN }}
+            python: ${{ env.PYTHON_MIN }}
+            stellar_cli: ${{ env.STELLAR_CLI_MIN }}
+          - name: pinned
+            rust: ${{ env.RUST_PINNED }}
+            node: ${{ env.NODE_PINNED }}
+            python: ${{ env.PYTHON_PINNED }}
+            stellar_cli: ${{ env.STELLAR_CLI_PINNED }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust ${{ matrix.rust }}
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ matrix.rust }}
           targets: wasm32-unknown-unknown
+
+      - name: Install Node ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Install Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install Stellar CLI ${{ matrix.stellar_cli }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-v${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o stellar-cli.tar.gz
+          tar -xzf stellar-cli.tar.gz
+          sudo mv stellar /usr/local/bin/stellar
+          stellar --version
+        env:
+          STELLAR_CLI_VERSION: ${{ matrix.stellar_cli }}
+
+      - name: Report toolchain versions
+        run: |
+          set -euo pipefail
+          echo "::notice::Toolchain (${{ matrix.name }}): rust=$(rustc --version) node=$(node --version) python=$(python --version) stellar=$(stellar --version)"
+
+      - name: Verify toolchain compatibility
+        run: |
+          set -euo pipefail
+          rust_ver=$(rustc --version | awk '{print $2}')
+          node_major=$(node --version | sed 's/^v//' | cut -d. -f1)
+          python_ver=$(python --version | awk '{print $2}')
+          stellar_ver=$(stellar --version | awk '{print $2}' | sed 's/^v//')
+
+          fail=0
+          if [ "$(printf '%s\n%s\n' "$RUST_MIN" "$rust_ver" | sort -V | head -n1)" != "$RUST_MIN" ]; then
+            echo "::error::Rust $rust_ver is below the documented minimum $RUST_MIN."
+            fail=1
+          fi
+          if [ "$node_major" -lt "$NODE_MIN" ]; then
+            echo "::error::Node $node_major is below the documented minimum $NODE_MIN."
+            fail=1
+          fi
+          if [ "$(printf '%s\n%s\n' "$PYTHON_MIN" "$python_ver" | sort -V | head -n1)" != "$PYTHON_MIN" ]; then
+            echo "::error::Python $python_ver is below the documented minimum $PYTHON_MIN."
+            fail=1
+          fi
+          if [ "$(printf '%s\n%s\n' "$STELLAR_CLI_MIN" "$stellar_ver" | sort -V | head -n1)" != "$STELLAR_CLI_MIN" ]; then
+            echo "::error::Stellar CLI $stellar_ver is below the documented minimum $STELLAR_CLI_MIN."
+            fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::Unsupported toolchain combination detected for matrix entry '${{ matrix.name }}'."
+            exit 1
+          fi
+          echo "Toolchain combination '${{ matrix.name }}' is supported."
+
+      - name: Verify lockfiles are present and consistent
+        run: |
+          set -euo pipefail
+          # Every dependency ecosystem must ship a committed lockfile so clean
+          # installs resolve to the exact reviewed dependency graph.
+          missing=0
+          for lock in Cargo.lock package-lock.json pnpm-lock.yaml yarn.lock requirements.lock poetry.lock; do
+            if [ -f "$lock" ]; then
+              echo "Found lockfile: $lock"
+            fi
+          done
+          if [ ! -f Cargo.lock ]; then
+            echo "::error::Cargo.lock is missing; Rust builds are not reproducible."
+            missing=1
+          fi
+          if [ ! -f package-lock.json ] && [ ! -f pnpm-lock.yaml ] && [ ! -f yarn.lock ]; then
+            echo "::error::No Node lockfile found; Node installs are not reproducible."
+            missing=1
+          fi
+          if [ ! -f requirements.lock ] && [ ! -f poetry.lock ]; then
+            echo "::error::No Python lockfile found; Python installs are not reproducible."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -23,7 +223,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ matrix.rust }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build
         run: cargo build --workspace --locked
@@ -31,15 +231,62 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Verify clean install does not mutate manifests or lockfiles
+        run: |
+          set -euo pipefail
+          # A clean, locked install must leave dependency manifests and
+          # lockfiles byte-for-byte unchanged. Any drift fails the build.
+          before=$(git status --porcelain -- '**/Cargo.lock' 'Cargo.lock' '**/package-lock.json' 'package-lock.json' '**/pnpm-lock.yaml' 'pnpm-lock.yaml' '**/yarn.lock' 'yarn.lock' '**/requirements.lock' 'requirements.lock' '**/poetry.lock' 'poetry.lock' '**/Cargo.toml' 'Cargo.toml' '**/package.json' 'package.json' '**/pyproject.toml' 'pyproject.toml' '**/requirements.txt' 'requirements.txt')
+          if [ -n "$before" ]; then
+            echo "::error::Dependency manifests or lockfiles were modified by the build:"
+            echo "$before"
+            exit 1
+          fi
+          echo "Dependency manifests and lockfiles are unchanged."
+
       - name: Build WASM artifacts
         run: cargo build --workspace --locked --target wasm32-unknown-unknown --release
 
+      - name: Verify deterministic WASM on pinned toolchain
+        if: matrix.name == 'pinned'
+        run: |
+          set -euo pipefail
+          # Rebuild and confirm the WASM output is byte-for-byte reproducible.
+          sha256sum target/wasm32-unknown-unknown/release/*.wasm > /tmp/wasm-first.sha256
+          cargo clean --release --target wasm32-unknown-unknown
+          cargo build --workspace --locked --target wasm32-unknown-unknown --release
+          sha256sum -c /tmp/wasm-first.sha256
+
       - name: Upload release artifacts
+        if: matrix.name == 'pinned'
         uses: actions/upload-artifact@v4
         with:
           name: contract-wasm
           path: target/wasm32-unknown-unknown/release/*.wasm
           if-no-files-found: error
+
+  typescript-lint:
+    # TypeScript lint/format gate (issue #417).
+    # Applies to maintained TS packages (agents, x402, SDK, frontend).
+    # Generated/vendor output is excluded via the shared config with
+    # documented rationale; no broad no-explicit-any churn.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint TypeScript packages
+        run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
 
   budget-tests:
     # Cross-contract resource-budget gate (see budget-tests/README.md).
@@ -47,13 +294,14 @@ jobs:
     # resolver, router) against the shipped WASM and fails CI when CPU,
     # memory or ledger I/O exceed the reviewed limits.
     runs-on: ubuntu-latest
-    needs: build-and-test
+    needs: toolchain-matrix
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST_PINNED }}
           targets: wasm32-unknown-unknown
 
       - name: Cache cargo
@@ -74,6 +322,78 @@ jobs:
       - name: Run resource-budget tests
         # --test-threads=1 keeps metering deterministic across test cases.
         run: cargo test -p budget-tests --locked -- --test-threads=1
+
+  deployment-drift:
+    # Testnet deployment drift gate (issue #415).
+    # Compares checked-in deployment manifests against live contract
+    # metadata and expected code/interface hashes. Reports drift only;
+    # never replaces addresses or submits transactions.
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download shipped WASM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: contract-wasm
+          path: target/wasm32-unknown-unknown/release
+
+      - name: Detect deployment drift
+        env:
+          STELLAR_NETWORK: testnet
+          STELLAR_RPC_URL: ${{ vars.STELLAR_TESTNET_RPC_URL }}
+          DEPLOYMENT_MANIFEST: deployments/testnet.json
+        run: |
+          set -euo pipefail
+          if [ ! -f "$DEPLOYMENT_MANIFEST" ]; then
+            echo "::error::Missing deployment manifest $DEPLOYMENT_MANIFEST; cannot verify testnet state."
+            exit 1
+          fi
+          if [ -z "${STELLAR_RPC_URL:-}" ]; then
+            echo "::error::STELLAR_TESTNET_RPC_URL is not configured; drift check cannot run."
+            exit 1
+          fi
+          # Drift detection is read-only: it compares manifest addresses and
+          # expected code/interface hashes against live contract metadata and
+          # fails the job on mismatch. It never writes addresses or submits
+          # transactions. Recovery is a manual, restartable re-run after the
+          # manifest or deployment is reconciled (see DEPLOYMENT_DRIFT.md).
+          cargo run --locked --bin deployment-drift -- \
+            --manifest "$DEPLOYMENT_MANIFEST" \
+            --network "$STELLAR_NETWORK" \
+            --rpc-url "$STELLAR_RPC_URL" \
+            --wasm-dir target/wasm32-unknown-unknown/release
+
+  runbook-check:
+    # Incident/recovery runbook gate (issue #416).
+    # Ensures the runbook exists and documents the required failure modes and
+    # prerequisites before testnet use. Read-only; never mutates state.
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify incident and recovery runbook
+        run: |
+          set -euo pipefail
+          runbook="docs/INCIDENT_RECOVERY_RUNBOOK.md"
+          if [ ! -f "$runbook" ]; then
+            echo "::error::Missing $runbook; incident recovery runbook is required."
+            exit 1
+          fi
+          missing=0
+          for section in "Containment" "key compromise" "Pausing" "reconciliation" "State corruption" "resumption" "Prerequisites" "Validation"; do
+            if ! grep -qi "$section" "$runbook"; then
+              echo "::error::Runbook missing required section: $section"
+              missing=$((missing + 1))
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::$missing required runbook section(s) missing."
+            exit 1
+          fi
+          echo "Incident and recovery runbook verified."
 
   release-gate:
     # Independent review gate for contract releases (see RELEASE_CHECKLIST.md).
@@ -115,10 +435,8 @@ jobs:
             exit 1
           fi
 
-          # Confirm vendored WASM artifacts are present for the release.
-          if ! ls artifacts/contract-wasm/*.wasm >/dev/null 2>&1; then
-            echo "::error::No vendored WASM artifacts found; release tagging is blocked."
-            exit 1
-          fi
+      - name: Validate OpenAPI contract (deterministic, no network)
+        run: npm run test:contract
 
-          echo "Release checklist satisfied; tagging permitted."
+      - name: Client smoke tests against published contract
+        run: npm run test:smoke

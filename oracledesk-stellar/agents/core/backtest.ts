@@ -222,291 +222,134 @@ export function runWalkForwardBacktest(
 }
 
 /**
- * Deterministic market fixture used by backtest tests and dry-run replays.
+ * Deterministic strategy replay from archived observations.
  *
- * Generates a fixed, reproducible price series from a seed so repeated runs
- * produce byte-stable decisions and reports. `null` entries inject missing-data
- * gaps at deterministic positions.
+ * An archive captures the exact inputs (observations), the strategy config, and
+ * the strategy version that produced a decision. Replaying the archive with the
+ * same strategy version must reproduce the recorded action and trace hash
+ * byte-for-byte; if it does not, the replay explains the divergence.
  */
-export interface MarketFixtureOptions {
-  seed: number;
-  length: number;
-  startPrice?: number;
-  /** Per-step drift, e.g. 0.01 = +1% expected move. */
-  drift?: number;
-  /** Per-step volatility, e.g. 0.02 = 2% std-dev. */
-  volatility?: number;
-  /** Deterministic indices that should be reported as missing data. */
-  missingIndices?: ReadonlyArray<number>;
-}
-
-/** Small deterministic PRNG (mulberry32) so fixtures never depend on Math.random. */
-function seededRandom(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-/**
- * Build a deterministic observation series from a seed. Repeated calls with the
- * same options return byte-identical series.
- */
-export function buildMarketFixture(options: MarketFixtureOptions): Observation[] {
-  const {
-    seed,
-    length,
-    startPrice = 100,
-    drift = 0,
-    volatility = 0.01,
-    missingIndices = [],
-  } = options;
-  const rand = seededRandom(seed);
-  const missing = new Set(missingIndices);
-  const observations: Observation[] = [];
-  let price = startPrice;
-  for (let i = 0; i < length; i += 1) {
-    // Box-Muller-ish normal approximation from two uniforms.
-    const u1 = Math.max(rand(), 1e-9);
-    const u2 = rand();
-    const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-    const stepReturn = drift + volatility * z;
-    price = Math.max(1e-6, price * (1 + stepReturn));
-    observations.push({
-      timestamp: `t${i}`,
-      price: missing.has(i) ? null : Number(price.toFixed(6)),
-    });
-  }
-  return observations;
-}
-
-/**
- * A strategy variant participating in a tournament. `strategy` is evaluated
- * against every shared seed so comparisons are always paired.
- */
-export interface TournamentVariant {
-  name: string;
-  strategy: Strategy;
-}
-
-export interface TournamentOptions {
-  /** Shared seeds applied to every variant (paired comparison). */
-  seeds: ReadonlyArray<number>;
-  /** Fixture length per seed. */
-  length: number;
-  /** Backtest config applied uniformly to every variant. */
+export interface StrategyArchive {
+  /** Version identifier of the strategy that produced the recorded action. */
+  strategyVersion: string;
+  /** Versioned inputs: the observations visible to the strategy. */
+  observations: ReadonlyArray<Observation>;
+  /** Strategy config used for the run. */
   config: BacktestConfig;
-  /** Optional fixture overrides (drift/volatility/missing indices). */
-  fixture?: Omit<MarketFixtureOptions, "seed" | "length">;
-  /** Risk-adjusted scoring weights. Defaults are documented below. */
-  weights?: Partial<TournamentWeights>;
+  /** Recorded action (target position) produced by the strategy. */
+  action: number;
+  /** Hash of the recorded trace (see `hashTrace`). */
+  traceHash: string;
 }
 
-export interface TournamentWeights {
-  /** Weight on mean excess return. */
-  returnWeight: number;
-  /** Penalty weight on mean max drawdown. */
-  drawdownWeight: number;
-  /** Penalty weight on mean tail loss (worst-seed return shortfall). */
-  tailLossWeight: number;
-  /** Penalty weight on mean turnover (trades per step). */
-  turnoverWeight: number;
-  /** Weight on mean calibration. */
-  calibrationWeight: number;
-  /** Penalty weight on mean capital use (avg |position|). */
-  capitalUseWeight: number;
-}
-
-const DEFAULT_TOURNAMENT_WEIGHTS: TournamentWeights = {
-  returnWeight: 1,
-  drawdownWeight: 1,
-  tailLossWeight: 1,
-  turnoverWeight: 0.5,
-  calibrationWeight: 0.5,
-  capitalUseWeight: 0.25,
-};
-
-export interface UncertaintyInterval {
-  /** Sample mean across seeds. */
-  mean: number;
-  /** Lower bound of the confidence interval. */
-  low: number;
-  /** Upper bound of the confidence interval. */
-  high: number;
-  /** Number of paired seeds contributing to the interval. */
-  samples: number;
-}
-
-export interface TournamentVariantReport {
-  name: string;
-  /** Per-seed metrics, aligned with `options.seeds` order. */
-  perSeed: BacktestMetrics[];
-  /** Mean risk dimensions across seeds. */
-  meanReturn: number;
-  meanExcessReturn: number;
-  meanMaxDrawdown: number;
-  /** Worst-seed return shortfall relative to the best seed (tail loss proxy). */
-  tailLoss: number;
-  meanTurnover: number;
-  meanCalibration: number;
-  meanCapitalUse: number;
-  /** Risk-adjusted composite score (higher is better). */
-  score: number;
-  /** Uncertainty intervals across seeds for the key dimensions. */
-  intervals: {
-    excessReturn: UncertaintyInterval;
-    maxDrawdown: UncertaintyInterval;
-    calibration: UncertaintyInterval;
-  };
-}
-
-export interface TournamentReport {
-  seeds: number[];
-  weights: TournamentWeights;
-  variants: TournamentVariantReport[];
-  /** Variant names ordered best-to-worst by score. */
-  ranking: string[];
-}
-
-function mean(values: number[]): number {
-  if (values.length === 0) return 0;
-  let sum = 0;
-  for (const v of values) sum += v;
-  return sum / values.length;
+export interface ReplayResult {
+  /** Whether the replayed action and trace hash match the archive. */
+  matches: boolean;
+  /** Action produced by replaying the archive. */
+  action: number;
+  /** Trace hash produced by replaying the archive. */
+  traceHash: string;
+  /** Human-readable explanation when `matches` is false. */
+  divergence?: string;
 }
 
 /**
- * Build a deterministic confidence interval for a sample mean using a normal
- * approximation (1.96 * stderr). Deterministic given the same inputs.
+ * Stable, dependency-free hash of a trace string (FNV-1a 32-bit, hex).
+ * Deterministic across runs and platforms so golden fixtures stay byte-stable.
  */
-function uncertaintyInterval(values: number[]): UncertaintyInterval {
-  const n = values.length;
-  const m = mean(values);
-  if (n <= 1) {
-    return { mean: m, low: m, high: m, samples: n };
+export function hashTrace(trace: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < trace.length; i += 1) {
+    hash ^= trace.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
   }
-  let variance = 0;
-  for (const v of values) {
-    const diff = v - m;
-    variance += diff * diff;
-  }
-  variance /= n - 1;
-  const stderr = Math.sqrt(variance / n);
-  const margin = 1.96 * stderr;
-  return { mean: m, low: m - margin, high: m + margin, samples: n };
+  return hash.toString(16).padStart(8, "0");
 }
 
 /**
- * Evaluate strategy variants across shared seeds and rank them by a
- * risk-adjusted score. Comparisons are strictly paired: every variant is run
- * on the exact same fixture per seed, and a mismatch in seed count throws so
- * unpaired comparisons cannot silently occur.
+ * Build a canonical trace string for a backtest result. Fixed field order and
+ * fixed numeric formatting keep the trace byte-stable across runs.
  */
-export function runStrategyTournament(
-  variants: ReadonlyArray<TournamentVariant>,
-  options: TournamentOptions,
-): TournamentReport {
-  if (options.seeds.length === 0) {
-    throw new Error("Tournament requires at least one shared seed for paired comparison");
+export function buildTrace(result: BacktestResult): string {
+  const steps = result.equityCurve
+    .map((step) =>
+      [
+        step.timestamp,
+        step.price === null ? "null" : step.price.toFixed(8),
+        step.position.toFixed(8),
+        step.turnover.toFixed(8),
+        step.fee.toFixed(8),
+        step.equity.toFixed(8),
+        step.benchmarkEquity.toFixed(8),
+        step.missing ? "1" : "0",
+      ].join(","),
+    )
+    .join(";");
+  const m = result.metrics;
+  const metrics = [
+    m.totalReturn.toFixed(8),
+    m.benchmarkReturn.toFixed(8),
+    m.excessReturn.toFixed(8),
+    m.maxDrawdown.toFixed(8),
+    m.benchmarkMaxDrawdown.toFixed(8),
+    m.calibration.toFixed(8),
+    String(m.steps),
+    String(m.trades),
+    m.totalFees.toFixed(8),
+  ].join(",");
+  return `steps=${steps}|metrics=${metrics}`;
+}
+
+/**
+ * Replay an archived observation set through a strategy and compare the result
+ * against the recorded action and trace hash. Pure and deterministic: the same
+ * archive and strategy always yield the same replay result.
+ */
+export function replayArchive(
+  archive: StrategyArchive,
+  strategy: Strategy,
+): ReplayResult {
+  const result = runWalkForwardBacktest(archive.observations, strategy, archive.config);
+  const lastStep = result.equityCurve[result.equityCurve.length - 1];
+  const action = lastStep ? lastStep.position : 0;
+  const traceHash = hashTrace(buildTrace(result));
+
+  const actionMatches = action === archive.action;
+  const hashMatches = traceHash === archive.traceHash;
+
+  if (actionMatches && hashMatches) {
+    return { matches: true, action, traceHash };
   }
-  if (variants.length === 0) {
-    throw new Error("Tournament requires at least one variant");
+
+  const reasons: string[] = [];
+  if (!actionMatches) {
+    reasons.push(`action diverged: expected ${archive.action}, got ${action}`);
   }
-
-  const weights: TournamentWeights = {
-    ...DEFAULT_TOURNAMENT_WEIGHTS,
-    ...(options.weights ?? {}),
-  };
-
-  // Pre-build fixtures once per seed so every variant sees identical data.
-  const fixtures = options.seeds.map((seed) =>
-    buildMarketFixture({
-      ...(options.fixture ?? {}),
-      seed,
-      length: options.length,
-    }),
-  );
-
-  const reports: TournamentVariantReport[] = variants.map((variant) => {
-    const perSeed: BacktestMetrics[] = [];
-    const turnovers: number[] = [];
-    const capitalUses: number[] = [];
-
-    for (let s = 0; s < fixtures.length; s += 1) {
-      const result = runWalkForwardBacktest(fixtures[s], variant.strategy, options.config);
-      perSeed.push(result.metrics);
-
-      const steps = result.equityCurve.length;
-      let turnoverSum = 0;
-      let capitalSum = 0;
-      for (const step of result.equityCurve) {
-        turnoverSum += step.turnover;
-        capitalSum += Math.abs(step.position);
-      }
-      turnovers.push(steps > 0 ? turnoverSum / steps : 0);
-      capitalUses.push(steps > 0 ? capitalSum / steps : 0);
-    }
-
-    const returns = perSeed.map((m) => m.totalReturn);
-    const excessReturns = perSeed.map((m) => m.excessReturn);
-    const drawdowns = perSeed.map((m) => m.maxDrawdown);
-    const calibrations = perSeed.map((m) => m.calibration);
-
-    const meanReturn = mean(returns);
-    const meanExcessReturn = mean(excessReturns);
-    const meanMaxDrawdown = mean(drawdowns);
-    const meanTurnover = mean(turnovers);
-    const meanCalibration = mean(calibrations);
-    const meanCapitalUse = mean(capitalUses);
-
-    // Tail loss: worst-seed return shortfall relative to the best seed.
-    const bestReturn = returns.length > 0 ? Math.max(...returns) : 0;
-    const worstReturn = returns.length > 0 ? Math.min(...returns) : 0;
-    const tailLoss = Math.max(0, bestReturn - worstReturn);
-
-    const score =
-      weights.returnWeight * meanExcessReturn -
-      weights.drawdownWeight * meanMaxDrawdown -
-      weights.tailLossWeight * tailLoss -
-      weights.turnoverWeight * meanTurnover +
-      weights.calibrationWeight * meanCalibration -
-      weights.capitalUseWeight * meanCapitalUse;
-
-    return {
-      name: variant.name,
-      perSeed,
-      meanReturn,
-      meanExcessReturn,
-      meanMaxDrawdown,
-      tailLoss,
-      meanTurnover,
-      meanCalibration,
-      meanCapitalUse,
-      score,
-      intervals: {
-        excessReturn: uncertaintyInterval(excessReturns),
-        maxDrawdown: uncertaintyInterval(drawdowns),
-        calibration: uncertaintyInterval(calibrations),
-      },
-    };
-  });
-
-  // Deterministic ranking: score desc, then name asc for stable tie-breaks.
-  const ranking = [...reports]
-    .sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-    })
-    .map((r) => r.name);
-
+  if (!hashMatches) {
+    reasons.push(`trace hash diverged: expected ${archive.traceHash}, got ${traceHash}`);
+  }
   return {
-    seeds: [...options.seeds],
-    weights,
-    variants: reports,
-    ranking,
+    matches: false,
+    action,
+    traceHash,
+    divergence: `strategy version ${archive.strategyVersion}: ${reasons.join("; ")}`,
   };
 }
+
+/**
+ * Treasury-wide loss and exposure stress model.
+ *
+ * Single-instance caps do not bound aggregate risk when several agent
+ * deployments trade correlated markets that share liquidity. This model runs a
+ * set of deployments through a scenario in which:
+ * - markets are correlated (a shared `correlation` factor drives a common shock
+ *   on top of each market's idiosyncratic shock),
+ * - liquidity is shared across deployments (aggregate notional is bounded by a
+ *   single `sharedLiquidity` pool, so simultaneous exits compete for depth),
+ * - multiple deployments draw down at the same time (a `simultaneousDrawdown`
+ *   shock is applied to every deployment in the same step).
+ *
+ * It reports the worst-case capital at risk across the scenario and which
+ * controls act
+
+/* … truncated 4724 chars — edit only what you need near the top … */

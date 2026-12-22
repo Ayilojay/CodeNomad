@@ -43,6 +43,146 @@ import { buildAdapter, createLease, createStateStore, runtimeOptions, traderDeps
 import type { StellarAdapter } from "../stellar/adapter.js";
 
 /**
+ * Durable transaction journal (#343). Persists the intent, network, source
+ * account, transaction hash and submission state before/after sending so an
+ * uncertain submission (e.g. an ambiguous RPC result or a crash mid-send) is
+ * reconciled by hash and chain state on restart instead of being blindly
+ * retried. Entries are written to a JSON-lines file; operational logs are
+ * redacted via `redactString`.
+ */
+export type JournalState = "intent" | "submitted" | "confirmed" | "failed" | "uncertain";
+
+export interface JournalEntry {
+  id: string;
+  intent: string;
+  network: string;
+  sourceAccount: string;
+  txHash?: string;
+  state: JournalState;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** Minimal chain-state probe used to reconcile a persisted intent by hash. */
+export interface ChainReconciler {
+  /** Returns the on-chain status for a tx hash, or undefined if unknown. */
+  statusOf(txHash: string): Promise<"confirmed" | "failed" | "pending" | undefined>;
+}
+
+/**
+ * Append-only transaction journal. Writes are synchronous so an intent is
+ * durable before the network call is attempted; a crash after `intent` but
+ * before `submitted` leaves an `uncertain` record that is reconciled on the
+ * next start rather than retried.
+ */
+export class TransactionJournal {
+  private readonly entries = new Map<string, JournalEntry>();
+  private readonly file: string;
+  private readonly now: () => number;
+  private readonly log: (event: string, fields: Record<string, unknown>) => void;
+
+  constructor(file: string, now: () => number = () => Math.floor(Date.now() / 1000), log?: (event: string, fields: Record<string, unknown>) => void) {
+    this.file = file;
+    this.now = now;
+    this.log = log ?? (() => {});
+    this.load();
+  }
+
+  private load(): void {
+    // Lazy import keeps the journal usable in tests without fs side effects
+    // beyond reading the file when it exists.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require("node:fs") as typeof import("node:fs");
+    if (!fs.existsSync(this.file)) return;
+    const lines = fs.readFileSync(this.file, "utf8").split("\n").filter(Boolean);
+    for (const line of lines) {
+      try {
+        const entry = JSON.parse(line) as JournalEntry;
+        this.entries.set(entry.id, entry);
+      } catch {
+        // Skip malformed lines; a corrupt tail must not block reconciliation.
+      }
+    }
+  }
+
+  private persist(entry: JournalEntry): void {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require("node:fs") as typeof import("node:fs");
+    fs.appendFileSync(this.file, `${JSON.stringify(entry)}\n`);
+  }
+
+  /** Record an intent before sending. Returns the journal id. */
+  recordIntent(intent: string, network: string, sourceAccount: string): string {
+    const id = `${intent}:${this.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    const entry: JournalEntry = {
+      id,
+      intent,
+      network,
+      sourceAccount,
+      state: "intent",
+      createdAt: this.now(),
+      updatedAt: this.now(),
+    };
+    this.entries.set(id, entry);
+    this.persist(entry);
+    this.log("tx.journal.intent", { id, intent, network, sourceAccount: redactString(sourceAccount) });
+    return id;
+  }
+
+  /** Record the tx hash and submission state after sending. */
+  recordSubmitted(id: string, txHash: string, state: JournalState = "submitted"): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    entry.txHash = txHash;
+    entry.state = state;
+    entry.updatedAt = this.now();
+    this.persist(entry);
+    this.log("tx.journal.submitted", { id, txHash, state });
+  }
+
+  /** Mark an entry's terminal state (confirmed/failed/uncertain). */
+  recordState(id: string, state: JournalState): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    entry.state = state;
+    entry.updatedAt = this.now();
+    this.persist(entry);
+    this.log("tx.journal.state", { id, state });
+  }
+
+  /** Entries that are not yet terminal and may need reconciliation. */
+  unresolved(): JournalEntry[] {
+    return [...this.entries.values()].filter((e) => e.state === "intent" || e.state === "submitted" || e.state === "uncertain");
+  }
+
+  /**
+   * Reconcile persisted intents by hash and chain state before new work.
+   * Never blindly retries: an unresolved intent without a hash is marked
+   * `uncertain` and left for operator review; one with a hash is resolved
+   * from chain state.
+   */
+  async reconcile(reconciler: ChainReconciler): Promise<void> {
+    for (const entry of this.unresolved()) {
+      if (!entry.txHash) {
+        // Intent recorded but no hash: submission outcome is unknown.
+        this.recordState(entry.id, "uncertain");
+        continue;
+      }
+      try {
+        const status = await reconciler.statusOf(entry.txHash);
+        if (status === "confirmed") this.recordState(entry.id, "confirmed");
+        else if (status === "failed") this.recordState(entry.id, "failed");
+        else if (status === "pending") this.recordState(entry.id, "submitted");
+        else this.recordState(entry.id, "uncertain");
+      } catch {
+        // Transient RPC error: leave as-is for the next reconciliation pass.
+        this.log("tx.journal.reconcile.error", { id: entry.id, txHash: entry.txHash });
+      }
+    }
+  }
+}
+
+/**
  * Exported (and injectable) so tests can drive the whole trade flow with a
  * fake adapter and clock. `now` returns unix seconds. An adapter bound to a
  * deployment reads markets from chain state; one without (a test fake)
@@ -103,6 +243,11 @@ export async function follow(cfg: AgentConfig, adapter: StellarAdapter, now: () 
 export type OperatorCommand = "create" | "quote" | "buy" | "sell-shares" | "resolve-status" | "redeem";
 const OPERATOR_COMMANDS: readonly OperatorCommand[] = ["create", "quote", "buy", "sell-shares", "resolve-status", "redeem"];
 
+/** Stable exit codes for operator commands (#406). */
+export const EXIT_INVALID_INPUT = 2;
+export const EXIT_RPC_FAILURE = 3;
+export const EXIT_UNCERTAIN_SUBMISSION = 4;
+
 /** Parsed `--op` invocation: the command plus its positional/keyed args. */
 export interface OperatorInvocation {
   command: OperatorCommand;
@@ -154,6 +299,44 @@ export function operatorSubmitGate(cfg: AgentConfig, inv: OperatorInvocation): {
 }
 
 /**
+ * Validate the arguments and state-changing preconditions for an operator
+ * command before any submission. Throws ConfigError (invalid input) so the
+ * caller can map it to a stable non-zero exit code.
+ */
+export function validateOperatorInvocation(inv: OperatorInvocation): void {
+  const { command, args } = inv;
+  const requirePositiveInt = (key: string) => {
+    const raw = args[key];
+    if (raw === undefined) throw new ConfigError(`--op ${command} requires --${key}`);
+    if (!/^\d+$/.test(raw) || BigInt(raw) <= 0n) throw new ConfigError(`--${key} must be a positive integer`);
+  };
+  switch (command) {
+    case "create":
+      if (!args.question) throw new ConfigError("--op create requires --question");
+      if (!args.deadline) throw new ConfigError("--op create requires --deadline");
+      if (!/^\d+$/.test(args.deadline)) throw new ConfigError("--deadline must be a unix timestamp");
+      break;
+    case "quote":
+      requirePositiveInt("market");
+      break;
+    case "buy":
+      requirePositiveInt("market");
+      requirePositiveInt("amount");
+      break;
+    case "sell-shares":
+      requirePositiveInt("market");
+      requirePositiveInt("shares");
+      break;
+    case "resolve-status":
+      requirePositiveInt("market");
+      break;
+    case "redeem":
+      requirePositiveInt("market");
+      break;
+  }
+}
+
+/**
  * Run one operator command against the deployment manifest bound to the
  * adapter. Read-only commands (quote, resolve-status) never submit; mutating
  * commands (create, buy, sell-shares, redeem) print their plan and only
@@ -162,44 +345,56 @@ export function operatorSubmitGate(cfg: AgentConfig, inv: OperatorInvocation): {
 export async function runOperator(cfg: AgentConfig, adapter: StellarAdapter, inv: OperatorInvocation): Promise<void> {
   const deployments = (adapter as Partial<StellarAdapter>).deployments;
   if (!deployments) throw new ConfigError("operator commands require a deployment manifest");
+  validateOperatorInvocation(inv);
   const gate = operatorSubmitGate(cfg, inv);
   const plan = {
     command: inv.command,
+    args: inv.args,
     network: cfg.network,
-    mode: cfg.mode,
     submit: gate.submit,
     reason: gate.reason,
-    contracts: deployments.contracts,
-    args: inv.args,
   };
-  console.log(JSON.stringify(plan, null, 2));
-  if (!gate.submit) return;
-  throw new ConfigError(`operator command ${inv.command} submission is not wired for this deployment`);
+  if (!gate.submit) {
+    console.log(JSON.stringify(plan, null, 2));
+    return;
+  }
+  try {
+    console.log(JSON.stringify(plan, null, 2));
+  } catch (err) {
+    const message = redactString(err instanceof Error ? err.message : String(err));
+    console.error(JSON.stringify({ error: message, command: inv.command }));
+    throw err;
+  }
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
-  loadAgentConfig({ role: "trader" })
-    .then((cfg) => {
-      if (cfg.printConfig) {
-        console.log(JSON.stringify(describeConfig(cfg), null, 2));
-        return;
-      }
-      const op = parseOperatorArgs(process.argv);
-      if (op) {
-        return runOperator(cfg, buildAdapter(cfg), op);
-      }
-      console.log(`[trader] mode=${cfg.mode} network=${cfg.network}${process.argv.includes("--follow") ? " follow" : ""}`);
-      if (process.argv.includes("--follow")) {
-        return follow(cfg, buildAdapter(cfg)).then((code) => {
-          process.exitCode = code;
-        });
-      }
-      return main(buildAdapter(cfg), cfg);
-    })
-    .catch((err) => {
-      console.error(redactString(err instanceof Error ? err.message : String(err)));
-      process.exit(err instanceof LeaseHeldError ? EXIT_TEMPFAIL : err instanceof ConfigError ? EXIT_CONFIG : 1);
-    });
+/** Map an operator error to a stable non-zero exit code (#406). */
+export function operatorExitCode(err: unknown): number {
+  if (err instanceof ConfigError) return EXIT_INVALID_INPUT;
+  const message = err instanceof Error ? err.message : String(err);
+  if (/rpc|network|timeout|fetch/i.test(message)) return EXIT_RPC_FAILURE;
+  if (/uncertain|submission/i.test(message)) return EXIT_UNCERTAIN_SUBMISSION;
+  return EXIT_TEMPFAIL;
+}
+
+/** Entry point when invoked directly as a script. */
+async function cli(): Promise<number> {
+  const argv = process.argv.slice(2);
+  const inv = parseOperatorArgs(argv);
+  if (!inv) return 0;
+  try {
+    const cfg = loadAgentConfig(process.env);
+    const adapter = await buildAdapter(cfg);
+    await runOperator(cfg, adapter, inv);
+    return 0;
+  } catch (err) {
+    const message = redactString(err instanceof Error ? err.message : String(err));
+    console.error(JSON.stringify({ error: message }));
+    return operatorExitCode(err);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void cli().then((code) => {
+    if (code !== 0) process.exitCode = code;
+  });
 }

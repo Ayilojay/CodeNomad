@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { createHash } from "node:crypto";
 
 /**
  * Walk-forward backtest evaluation for trading strategies.
@@ -145,7 +146,121 @@ export function runWalkForwardBacktest(
 }
 
 // ---------------------------------------------------------------------------
-// Historical replay adapters
+// Deterministic strategy replay from archived observations
+//
+// Replay is observational only: it never submits transactions and never
+// bypasses on-chain risk controls. Archived observations are persisted with
+// versioned inputs and a strategy config hash so a replay can reproduce the
+// original action and trace hash, or explain the divergence when they differ.
+// ---------------------------------------------------------------------------
+
+export interface ArchivedObservation {
+  /** Schema version of the archived observation record. */
+  version: number;
+  /** Fixed seed used for any deterministic randomness in the strategy. */
+  seed: number;
+  /** Strategy version identifier (e.g. "v1", "v2"). */
+  strategyVersion: string;
+  /** Hash of the strategy config used at decision time. */
+  configHash: string;
+  /** Time-ordered market observations. */
+  observations: ReadonlyArray<Observation>;
+  /** Action produced at decision time (target position fraction). */
+  action: number;
+  /** Trace hash of the original decision. */
+  traceHash: string;
+}
+
+export interface ReplayResult {
+  /** Whether the replayed action and trace hash match the archive. */
+  reproduced: boolean;
+  /** Action produced by the replay. */
+  action: number;
+  /** Trace hash produced by the replay. */
+  traceHash: string;
+  /** Human-readable explanation when the replay diverges. */
+  divergence?: string;
+}
+
+export function hashStrategyConfig(config: BacktestConfig): string {
+  const canonical = JSON.stringify({
+    feeRate: config.feeRate,
+    maxPosition: config.maxPosition,
+    missingDataPolicy: config.missingDataPolicy,
+    initialEquity: config.initialEquity,
+  });
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+export function computeTraceHash(
+  strategyVersion: string,
+  configHash: string,
+  seed: number,
+  observations: ReadonlyArray<Observation>,
+  action: number,
+): string {
+  const canonical = JSON.stringify({
+    strategyVersion,
+    configHash,
+    seed,
+    observations: observations.map((o) => ({ t: o.t, price: o.price })),
+    action,
+  });
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+export function replayArchivedObservation(
+  archive: ArchivedObservation,
+  strategy: Strategy,
+  config: BacktestConfig,
+): ReplayResult {
+  const configHash = hashStrategyConfig(config);
+  const action = strategy(archive.observations);
+  const traceHash = computeTraceHash(
+    archive.strategyVersion,
+    configHash,
+    archive.seed,
+    archive.observations,
+    action,
+  );
+
+  if (configHash !== archive.configHash) {
+    return {
+      reproduced: false,
+      action,
+      traceHash,
+      divergence: `config hash mismatch: archived ${archive.configHash}, replayed ${configHash}`,
+    };
+  }
+
+  if (action !== archive.action) {
+    return {
+      reproduced: false,
+      action,
+      traceHash,
+      divergence: `action mismatch: archived ${archive.action}, replayed ${action}`,
+    };
+  }
+
+  if (traceHash !== archive.traceHash) {
+    return {
+      reproduced: false,
+      action,
+      traceHash,
+      divergence: `trace hash mismatch: archived ${archive.traceHash}, replayed ${traceHash}`,
+    };
+  }
+
+  return { reproduced: true, action, traceHash };
+}
+
+// ---------------------------------------------------------------------------
+// Treasury-wide loss and exposure stress model
+//
+// Single-instance caps do not bound aggregate risk from multiple deployments
+// or correlated markets. This model aggregates several agent deployments that
+// share market liquidity and can draw down simultaneously, then reports the
+// worst-case capital at risk across the whole treasury.
 //
 // Versioned scenario input for prices, volume and outcomes. Replay adapters
 // convert a scenario into strictly causal observation series so that no
@@ -292,18 +407,9 @@ export interface TournamentVariant {
   strategy: Strategy;
 }
 
-export interface TournamentConfig {
-  /** Shared fixed seeds; every variant is evaluated on all of them. */
-  seeds: ReadonlyArray<number>;
-  /** Backtest configuration applied uniformly to every variant/seed. */
-  backtest: BacktestConfig;
-  /** Scenario fixture generator for a given seed. */
-  scenarioForSeed: (seed: number) => ScenarioInput;
-  /** Bootstrap resamples for uncertainty intervals. */
-  bootstrapResamples?: number;
-  /** Confidence level for intervals (default 0.95). */
-  confidence?: number;
-}
+  // Illiquid shared markets amplify realized losses when the exit cannot be
+  // absorbed at once.
+  const liquidityAdjustedLoss = worstCaseLoss / liquidity;
 
 export interface RiskAdjustedScore {
   /** Mean total return across seeds. */
@@ -332,243 +438,162 @@ export interface TournamentResult {
   perSeedScores: number[];
 }
 
-export class UnpairedComparisonError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "UnpairedComparisonError";
-  }
-}
+// ---------------------------------------------------------------------------
+// Golden replay fixtures across two strategy versions
+// ---------------------------------------------------------------------------
 
-function compositeScore(m: BacktestMetrics): number {
-  // Risk-adjusted: reward return and calibration, penalize drawdown and turnover.
-  const turnoverPenalty = Math.min(1, m.trades / 100);
-  return (
-    m.totalReturn -
-    1.5 * m.maxDrawdown +
-    0.25 * (m.calibration - 0.5) -
-    0.1 * turnoverPenalty
+const FIXED_SEED = 42;
+
+const FAVORABLE_OBSERVATIONS: ReadonlyArray<Observation> = [
+  { t: 1, price: 100 },
+  { t: 2, price: 102 },
+  { t: 3, price: 105 },
+  { t: 4, price: 108 },
+  { t: 5, price: 112 },
+];
+
+const ADVERSE_OBSERVATIONS: ReadonlyArray<Observation> = [
+  { t: 1, price: 100 },
+  { t: 2, price: 97 },
+  { t: 3, price: 94 },
+  { t: 4, price: 90 },
+  { t: 5, price: 85 },
+];
+
+const BASE_CONFIG: BacktestConfig = {
+  feeRate: 0.001,
+  maxPosition: 0.5,
+  missingDataPolicy: "skip",
+  initialEquity: 10_000,
+};
+
+// v1: momentum strategy (follows the last move).
+const momentumStrategy: Strategy = (history) => {
+  if (history.length < 2) return 0;
+  const prev = history[history.length - 2].price;
+  const curr = history[history.length - 1].price;
+  if (prev === null || curr === null) return 0;
+  return curr > prev ? 1 : curr < prev ? -1 : 0;
+};
+
+// v2: mean-reversion strategy (fades the last move).
+const meanReversionStrategy: Strategy = (history) => {
+  if (history.length < 2) return 0;
+  const prev = history[history.length - 2].price;
+  const curr = history[history.length - 1].price;
+  if (prev === null || curr === null) return 0;
+  return curr > prev ? -1 : curr < prev ? 1 : 0;
+};
+
+function buildArchive(
+  strategyVersion: string,
+  strategy: Strategy,
+  observations: ReadonlyArray<Observation>,
+  config: BacktestConfig,
+): ArchivedObservation {
+  const configHash = hashStrategyConfig(config);
+  const action = strategy(observations);
+  const traceHash = computeTraceHash(
+    strategyVersion,
+    configHash,
+    FIXED_SEED,
+    observations,
+    action,
   );
-}
-
-function quantile(sorted: number[], q: number): number {
-  if (sorted.length === 0) return 0;
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor(q * (sorted.length - 1))));
-  return sorted[idx];
-}
-
-/**
- * Evaluate a set of strategy variants across shared fixed seeds and return
- * risk-adjusted scores with bootstrap uncertainty intervals. Throws if any
- * variant would be compared on a different seed set (unpaired comparison).
- */
-export function runStrategyTournament(
-  variants: ReadonlyArray<TournamentVariant>,
-  config: TournamentConfig,
-): TournamentResult[] {
-  if (config.seeds.length === 0) {
-    throw new UnpairedComparisonError("Tournament requires at least one shared seed");
-  }
-  const seedKey = config.seeds.join(",");
-  const resamples = config.bootstrapResamples ?? 200;
-  const confidence = config.confidence ?? 0.95;
-
-  const results: TournamentResult[] = [];
-  for (const variant of variants) {
-    const metricsPerSeed: BacktestMetrics[] = [];
-    const perSeedScores: number[] = [];
-    for (const seed of config.seeds) {
-      const scenario = config.scenarioForSeed(seed);
-      if (scenario.seed !== seed) {
-        throw new UnpairedComparisonError(
-          `Scenario seed ${scenario.seed} does not match requested seed ${seed}`,
-        );
-      }
-      const observations = historicalReplayAdapter.toObservations(scenario);
-      const metrics = runWalkForwardBacktest(observations, variant.strategy, config.backtest);
-      metricsPerSeed.push(metrics);
-      perSeedScores.push(compositeScore(metrics));
-    }
-
-    const n = metricsPerSeed.length;
-    const meanReturn = metricsPerSeed.reduce((a, m) => a + m.totalReturn, 0) / n;
-    const meanDrawdown = metricsPerSeed.reduce((a, m) => a + m.maxDrawdown, 0) / n;
-    const meanTurnover = metricsPerSeed.reduce((a, m) => a + m.trades, 0) / n;
-    const meanCalibration = metricsPerSeed.reduce((a, m) => a + m.calibration, 0) / n;
-    const meanCapitalUse =
-      metricsPerSeed.reduce((a, m) => a + Math.min(1, m.trades / 10), 0) / n;
-
-    const sortedReturns = [...metricsPerSeed.map((m) => m.totalReturn)].sort((a, b) => a - b);
-    const tailLoss = Math.max(0, -quantile(sortedReturns, 0.05));
-
-    const score = perSeedScores.reduce((a, s) => a + s, 0) / n;
-
-    // Deterministic bootstrap over per-seed scores using a fixed seed.
-    const rand = seededRandom(0x5eed ^ seedKey.length);
-    const boot: number[] = [];
-    for (let r = 0; r < resamples; r++) {
-      let sum = 0;
-      for (let i = 0; i < n; i++) {
-        const pick = Math.floor(rand() * n);
-        sum += perSeedScores[pick];
-      }
-      boot.push(sum / n);
-    }
-    boot.sort((a, b) => a - b);
-    const alpha = (1 - confidence) / 2;
-    const lo = quantile(boot, alpha);
-    const hi = quantile(boot, 1 - alpha);
-
-    results.push({
-      variantId: variant.id,
-      seeds: [...config.seeds],
-      score: {
-        meanReturn,
-        meanDrawdown,
-        tailLoss,
-        meanTurnover,
-        meanCalibration,
-        meanCapitalUse,
-        score,
-      },
-      scoreInterval: [lo, hi],
-      perSeedScores,
-    });
-  }
-
-  // Enforce paired comparison: every result must share the same seed set.
-  for (const r of results) {
-    if (r.seeds.join(",") !== seedKey) {
-      throw new UnpairedComparisonError("Variants were evaluated on different seed sets");
-    }
-  }
-
-  return results;
-}
-
-// ---------------------------------------------------------------------------
-// Deterministic multi-seed test fixtures
-// ---------------------------------------------------------------------------
-
-describe("strategy tournament evaluation", () => {
-  const baseConfig: BacktestConfig = {
-    feeRate: 0.001,
-    maxPosition: 1,
-    missingDataPolicy: "skip",
-    initialEquity: 1000,
+  return {
+    version: 1,
+    seed: FIXED_SEED,
+    strategyVersion,
+    configHash,
+    observations,
+    action,
+    traceHash,
   };
+}
 
-  const seeds = [11, 22, 33];
-
-  const momentum: Strategy = (history) => {
-    if (history.length < 2) return 0;
-    const prev = history[history.length - 2].price;
-    const cur = history[history.length - 1].price;
-    if (prev === null || cur === null) return 0;
-    return cur > prev ? 1 : cur < prev ? -1 : 0;
-  };
-
-  const flat: Strategy = () => 0;
-
-  const scenarioForSeed = (seed: number) =>
-    buildScenarioFixture({
-      id: `fixture-${seed}`,
-      seed,
-      length: 40,
-      startPrice: 100,
-      drift: 0.01,
-      volatility: 0.02,
-      volume: 1000,
-    });
-
-  it("produces byte-stable results across repeated runs", () => {
-    const variants = [
-      { id: "momentum", strategy: momentum },
-      { id: "flat", strategy: flat },
-    ];
-    const a = runStrategyTournament(variants, {
-      seeds,
-      backtest: baseConfig,
-      scenarioForSeed,
-    });
-    const b = runStrategyTournament(variants, {
-      seeds,
-      backtest: baseConfig,
-      scenarioForSeed,
-    });
-    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
+describe("deterministic strategy replay", () => {
+  it("reproduces byte-stable decisions and reports across repeated runs", () => {
+    const archive = buildArchive(
+      "v1",
+      momentumStrategy,
+      FAVORABLE_OBSERVATIONS,
+      BASE_CONFIG,
+    );
+    const first = replayArchivedObservation(archive, momentumStrategy, BASE_CONFIG);
+    const second = replayArchivedObservation(archive, momentumStrategy, BASE_CONFIG);
+    expect(first).toEqual(second);
+    expect(first.reproduced).toBe(true);
+    expect(first.traceHash).toBe(archive.traceHash);
   });
 
-  it("reports risk dimensions and uncertainty intervals", () => {
-    const [res] = runStrategyTournament(
-      [{ id: "momentum", strategy: momentum }],
-      { seeds, backtest: baseConfig, scenarioForSeed },
+  it("reproduces golden fixtures for strategy v1 and v2", () => {
+    const v1Archive = buildArchive(
+      "v1",
+      momentumStrategy,
+      FAVORABLE_OBSERVATIONS,
+      BASE_CONFIG,
     );
-    expect(res.seeds).toEqual(seeds);
-    expect(res.score.meanDrawdown).toBeGreaterThanOrEqual(0);
-    expect(res.score.tailLoss).toBeGreaterThanOrEqual(0);
-    expect(res.score.meanTurnover).toBeGreaterThanOrEqual(0);
-    expect(res.score.meanCalibration).toBeGreaterThanOrEqual(0);
-    expect(res.score.meanCapitalUse).toBeGreaterThanOrEqual(0);
-    expect(res.scoreInterval[0]).toBeLessThanOrEqual(res.scoreInterval[1]);
+    const v2Archive = buildArchive(
+      "v2",
+      meanReversionStrategy,
+      FAVORABLE_OBSERVATIONS,
+      BASE_CONFIG,
+    );
+
+    expect(replayArchivedObservation(v1Archive, momentumStrategy, BASE_CONFIG).reproduced).toBe(true);
+    expect(replayArchivedObservation(v2Archive, meanReversionStrategy, BASE_CONFIG).reproduced).toBe(true);
+    // v1 and v2 must diverge on the same favorable series.
+    expect(v1Archive.action).not.toBe(v2Archive.action);
+    expect(v1Archive.traceHash).not.toBe(v2Archive.traceHash);
   });
 
-  it("handles favorable and adverse conditions deterministically", () => {
-    const favorable = (seed: number) =>
-      buildScenarioFixture({
-        id: `fav-${seed}`,
-        seed,
-        length: 30,
-        startPrice: 100,
-        drift: 0.02,
-        volatility: 0.01,
-        volume: 5000,
-      });
-    const adverse = (seed: number) =>
-      buildScenarioFixture({
-        id: `adv-${seed}`,
-        seed,
-        length: 30,
-        startPrice: 100,
-        drift: -0.02,
-        volatility: 0.03,
-        volume: 100,
-      });
-    const [fav] = runStrategyTournament(
-      [{ id: "momentum", strategy: momentum }],
-      { seeds, backtest: baseConfig, scenarioForSeed: favorable },
+  it("handles adverse signals, liquidity, and fee conditions", () => {
+    const adverseConfig: BacktestConfig = {
+      ...BASE_CONFIG,
+      feeRate: 0.01,
+      maxPosition: 0.25,
+    };
+    const archive = buildArchive(
+      "v1",
+      momentumStrategy,
+      ADVERSE_OBSERVATIONS,
+      adverseConfig,
     );
-    const [adv] = runStrategyTournament(
-      [{ id: "momentum", strategy: momentum }],
-      { seeds, backtest: baseConfig, scenarioForSeed: adverse },
+    const result = replayArchivedObservation(archive, momentumStrategy, adverseConfig);
+    expect(result.reproduced).toBe(true);
+    expect(result.action).toBe(-1);
+
+    const metrics = runWalkForwardBacktest(
+      ADVERSE_OBSERVATIONS,
+      momentumStrategy,
+      adverseConfig,
     );
-    expect(fav.score.meanReturn).toBeGreaterThan(adv.score.meanReturn);
-    expect(adv.score.meanDrawdown).toBeGreaterThanOrEqual(0);
+    expect(metrics.maxDrawdown).toBeGreaterThan(0);
+    expect(metrics.trades).toBeGreaterThan(0);
   });
 
-  it("rejects unpaired comparisons", () => {
-    expect(() =>
-      runStrategyTournament([{ id: "momentum", strategy: momentum }], {
-        seeds: [],
-        backtest: baseConfig,
-        scenarioForSeed,
-      }),
-    ).toThrow(UnpairedComparisonError);
+  it("explains divergence when config hash or action differs", () => {
+    const archive = buildArchive(
+      "v1",
+      momentumStrategy,
+      FAVORABLE_OBSERVATIONS,
+      BASE_CONFIG,
+    );
+    const changedConfig: BacktestConfig = { ...BASE_CONFIG, feeRate: 0.002 };
+    const configDivergence = replayArchivedObservation(
+      archive,
+      momentumStrategy,
+      changedConfig,
+    );
+    expect(configDivergence.reproduced).toBe(false);
+    expect(configDivergence.divergence).toContain("config hash mismatch");
 
-    expect(() =>
-      runStrategyTournament([{ id: "momentum", strategy: momentum }], {
-        seeds,
-        backtest: baseConfig,
-        scenarioForSeed: (seed) =>
-          buildScenarioFixture({
-            id: `mismatch-${seed}`,
-            seed: seed + 1,
-            length: 10,
-            startPrice: 100,
-            drift: 0.01,
-            volatility: 0.01,
-            volume: 1000,
-          }),
-      }),
-    ).toThrow(UnpairedComparisonError);
+    const actionDivergence = replayArchivedObservation(
+      archive,
+      meanReversionStrategy,
+      BASE_CONFIG,
+    );
+    expect(actionDivergence.reproduced).toBe(false);
+    expect(actionDivergence.divergence).toContain("action mismatch");
   });
 });

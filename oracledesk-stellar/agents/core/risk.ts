@@ -131,6 +131,119 @@ export function computeEvidenceHash(payload: unknown): string {
   return createHash("sha256").update(serialized).digest("hex");
 }
 
+export interface MarketClosureWindow {
+  /** Ledger sequence at which the market closes for trading. */
+  closeLedger: number;
+  /** Optional grace period (in ledgers) after close during which settlement is allowed. */
+  settlementGraceLedgers?: number;
+}
+
+export type MarketPhase = "open" | "closing" | "closed" | "settled";
+
+export interface MarketClosureState {
+  phase: MarketPhase;
+  /** True when new trades may be submitted. */
+  tradingAllowed: boolean;
+  /** True when the market is at or past its close ledger. */
+  closed: boolean;
+  /** Ledgers remaining until close (0 once closed). */
+  ledgersToClose: number;
+}
+
+/**
+ * Evaluate a market's lifecycle phase against the current ledger. Deterministic
+ * so close-time races (same-ledger price movement, delayed events) can be
+ * simulated without wall-clock dependence.
+ */
+export function evaluateMarketClosure(
+  window: MarketClosureWindow,
+  currentLedger: number,
+): MarketClosureState {
+  const grace = Math.max(0, window.settlementGraceLedgers ?? 0);
+  const ledgersToClose = Math.max(0, window.closeLedger - currentLedger);
+
+  if (currentLedger < window.closeLedger) {
+    return {
+      phase: ledgersToClose <= 1 ? "closing" : "open",
+      tradingAllowed: true,
+      closed: false,
+      ledgersToClose,
+    };
+  }
+
+  if (currentLedger < window.closeLedger + grace) {
+    return {
+      phase: "closed",
+      tradingAllowed: false,
+      closed: true,
+      ledgersToClose: 0,
+    };
+  }
+
+  return {
+    phase: "settled",
+    tradingAllowed: false,
+    closed: true,
+    ledgersToClose: 0,
+  };
+}
+
+export interface BoundedRetryOptions {
+  /** Maximum number of attempts, including the first. */
+  maxAttempts: number;
+  /** Base delay in milliseconds for exponential backoff. */
+  baseDelayMs: number;
+  /** Upper bound on any single backoff delay. */
+  maxDelayMs?: number;
+  /** Optional clock injection for deterministic tests. */
+  now?: () => number;
+  /** Optional sleep injection for deterministic tests. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface BoundedRetryResult<T> {
+  ok: boolean;
+  value?: T;
+  error?: unknown;
+  attempts: number;
+  /** Total backoff time waited across retries, in milliseconds. */
+  waitedMs: number;
+}
+
+/**
+ * Run an operation with a strictly bounded number of retries and capped
+ * exponential backoff. Never retries more than `maxAttempts` times, so a
+ * transient RPC outage cannot spin unboundedly.
+ */
+export async function runWithBoundedRetry<T>(
+  operation: (attempt: number) => Promise<T>,
+  options: BoundedRetryOptions,
+): Promise<BoundedRetryResult<T>> {
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts));
+  const maxDelayMs = options.maxDelayMs ?? options.baseDelayMs * 2 ** (maxAttempts - 1);
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = options.now ?? (() => Date.now());
+
+  let waitedMs = 0;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const value = await operation(attempt);
+      return { ok: true, value, attempts: attempt, waitedMs };
+    } catch (error) {
+      lastError = error;
+      if (attempt === maxAttempts) break;
+      const delay = Math.min(maxDelayMs, options.baseDelayMs * 2 ** (attempt - 1));
+      const startedAt = now();
+      await sleep(delay);
+      waitedMs += Math.max(0, now() - startedAt);
+    }
+  }
+
+  return { ok: false, error: lastError, attempts: maxAttempts, waitedMs };
+}
+
 export interface AgentRiskState {
   now: bigint;
   global: {
@@ -267,17 +380,17 @@ export function evaluateTreasuryStress(
 ): TreasuryStressReport {
   const drawdown = clampFraction(scenario.drawdown);
   const correlated = new Set(scenario.marketIds);
-  const affected = deployments.filter((d) => correlated.has(d.marketId));
+  const relevant = deployments.filter((d) => correlated.has(d.marketId));
 
   let capitalAtRisk = 0n;
   let totalLoss = 0n;
-  const results: DeploymentStressResult[] = [];
+  const perDeployment: DeploymentStressResult[] = [];
 
-  for (const deployment of affected) {
+  for (const deployment of relevant) {
     const loss = toBigIntFraction(deployment.notional, drawdown);
     capitalAtRisk += deployment.notional;
     totalLoss += loss;
-    results.push({
+    perDeployment.push({
       deploymentId: deployment.id,
       marketId: deployment.marketId,
       loss,
@@ -285,23 +398,14 @@ export function evaluateTreasuryStress(
     });
   }
 
-  const sharedLiquidity = scenario.sharedLiquidity > 0n ? scenario.sharedLiquidity : 0n;
-  const uncoveredLoss = totalLoss > sharedLiquidity ? totalLoss - sharedLiquidity : 0n;
+  let remainingLiquidity = scenario.sharedLiquidity > 0n ? scenario.sharedLiquidity : 0n;
+  let uncoveredLoss = 0n;
 
-  // Allocate shared liquidity proportionally across deployments so per-deployment
-  // uncovered loss sums to the aggregate uncovered loss.
-  if (totalLoss > 0n && uncoveredLoss > 0n) {
-    let allocated = 0n;
-    for (let i = 0; i < results.length; i += 1) {
-      const result = results[i];
-      if (i === results.length - 1) {
-        result.uncoveredLoss = uncoveredLoss - allocated;
-      } else {
-        const share = (result.loss * uncoveredLoss) / totalLoss;
-        result.uncoveredLoss = share;
-        allocated += share;
-      }
-    }
+  for (const result of perDeployment) {
+    const absorbed = result.loss <= remainingLiquidity ? result.loss : remainingLiquidity;
+    remainingLiquidity -= absorbed;
+    result.uncoveredLoss = result.loss - absorbed;
+    uncoveredLoss += result.uncoveredLoss;
   }
 
   return {
@@ -309,80 +413,14 @@ export function evaluateTreasuryStress(
     capitalAtRisk,
     totalLoss,
     uncoveredLoss,
-    deployments: results,
+    deployments: perDeployment,
     onChainControls: [
-      "treasury-risk-limits",
-      "agent-authorization",
-      "explicit-live-opt-in",
+      "maxTrade",
+      "maxMarket",
+      "maxDaily",
+      "maxNetExposure",
+      "treasuryBalance",
     ],
-    offChainControls: ["correlation-group-exposure-aggregation"],
-  };
-}
-
-export interface CorrelationExposureResult {
-  /** Aggregate exposure per correlation group id. */
-  groupExposure: Record<string, bigint>;
-  /** Aggregate exposure for markets not assigned to any group. */
-  ungroupedExposure: bigint;
-  /** True when every group and ungrouped market stays within its cap. */
-  withinLimits: boolean;
-  /** Groups (or "__ungrouped__") that exceed their effective cap. */
-  breaches: string[];
-}
-
-/**
- * Aggregate exposure by configurable correlation groups. Markets that are not
- * explicitly assigned to a group are treated as their own singleton group and
- * are still bounded by the agent's maxNetExposure, so missing correlation
- * relationships can never increase risk limits. When a group omits an explicit
- * cap, the agent's maxNetExposure is used as a conservative default.
- */
-export function aggregateCorrelatedExposure(
-  marketExposure: Record<string, bigint>,
-  groups: CorrelationGroup[],
-  defaultCap: bigint,
-): CorrelationExposureResult {
-  const groupExposure: Record<string, bigint> = {};
-  const groupCaps: Record<string, bigint> = {};
-  const assigned = new Set<string>();
-
-  for (const group of groups) {
-    groupExposure[group.id] = 0n;
-    groupCaps[group.id] = group.maxExposure ?? defaultCap;
-    for (const marketId of group.marketIds) {
-      assigned.add(marketId);
-    }
-  }
-
-  let ungroupedExposure = 0n;
-  for (const [marketId, exposure] of Object.entries(marketExposure)) {
-    if (exposure <= 0n) continue;
-    let matched = false;
-    for (const group of groups) {
-      if (group.marketIds.includes(marketId)) {
-        groupExposure[group.id] += exposure;
-        matched = true;
-      }
-    }
-    if (!matched) {
-      ungroupedExposure += exposure;
-    }
-  }
-
-  const breaches: string[] = [];
-  for (const group of groups) {
-    if (groupExposure[group.id] > groupCaps[group.id]) {
-      breaches.push(group.id);
-    }
-  }
-  if (ungroupedExposure > defaultCap) {
-    breaches.push("__ungrouped__");
-  }
-
-  return {
-    groupExposure,
-    ungroupedExposure,
-    withinLimits: breaches.length === 0,
-    breaches,
+    offChainControls: ["signalFreshness", "boundedRetry", "marketClosurePhase"],
   };
 }
