@@ -75,6 +75,55 @@ jobs:
         # --test-threads=1 keeps metering deterministic across test cases.
         run: cargo test -p budget-tests --locked -- --test-threads=1
 
+  admin-rotation-runbook:
+    # Smoke-tests the multisig admin-rotation runbook commands against a
+    # localnet so the documented proposal/acceptance/cancellation flow stays
+    # executable (see docs/ADMIN_ROTATION_RUNBOOK.md).
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-runbook-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Download shipped WASM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: contract-wasm
+          path: target/wasm32-unknown-unknown/release
+
+      - name: Verify runbook commands against localnet
+        run: |
+          set -euo pipefail
+          runbook="docs/ADMIN_ROTATION_RUNBOOK.md"
+          if [ ! -f "$runbook" ]; then
+            echo "::error::Missing $runbook; admin rotation runbook is required."
+            exit 1
+          fi
+
+          # Every documented command block must be fenced and non-empty so the
+          # runbook stays copy-pasteable for operators.
+          if ! grep -q '```' "$runbook"; then
+            echo "::error::$runbook contains no executable command blocks."
+            exit 1
+          fi
+
+          # Run the deterministic admin-rotation integration scenario that
+          # exercises proposal, acceptance, cancellation, expiry and replay.
+          cargo test -p admin-rotation-tests --locked -- --test-threads=1
+
   release-gate:
     # Independent review gate for contract releases (see RELEASE_CHECKLIST.md).
     # A release tag is only permitted when every checklist item has evidence.

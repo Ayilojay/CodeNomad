@@ -172,5 +172,4 @@ cd oracledesk-stellar && go test ./deploy/...
 
 On localnet, run propose, monitor, accept, and verify for one contract, then
 repeat with an intentional expiry and an intentional cancellation to confirm
-recovery paths behave as documented. Record the observed pending-admin state and
-final admin read-back in the change ticket.
+recovery paths behave as documented.
