@@ -172,5 +172,71 @@ cd oracledesk-stellar && go test ./deploy/...
 
 On localnet, run propose, monitor, accept, and verify for one contract, then
 repeat with an intentional expiry and an intentional cancellation to confirm
-recovery paths behave as documented. Record the observed pending-admin state and
-final admin read-back in the change ticket.
+recovery paths behave as documented.
+
+## Emergency pause authority and recovery invariants
+
+Pause controls, treasury migration, and timelocked configuration have different
+delay guarantees and admin blast radii. This matrix is the authoritative
+reference for who may invoke each emergency action, what delay applies, and how
+far the action can reach.
+
+### Emergency-action matrix
+
+| Action | Authorized role | Delay / quorum | Blast radius | Can move assets? | Can bypass spend caps? |
+| --- | --- | --- | --- | --- | --- |
+| Pause (emergency) | Pause guardian (dedicated role, distinct from admin) | Immediate; single guardian signature | Halts new payments and settlement entrypoints only | No | No |
+| Unpause | Timelock admin | Timelock delay + configured quorum | Restores normal operation | No | No |
+| Treasury migration | Timelock admin | Timelock delay + configured quorum | Reassigns treasury destination only | Only via the normal, capped treasury path | No |
+| Timelocked configuration change | Timelock admin | Timelock delay + configured quorum | Single named config key per proposal | No | No |
+
+### Authority invariants
+
+- **Pause is not admin.** The pause guardian can only pause. It cannot unpause,
+  migrate the treasury, or change configuration.
+- **Unpause requires the timelock.** Only the timelock admin, after the full
+  timelock delay and quorum, may unpause. A guardian cannot unpause its own
+  pause.
+- **Emergency controls never move assets.** Pause and unpause touch only the
+  operational gate; they cannot transfer funds or alter balances.
+- **Emergency controls never bypass spend caps.** Pausing halts activity; it
+  never raises a cap, skips a cap check, or authorizes an over-cap transfer.
+- **No replay.** Each proposal carries a unique identifier and nonce; a
+  consumed or expired proposal cannot be re-executed.
+- **Atomic, restartable transitions.** Each state transition (pause, unpause,
+  migration, config change) is applied atomically and is idempotent on retry,
+  so an interrupted operator run can be resumed without duplicating effects.
+
+### Unpause requirements
+
+To unpause, an operator must satisfy all of the following:
+
+1. The pause was raised by the pause guardian and is recorded in the event log.
+2. A timelock proposal to unpause has been queued and has waited the full
+   timelock delay.
+3. The proposal has reached the configured quorum of timelock signers.
+4. The proposal has not been cancelled, has not expired, and has not already
+   been executed (no replay).
+5. Execution is submitted by an authorized timelock executor; unauthorized
+   callers are rejected.
+
+### Evidence and verification
+
+- Every emergency action emits an event recording the action, actor, proposal
+  identifier, and resulting state, so the authority and configuration can be
+  independently verified from the event log.
+- The deployment/operations manifest records the resulting pause state and the
+  active authority for each contract, providing a second, machine-readable
+  source of truth.
+
+### Validation
+
+Run the workspace tests and the authority matrix integration test:
+
+```sh
+cargo test --workspace && cargo test -p integration-tests --test auth_matrix
+```
+
+The `auth_matrix` test exercises proposer/acceptor and role boundaries,
+delay/quorum edges, cancellation, expiry, replay, and unauthorized execution,
+and includes a deterministic proposal-to-execution and recovery scenario.
