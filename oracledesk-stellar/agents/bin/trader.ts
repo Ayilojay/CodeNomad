@@ -43,6 +43,146 @@ import { buildAdapter, createLease, createStateStore, runtimeOptions, traderDeps
 import type { StellarAdapter } from "../stellar/adapter.js";
 
 /**
+ * Durable transaction journal (#343). Persists the intent, network, source
+ * account, transaction hash and submission state before/after sending so an
+ * uncertain submission (e.g. an ambiguous RPC result or a crash mid-send) is
+ * reconciled by hash and chain state on restart instead of being blindly
+ * retried. Entries are written to a JSON-lines file; operational logs are
+ * redacted via `redactString`.
+ */
+export type JournalState = "intent" | "submitted" | "confirmed" | "failed" | "uncertain";
+
+export interface JournalEntry {
+  id: string;
+  intent: string;
+  network: string;
+  sourceAccount: string;
+  txHash?: string;
+  state: JournalState;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** Minimal chain-state probe used to reconcile a persisted intent by hash. */
+export interface ChainReconciler {
+  /** Returns the on-chain status for a tx hash, or undefined if unknown. */
+  statusOf(txHash: string): Promise<"confirmed" | "failed" | "pending" | undefined>;
+}
+
+/**
+ * Append-only transaction journal. Writes are synchronous so an intent is
+ * durable before the network call is attempted; a crash after `intent` but
+ * before `submitted` leaves an `uncertain` record that is reconciled on the
+ * next start rather than retried.
+ */
+export class TransactionJournal {
+  private readonly entries = new Map<string, JournalEntry>();
+  private readonly file: string;
+  private readonly now: () => number;
+  private readonly log: (event: string, fields: Record<string, unknown>) => void;
+
+  constructor(file: string, now: () => number = () => Math.floor(Date.now() / 1000), log?: (event: string, fields: Record<string, unknown>) => void) {
+    this.file = file;
+    this.now = now;
+    this.log = log ?? (() => {});
+    this.load();
+  }
+
+  private load(): void {
+    // Lazy import keeps the journal usable in tests without fs side effects
+    // beyond reading the file when it exists.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require("node:fs") as typeof import("node:fs");
+    if (!fs.existsSync(this.file)) return;
+    const lines = fs.readFileSync(this.file, "utf8").split("\n").filter(Boolean);
+    for (const line of lines) {
+      try {
+        const entry = JSON.parse(line) as JournalEntry;
+        this.entries.set(entry.id, entry);
+      } catch {
+        // Skip malformed lines; a corrupt tail must not block reconciliation.
+      }
+    }
+  }
+
+  private persist(entry: JournalEntry): void {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require("node:fs") as typeof import("node:fs");
+    fs.appendFileSync(this.file, `${JSON.stringify(entry)}\n`);
+  }
+
+  /** Record an intent before sending. Returns the journal id. */
+  recordIntent(intent: string, network: string, sourceAccount: string): string {
+    const id = `${intent}:${this.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    const entry: JournalEntry = {
+      id,
+      intent,
+      network,
+      sourceAccount,
+      state: "intent",
+      createdAt: this.now(),
+      updatedAt: this.now(),
+    };
+    this.entries.set(id, entry);
+    this.persist(entry);
+    this.log("tx.journal.intent", { id, intent, network, sourceAccount: redactString(sourceAccount) });
+    return id;
+  }
+
+  /** Record the tx hash and submission state after sending. */
+  recordSubmitted(id: string, txHash: string, state: JournalState = "submitted"): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    entry.txHash = txHash;
+    entry.state = state;
+    entry.updatedAt = this.now();
+    this.persist(entry);
+    this.log("tx.journal.submitted", { id, txHash, state });
+  }
+
+  /** Mark an entry's terminal state (confirmed/failed/uncertain). */
+  recordState(id: string, state: JournalState): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    entry.state = state;
+    entry.updatedAt = this.now();
+    this.persist(entry);
+    this.log("tx.journal.state", { id, state });
+  }
+
+  /** Entries that are not yet terminal and may need reconciliation. */
+  unresolved(): JournalEntry[] {
+    return [...this.entries.values()].filter((e) => e.state === "intent" || e.state === "submitted" || e.state === "uncertain");
+  }
+
+  /**
+   * Reconcile persisted intents by hash and chain state before new work.
+   * Never blindly retries: an unresolved intent without a hash is marked
+   * `uncertain` and left for operator review; one with a hash is resolved
+   * from chain state.
+   */
+  async reconcile(reconciler: ChainReconciler): Promise<void> {
+    for (const entry of this.unresolved()) {
+      if (!entry.txHash) {
+        // Intent recorded but no hash: submission outcome is unknown.
+        this.recordState(entry.id, "uncertain");
+        continue;
+      }
+      try {
+        const status = await reconciler.statusOf(entry.txHash);
+        if (status === "confirmed") this.recordState(entry.id, "confirmed");
+        else if (status === "failed") this.recordState(entry.id, "failed");
+        else if (status === "pending") this.recordState(entry.id, "submitted");
+        else this.recordState(entry.id, "uncertain");
+      } catch {
+        // Transient RPC error: leave as-is for the next reconciliation pass.
+        this.log("tx.journal.reconcile.error", { id: entry.id, txHash: entry.txHash });
+      }
+    }
+  }
+}
+
+/**
  * Exported (and injectable) so tests can drive the whole trade flow with a
  * fake adapter and clock. `now` returns unix seconds. An adapter bound to a
  * deployment reads markets from chain state; one without (a test fake)

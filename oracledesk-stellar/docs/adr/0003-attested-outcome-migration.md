@@ -206,16 +206,46 @@ code after step 4 is not supported, because the previous code cannot read
   threshold replaces a pending `Yes`/`No` proposal and restarts the dispute
   window. An `Invalid` proposal is never replaced. A stricter rule, such as
   `Invalid` having to beat every other count, is a possible follow-up.
+- Simultaneous quorums: when one attestation brings two outcomes to
+  threshold at once (possible because a signer may back several outcomes),
+  the outcome being attested is the one proposed; if that outcome is
+  `Invalid` it replaces any pending `Yes`/`No` proposal as above. Only one
+  proposal exists at a time, and a rejected attestation (duplicate signer
+  for that outcome, `now < close_time`, unauthorized signer, or a proposal
+  that cannot be replaced) writes nothing: no count, no dedupe flag, no
+  proposal change.
 - Guardian `cancel_proposal` treats an `Invalid` proposal like any other. It
   removes only the proposal, so votes and counts remain, and the next
-  attestation that brings an outcome to threshold proposes again.
+  attestation that brings an outcome to threshold proposes again. A fresh
+  proposal after a cancel therefore starts a new dispute window from the
+  same retained counts; it does not require new votes.
+- Invalid quorum: `Invalid` is only reachable through `attest` /
+  `attest_with_evidence` with `AttestedOutcome::Invalid` and the same
+  threshold, dedupe and close-time rules as `Yes`/`No`. It is never
+  proposed by weighted-key markets, and a rejected `Invalid` attestation
+  leaves the counts and any pending proposal untouched.
+- Post-finalization guardian calls: once a market is finalized (by
+  `finalize_signers`, `resolve_price`, `expire_market`, `expire_dispute` or
+  `guardian_void_market`), `guardian_void_market`, `cancel_proposal` and
+  further attestations are rejected without changing state. The finalized
+  outcome, the committed spec and the evidence recorded before
+  finalization remain readable and unchanged.
+- Attestations after voiding: after `guardian_void_market` (or a committee
+  `Invalid` quorum) the market is voided in market-core, so attestations
+  and proposals for it are rejected and no new counts, dedupe flags or
+  proposals are written. Existing `AttestationV2`/`CountV2` entries are left
+  in place so the voiding decision stays auditable.
 - Disputes: `dispute(.., None)` claims "invalid", so it is rejected for an
   `Invalid` proposal. A `Verdict::Invalid` ruling *upholds* an `Invalid`
   proposal, and the bond goes to the market-core treasury.
 - Weighted-key markets still sign market-core `Outcome`s. The signed
   message format (ADR 0001) is unchanged, so they never propose `Invalid`.
 - `AttestedOutcome` is not part of any `ResolutionSpec`, so commitment
-  hashes (ADR 0001, ADR 0004) are unaffected.
+  hashes (ADR 0001, ADR 0004) are unaffected. No `ResolutionSpec` encoding
+  or commitment hash changes are introduced by these rules; the spec
+  committed at reveal time is the same value replayed from the emitted
+  events.
+=======
 
 ### Events: breaking for indexers
 
@@ -230,6 +260,27 @@ events still decode. `OracleDesk-Backend`'s indexer and every consumer of
 resolver. The `attest` / `attest_with_evidence` ABI also changed:
 `outcome` is now an `AttestedOutcome`. The CLI form `--outcome Yes` still
 parses.
+
+Replay of a market's committed spec, evidence and final outcome relies on
+these events, and the conflicting-quorum / guardian-action rules above do
+not add any new event version:
+
+- `ResolutionProposedV2` carries the proposed `AttestedOutcome` and the
+  proposal timestamp; a replacement of a pending `Yes`/`No` proposal by an
+  `Invalid` quorum emits a second `ResolutionProposedV2` (with a later
+  timestamp), so the dispute window restart is visible in the log.
+- `ResolutionFinalizedV2` carries the final `AttestedOutcome` and the
+  evidence (`AttestationEvidence`) recorded for it; `CommitteeVoided`
+  carries `invalid_count` for a committee void, and `GuardianAction`
+  records a guardian void or cancel. Together they let an indexer
+  reconstruct which transition finalized the market and which evidence
+  was committed.
+- Rejected transitions (duplicate signer, pre-close attestation,
+  unauthorized signer, post-finalization guardian calls, attestations after
+  voiding) emit no event and change no state, so the event log contains
+  only committed transitions.
+- `ResolutionSpec` encoding and its commitment hash are unchanged, so a
+  spec replayed from the reveal event still matches the committed hash.
 
 ## Consequences
 

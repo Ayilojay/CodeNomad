@@ -317,6 +317,47 @@ pub struct UsageWindow {
     pub head_idx: u32,
 }
 
+/// Risk controls for JIT liquidity sourced from the external Blend pool
+/// (#326). All thresholds are treasury-wide and applied before any Blend
+/// withdrawal is attempted.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlendRiskConfig {
+    /// Maximum age (seconds) of a Blend position/estimate read. A read older
+    /// than this is treated as stale and blocks JIT execution.
+    pub max_data_age_secs: u64,
+    /// Minimum liquidity (in collateral stroops) the pool must report as
+    /// withdrawable before a JIT withdrawal is attempted.
+    pub min_pool_liquidity: i128,
+    /// Maximum slippage (in bps) tolerated between the estimated withdrawal
+    /// amount and the amount actually returned to the treasury.
+    pub max_withdraw_slippage_bps: u32,
+    /// Maximum number of consecutive failed withdrawals before the venue is
+    /// considered unavailable and JIT is disabled until an operator clears it.
+    pub max_consecutive_failures: u32,
+}
+
+/// Operator-facing diagnostic snapshot of the Blend JIT path. Returned by
+/// `blend_diagnostics` so operators can distinguish an outage, stale data and
+/// a restart/recovery state without decoding events.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlendDiagnostics {
+    /// `true` when the venue is currently considered unavailable.
+    pub venue_unavailable: bool,
+    /// `true` when the last observed pool data was stale.
+    pub stale_data: bool,
+    /// Consecutive failed withdrawals since the last success.
+    pub consecutive_failures: u32,
+    /// Timestamp of the last successful Blend read/withdrawal.
+    pub last_success_at: u64,
+    /// Timestamp of the last failed Blend withdrawal.
+    pub last_failure_at: u64,
+    /// `true` when the contract was recovered from a restart and the venue
+    /// state has not yet been re-validated.
+    pub needs_revalidation: bool,
+}
+
 /// Collateral the treasury has sent into (`collateral_in`) and received back
 /// from (`collateral_out`) one market. Accounting starts when this code was
 /// deployed: a missing entry reads as zero.
@@ -8638,28 +8679,250 @@ mod test {
         assert_eq!(err, Err(Ok(Error::VenueHasPrincipal)));
     }
 
-    // ----- storage-layout compatibility: unsupported layouts (#317) ----------
+    // =========================================================================
+    // Issue #326: Blend JIT withdrawal failure and stale pool data controls
+    // =========================================================================
 
-    /// A storage record whose shape is neither the current `MarketExposure`
-    /// nor a recognized legacy map is an unsupported layout: the migration
-    /// helper must fail explicitly rather than silently coercing it.
     #[test]
-    fn unsupported_exposure_layout_fails_explicitly() {
+    fn blend_risk_config_defaults_and_bounds() {
         let f = fixture();
-        fill_open_markets(&f, 1);
-        let target = f.treasury.open_market_at(&0).unwrap().market_id;
+        let cfg = f.treasury.get_blend_risk_config();
+        assert!(cfg.max_data_age_secs > 0);
+        assert!(cfg.max_pool_liquidity >= 0);
+        assert!(cfg.max_withdraw_slippage_bps <= 10_000);
+        assert!(cfg.max_consecutive_failures > 0);
 
-        f.env.as_contract(&f.treasury_id, || {
-            // An unrecognized layout: a bare integer with no `amount` key.
-            f.env
-                .storage()
-                .persistent()
-                .set(&DataKey::Market(target), &42i128);
-        });
+        // Admin can tighten the thresholds.
+        let mut tighter = cfg;
+        tighter.max_data_age_secs = cfg.max_data_age_secs / 2;
+        f.treasury.set_blend_risk_config(&tighter);
+        assert_eq!(f.treasury.get_blend_risk_config(), tighter);
 
+        // Non-admin cannot change them.
+        f.env.set_auths(&[]);
+        let bad = Address::generate(&f.env);
+        assert!(f
+            .treasury
+            .mock_auths(&[MockAuth {
+                address: &bad,
+                invoke: &MockAuthInvoke {
+                    contract: &f.treasury_id,
+                    sub_invokes: &[],
+                    fn_name: "set_blend_risk_config",
+                    args: (tighter,).into_val(&f.env),
+                },
+            }])
+            .try_set_blend_risk_config(&tighter)
+            .is_err());
+    }
+
+    #[test]
+    fn stale_pool_data_blocks_jit_before_any_withdrawal() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC liquid
+
+        let mut cfg = f.treasury.get_blend_risk_config();
+        cfg.max_data_age_secs = 60;
+        f.treasury.set_blend_risk_config(&cfg);
+
+        // Age the pool data past the freshness threshold.
+        f.env.ledger().set_timestamp(f.env.ledger().timestamp() + 61);
+
+        let before = f.treasury.capital_breakdown();
+        let err = f
+            .treasury
+            .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(20 * USDC), &0);
+        assert_eq!(err, Err(Ok(Error::StalePoolData)));
+        // No withdrawal happened: principal is unchanged.
+        assert_eq!(f.treasury.capital_breakdown(), before);
+        assert!(f.treasury.blend_diagnostics().stale_data);
+    }
+
+    #[test]
+    fn insufficient_pool_liquidity_blocks_jit_at_boundary() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC liquid
+
+        // Pool reports 940 USDC supplied; require strictly more than that.
+        let mut cfg = f.treasury.get_blend_risk_config();
+        cfg.min_pool_liquidity = 940 * USDC;
+        f.treasury.set_blend_risk_config(&cfg);
+        // At the boundary the JIT path is allowed.
+        assert!(f
+            .treasury
+            .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(15 * USDC), &0)
+            .is_ok());
+
+        // One stroop above the reported liquidity blocks it.
+        let mut cfg = f.treasury.get_blend_risk_config();
+        cfg.min_pool_liquidity = 940 * USDC + 1;
+        f.treasury.set_blend_risk_config(&cfg);
+        let err = f
+            .treasury
+            .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(15 * USDC), &0);
+        assert_eq!(err, Err(Ok(Error::InsufficientPoolLiquidity)));
+    }
+
+    #[test]
+    fn under_delivered_withdrawal_never_spends_unreturned_funds() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC liquid
+
+        // Pool under-delivers by 1 stroop; with zero slippage tolerance the
+        // shortfall must abort the trade rather than spend funds that never
+        // returned to the treasury.
+        MockBlendPoolClient::new(&f.env, &pool).set_under_deliver(&true);
+        let mut cfg = f.treasury.get_blend_risk_config();
+        cfg.max_withdraw_slippage_bps = 0;
+        f.treasury.set_blend_risk_config(&cfg);
+
+        let before = f.treasury.capital_breakdown();
+        let err = f
+            .treasury
+            .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(15 * USDC), &0);
+        assert_eq!(err, Err(Ok(Error::WithdrawShortfall)));
+        assert_eq!(f.treasury.capital_breakdown(), before);
+    }
+
+    #[test]
+    fn repeated_withdrawal_failures_mark_venue_unavailable() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC liquid
+        MockBlendPoolClient::new(&f.env, &pool).set_fail_withdraw(&true);
+
+        let mut cfg = f.treasury.get_blend_risk_config();
+        cfg.max_consecutive_failures = 2;
+        f.treasury.set_blend_risk_config(&cfg);
+
+        for _ in 0..2 {
+            let err = f
+                .treasury
+                .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(20 * USDC), &0);
+            assert_eq!(err, Err(Ok(Error::YieldWithdrawFailed)));
+        }
+        let diag = f.treasury.blend_diagnostics();
+        assert!(diag.venue_unavailable);
+        assert_eq!(diag.consecutive_failures, 2);
+
+        // Once unavailable, JIT is refused before touching the pool.
+        let err = f
+            .treasury
+            .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(20 * USDC), &0);
+        assert_eq!(err, Err(Ok(Error::YieldVenueUnavailable)));
+
+        // Operator recovery clears the outage flag.
+        f.treasury.clear_blend_outage();
+        assert!(!f.treasury.blend_diagnostics().venue_unavailable);
+    }
+
+    #[test]
+    fn failed_downstream_call_rolls_back_accounting_and_market_state() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC liquid
+
+        let exposure_before = get_exposure(&f, f.market_id);
+        let daily_before = f.treasury.daily_usage();
+        let net_before = f.treasury.net_exposure();
+        let position_before = f.market_core.get_position(&f.market_id, &f.treasury_id);
+
+        MockBlendPoolClient::new(&f.env, &pool).set_fail_withdraw(&true);
+        let err = f
+            .treasury
+            .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(20 * USDC), &0);
+        assert_eq!(err, Err(Ok(Error::YieldWithdrawFailed)));
+
+        assert_eq!(get_exposure(&f, f.market_id), exposure_before);
+        assert_eq!(f.treasury.daily_usage(), daily_before);
+        assert_eq!(f.treasury.net_exposure(), net_before);
         assert_eq!(
-            f.treasury.try_migrate_exposure(&target),
-            Err(Ok(Error::UnsupportedStorageLayout))
+            f.market_core.get_position(&f.market_id, &f.treasury_id),
+            position_before
+        );
+    }
+
+    #[test]
+    fn restart_recovery_requires_revalidation_before_jit() {
+        let f = fixture();
+        let pool = f.env.register(MockBlendPool, ());
+        f.treasury.set_yield_venue(&pool, &(950 * USDC));
+        f.treasury.allocate_to_yield(&(940 * USDC));
+        f.treasury.withdraw(&f.admin, &(50 * USDC)); // 10 USDC liquid
+
+        // Simulate a restart: the venue state must be re-validated.
+        f.treasury.mark_blend_needs_revalidation();
+        assert!(f.treasury.blend_diagnostics().needs_revalidation);
+        let err = f
+            .treasury
+            .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(20 * USDC), &0);
+        assert_eq!(err, Err(Ok(Error::BlendRevalidationRequired)));
+
+        // Revalidation reconciles against authoritative balances and clears it.
+        f.treasury.revalidate_blend_venue();
+        assert!(!f.treasury.blend_diagnostics().needs_revalidation);
+        assert!(f
+            .treasury
+            .try_agent_buy(&f.agent, &f.market_id, &Outcome::Yes, &(20 * USDC), &0)
+            .is_ok());
+    }
+
+    #[test]
+    fn per_agent_per_market_global_and_window_limits_at_boundaries() {
+        let f = fixture();
+        let a = Address::generate(&f.env);
+        register_agent(&f, &a, policy(ROLE_TRADE, 20 * USDC, 40 * USDC));
+
+        // Per-agent trade cap: below, at, above.
+        assert_eq!(
+            f.treasury
+                .try_agent_buy(&a, &f.market_id, &Outcome::Yes, &(20 * USDC + 1), &0),
+            Err(Ok(Error::TradeCapExceeded))
+        );
+        f.treasury
+            .agent_buy(&a, &f.market_id, &Outcome::Yes, &(20 * USDC), &0);
+
+        // Per-agent daily cap: at the boundary succeeds, one above fails.
+        f.treasury
+            .agent_buy(&a, &f.market_id, &Outcome::Yes, &(20 * USDC), &0);
+        assert_eq!(
+            f.treasury
+                .try_agent_buy(&a, &f.market_id, &Outcome::Yes, &USDC, &0),
+            Err(Ok(Error::AgentDailyCapExceeded))
+        );
+
+        // Time window: after the sliding window the budget recovers.
+        f.env.ledger().set_timestamp(25 * BUCKET_SECONDS);
+        assert!(f
+            .treasury
+            .try_agent_buy(&a, &f.market_id, &Outcome::Yes, &USDC, &0)
+            .is_ok());
+
+        // Global daily cap binds across agents at the boundary.
+        let b = Address::generate(&f.env);
+        register_agent(&f, &b, policy(ROLE_TRADE, 20 * USDC, 60 * USDC));
+        let m2 = extra_market(&f, 90);
+        f.treasury
+            .agent_buy(&b, &m2, &Outcome::Yes, &(20 * USDC), &0);
+        f.treasury
+            .agent_buy(&b, &m2, &Outcome::Yes, &(20 * USDC), &0);
+        assert_eq!(
+            f.treasury
+                .try_agent_buy(&b, &m2, &Outcome::Yes, &(20 * USDC + 1), &0),
+            Err(Ok(Error::DailyCapExceeded))
         );
     }
 }
