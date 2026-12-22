@@ -159,6 +159,172 @@ export function verifyTraceAttestation(
 }
 
 // ---------------------------------------------------------------------------
+// Least-privilege signer policy generation (#359)
+//
+// Generates signer allowlists from an explicit deployment/workflow manifest
+// and renders a reviewable diff showing each contract, function, and argument
+// hash. Dry-run is the default: live application remains behind the existing
+// explicit opt-in, authorization, and treasury risk controls.
+// ---------------------------------------------------------------------------
+
+/** A single permitted invocation in the manifest. */
+export interface SignerPolicyEntry {
+  contract: string;
+  fn: string;
+  /** Canonical argument values; hashed to produce the allowlist key. */
+  args: ReadonlyArray<string>;
+}
+
+/** Explicit deployment/workflow manifest describing permitted invocations. */
+export interface SignerPolicyManifest {
+  networkPassphrase: string;
+  signer: string;
+  entries: ReadonlyArray<SignerPolicyEntry>;
+}
+
+/** A resolved allowlist rule with a deterministic argument hash. */
+export interface SignerAllowlistRule {
+  contract: string;
+  fn: string;
+  argHash: string;
+}
+
+/** Generated signer allowlist. */
+export interface SignerAllowlist {
+  networkPassphrase: string;
+  signer: string;
+  rules: ReadonlyArray<SignerAllowlistRule>;
+}
+
+/** A single line in a reviewable policy diff. */
+export interface SignerPolicyDiffLine {
+  kind: "add" | "remove" | "unchanged";
+  contract: string;
+  fn: string;
+  argHash: string;
+}
+
+/** Reviewable diff between two generated allowlists. */
+export interface SignerPolicyDiff {
+  lines: ReadonlyArray<SignerPolicyDiffLine>;
+  added: number;
+  removed: number;
+}
+
+/** Result of applying a policy. Dry-run is always the default. */
+export interface SignerPolicyApplyResult {
+  dryRun: boolean;
+  applied: boolean;
+  diff: SignerPolicyDiff;
+  reason?: string;
+}
+
+/** Deterministic argument hash for an allowlist rule. */
+export function hashSignerArgs(args: ReadonlyArray<string>): string {
+  const h = createHash("sha256");
+  for (const arg of args) {
+    const buf = Buffer.from(arg, "utf8");
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(buf.length);
+    h.update(len);
+    h.update(buf);
+  }
+  return h.digest("hex");
+}
+
+function ruleKey(rule: SignerAllowlistRule): string {
+  return `${rule.contract}\u0000${rule.fn}\u0000${rule.argHash}`;
+}
+
+/** Generate a least-privilege signer allowlist from an explicit manifest. */
+export function generateSignerAllowlist(manifest: SignerPolicyManifest): SignerAllowlist {
+  const seen = new Set<string>();
+  const rules: SignerAllowlistRule[] = [];
+  for (const entry of manifest.entries) {
+    const rule: SignerAllowlistRule = {
+      contract: entry.contract,
+      fn: entry.fn,
+      argHash: hashSignerArgs(entry.args),
+    };
+    const key = ruleKey(rule);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rules.push(rule);
+  }
+  rules.sort((a, b) => ruleKey(a).localeCompare(ruleKey(b)));
+  return {
+    networkPassphrase: manifest.networkPassphrase,
+    signer: manifest.signer,
+    rules,
+  };
+}
+
+/** Render a reviewable diff between a previous and next allowlist. */
+export function diffSignerAllowlists(
+  previous: SignerAllowlist,
+  next: SignerAllowlist,
+): SignerPolicyDiff {
+  const prevMap = new Map(previous.rules.map((r) => [ruleKey(r), r]));
+  const nextMap = new Map(next.rules.map((r) => [ruleKey(r), r]));
+  const keys = new Set<string>([...prevMap.keys(), ...nextMap.keys()]);
+  const lines: SignerPolicyDiffLine[] = [];
+  let added = 0;
+  let removed = 0;
+  for (const key of [...keys].sort((a, b) => a.localeCompare(b))) {
+    const prev = prevMap.get(key);
+    const next = nextMap.get(key);
+    if (prev && next) {
+      lines.push({ kind: "unchanged", contract: next.contract, fn: next.fn, argHash: next.argHash });
+    } else if (next) {
+      added += 1;
+      lines.push({ kind: "add", contract: next.contract, fn: next.fn, argHash: next.argHash });
+    } else if (prev) {
+      removed += 1;
+      lines.push({ kind: "remove", contract: prev.contract, fn: prev.fn, argHash: prev.argHash });
+    }
+  }
+  return { lines, added, removed };
+}
+
+/** Check whether an invocation is permitted by an allowlist. */
+export function isInvocationPermitted(
+  allowlist: SignerAllowlist,
+  invocation: SignerPolicyEntry,
+): boolean {
+  const argHash = hashSignerArgs(invocation.args);
+  return allowlist.rules.some(
+    (r) => r.contract === invocation.contract && r.fn === invocation.fn && r.argHash === argHash,
+  );
+}
+
+/**
+ * Apply a generated allowlist. Dry-run is the default; live application
+ * requires an explicit opt-in plus authorization and treasury risk controls.
+ */
+export function applySignerPolicy(
+  previous: SignerAllowlist,
+  next: SignerAllowlist,
+  options: {
+    dryRun?: boolean;
+    authorized?: boolean;
+    treasuryRiskApproved?: boolean;
+  } = {},
+): SignerPolicyApplyResult {
+  const dryRun = options.dryRun !== false;
+  const diff = diffSignerAllowlists(previous, next);
+  if (dryRun) {
+    return { dryRun: true, applied: false, diff };
+  }
+  if (!options.authorized) {
+    return { dryRun: false, applied: false, diff, reason: "unauthorized" };
+  }
+  if (!options.treasuryRiskApproved) {
+    return { dryRun: false, applied: false, diff, reason: "treasury-risk-unapproved" };
+  }
+  return { dryRun: false, applied: true, diff };
+}
+
+// ---------------------------------------------------------------------------
 // Remote signing service operational controls (#360)
 //
 // The remote signing service is hardened with:
@@ -216,184 +382,150 @@ export interface ReadinessResult {
   checks: Record<string, boolean>;
 }
 
-/** Deterministic clock fixture for tests. */
-export type SignClock = () => number;
-
-/** In-memory durable audit sink (default; replace with a persistent store). */
-export class MemorySignAuditSink implements SignAuditSink {
-  private readonly entries: SignAuditEntry[] = [];
-  async append(entry: SignAuditEntry): Promise<void> {
-    this.entries.push(entry);
-  }
-  async list(): Promise<ReadonlyArray<SignAuditEntry>> {
-    return [...this.entries];
-  }
+/** Deterministic clock abstraction for tests. */
+export interface SignClock {
+  now(): number;
 }
 
-/** Redact a request for operational logging: never emit secrets or raw payload. */
-export function redactSignRequest(req: SignRequest): Record<string, unknown> {
-  return {
-    requestId: req.requestId,
-    payloadBytes: Buffer.byteLength(req.payload, "utf8"),
-    hasAuth: Boolean(req.authToken),
-  };
+/** Deterministic adapter abstraction for tests. */
+export interface SignAdapter {
+  submit(req: SignRequest): Promise<{ ok: boolean; ambiguous?: boolean }>;
+}
+
+/** Persisted intent used to reconcile uncertain submissions on restart. */
+export interface SignIntent {
+  requestId: string;
+  status: "pending" | "submitted" | "confirmed" | "ambiguous";
+  at: number;
+}
+
+/** Durable intent store. Implementations must persist across restarts. */
+export interface SignIntentStore {
+  get(requestId: string): Promise<SignIntent | undefined>;
+  put(intent: SignIntent): Promise<void>;
+  list(): Promise<ReadonlyArray<SignIntent>>;
+}
+
+/** Redacted operational log line. Never contains secrets or raw signing material. */
+export interface SignLogEntry {
+  requestId: string;
+  event: string;
+  at: number;
+}
+
+/** Redacted operational logger. */
+export interface SignLogger {
+  log(entry: SignLogEntry): void;
 }
 
 /**
- * Remote signing service with operational controls.
- *
- * Default-deny: requests are rejected unless an auth hook authorizes them.
- * Live signing is never performed here; this only gates and audits requests,
- * preserving the safe dry-run default and existing risk controls.
+ * Reconcile persisted intents before new work on restart. Uncertain
+ * submissions are never blindly repeated.
  */
-export class RemoteSigningService {
-  private readonly seen = new Set<string>();
-  private readonly authHook: SignAuthHook;
-  private readonly audit: SignAuditSink;
-  private readonly clock: SignClock;
-  private readonly maxBytes: number;
-  private readonly timeoutMs: number;
-
-  constructor(opts: {
-    authHook?: SignAuthHook;
-    audit?: SignAuditSink;
-    clock?: SignClock;
-    maxBytes?: number;
-    timeoutMs?: number;
-  } = {}) {
-    // Default-deny when no auth hook is supplied.
-    this.authHook = opts.authHook ?? (() => false);
-    this.audit = opts.audit ?? new MemorySignAuditSink();
-    this.clock = opts.clock ?? (() => Date.now());
-    this.maxBytes = opts.maxBytes ?? MAX_SIGN_REQUEST_BYTES;
-    this.timeoutMs = opts.timeoutMs ?? SIGN_REQUEST_TIMEOUT_MS;
-  }
-
-  /** Readiness check: audit sink reachable and service configured. */
-  async readiness(): Promise<ReadinessResult> {
-    const checks: Record<string, boolean> = {};
-    try {
-      await this.audit.list();
-      checks.audit = true;
-    } catch {
-      checks.audit = false;
-    }
-    checks.auth = typeof this.authHook === "function";
-    checks.bounds = this.maxBytes > 0 && this.timeoutMs > 0;
-    return { ready: Object.values(checks).every(Boolean), checks };
-  }
-
-  /** Reconcile persisted intents on restart before accepting new work. */
-  async reconcile(): Promise<ReadonlyArray<SignAuditEntry>> {
-    const entries = await this.audit.list();
-    for (const e of entries) {
-      if (e.status === "accepted") this.seen.add(e.requestId);
-    }
-    return entries;
-  }
-
-  /** Handle a single signing request with all operational controls. */
-  async handle(req: SignRequest): Promise<SignResponse> {
-    const at = this.clock();
-    const record = async (
-      status: SignResponse["status"],
-      reason?: string,
-    ): Promise<SignResponse> => {
-      await this.audit.append({ requestId: req.requestId, status, reason, at });
-      return { requestId: req.requestId, status, reason };
-    };
-
-    // Bounded request size.
-    if (Buffer.byteLength(req.payload, "utf8") > this.maxBytes) {
-      return record("rejected", "payload_too_large");
-    }
-
-    // Replay handling: duplicate request ids are never re-executed.
-    if (this.seen.has(req.requestId)) {
-      return record("duplicate", "replay");
-    }
-
-    // Default-deny authentication.
-    let authorized = false;
-    try {
-      authorized = await this.withTimeout(Promise.resolve(this.authHook(req)));
-    } catch {
-      return record("timeout", "auth_timeout");
-    }
-    if (!authorized) {
-      return record("rejected", "unauthorized");
-    }
-
-    // Mark seen before accepting to prevent concurrent duplicate work.
-    this.seen.add(req.requestId);
-    return record("accepted");
-  }
-
-  private async withTimeout<T>(p: Promise<T>): Promise<T> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        p,
-        new Promise<T>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("timeout")), this.timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
+export async function reconcileSignIntents(
+  store: SignIntentStore,
+  logger?: SignLogger,
+  clock?: SignClock,
+): Promise<ReadonlyArray<SignIntent>> {
+  const intents = await store.list();
+  const reconciled: SignIntent[] = [];
+  for (const intent of intents) {
+    if (intent.status === "ambiguous" || intent.status === "submitted") {
+      const next: SignIntent = {
+        requestId: intent.requestId,
+        status: "ambiguous",
+        at: clock ? clock.now() : intent.at,
+      };
+      await store.put(next);
+      reconciled.push(next);
+      logger?.log({ requestId: intent.requestId, event: "reconciled-ambiguous", at: next.at });
+    } else {
+      reconciled.push(intent);
     }
   }
+  return reconciled;
 }
 
-// ---------------------------------------------------------------------------
-// Least-privilege signer policy generation (#67)
-//
-// A signer policy is generated from an explicit deployment/workflow manifest.
-// Each manifest entry names a contract, a function, and the argument values
-// that the agent is permitted to sign. The generator derives a stable argument
-// hash for every entry and emits a signer allowlist keyed by
-// (contract, function, argumentHash).
-//
-// Operational notes:
-// - The manifest is explicit: nothing is permitted unless it appears in the
-//   manifest. There is no wildcard or implicit allow.
-// - The generated policy is a pure data structure. It never submits a
-//   transaction and never bypasses on-chain risk controls; it only describes
-//   which invocations an off-chain signer may authorize. The safe dry-run
-//   default is preserved.
-// - `diffSignerPolicy` renders a reviewable, line-oriented diff of each
-//   contract/function/argument-hash entry so reviewers can inspect additions
-//   and removals before a policy is adopted.
-// ---------------------------------------------------------------------------
+/**
+ * Handle a remote signing request with auth, replay, timeout, and audit
+ * controls. Dry-run is the default; live submission requires explicit opt-in.
+ */
+export async function handleSignRequest(
+  req: SignRequest,
+  deps: {
+    auth: SignAuthHook;
+    audit: SignAuditSink;
+    intents: SignIntentStore;
+    adapter: SignAdapter;
+    clock: SignClock;
+    logger?: SignLogger;
+    dryRun?: boolean;
+  },
+): Promise<SignResponse> {
+  const at = deps.clock.now();
+  const dryRun = deps.dryRun !== false;
 
-/** A single permitted invocation declared in a deployment/workflow manifest. */
-export interface SignerPolicyManifestEntry {
-  /** Contract address (C...) the invocation targets. */
-  contract: string;
-  /** Contract function name. */
-  function: string;
-  /** Argument values, in call order, that identify the invocation. */
-  args: ReadonlyArray<string | number | bigint | boolean>;
-}
+  if (Buffer.byteLength(req.payload, "utf8") > MAX_SIGN_REQUEST_BYTES) {
+    await deps.audit.append({ requestId: req.requestId, status: "rejected", reason: "payload-too-large", at });
+    return { requestId: req.requestId, status: "rejected", reason: "payload-too-large" };
+  }
 
-/** Explicit deployment/workflow manifest consumed by the generator. */
-export interface SignerPolicyManifest {
-  entries: ReadonlyArray<SignerPolicyManifestEntry>;
-}
+  const authorized = await deps.auth(req);
+  if (!authorized) {
+    await deps.audit.append({ requestId: req.requestId, status: "rejected", reason: "unauthorized", at });
+    return { requestId: req.requestId, status: "rejected", reason: "unauthorized" };
+  }
 
-/** A single allowlist rule keyed by contract, function, and argument hash. */
-export interface SignerPolicyRule {
-  contract: string;
-  function: string;
-  argumentHash: string;
-}
+  const existing = await deps.intents.get(req.requestId);
+  if (existing) {
+    await deps.audit.append({ requestId: req.requestId, status: "duplicate", at });
+    deps.logger?.log({ requestId: req.requestId, event: "duplicate", at });
+    return { requestId: req.requestId, status: "duplicate" };
+  }
 
-/** Generated signer allowlist. */
-export interface SignerPolicy {
-  rules: ReadonlyArray<SignerPolicyRule>;
-}
+  if (dryRun) {
+    await deps.audit.append({ requestId: req.requestId, status: "accepted", reason: "dry-run", at });
+    deps.logger?.log({ requestId: req.requestId, event: "dry-run", at });
+    return { requestId: req.requestId, status: "accepted", reason: "dry-run" };
+  }
 
-/** A single line in a reviewable signer policy diff. */
-export interface SignerPolicyDiffLine {
-  kind: "add" | "remove" | "context";
-  text: string;
+  await deps.intents.put({ requestId: req.requestId, status: "pending", at });
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), SIGN_REQUEST_TIMEOUT_MS);
+  });
+
+  try {
+    const result = await Promise.race([deps.adapter.submit(req), timeout]);
+    if (result === "timeout") {
+      await deps.intents.put({ requestId: req.requestId, status: "ambiguous", at: deps.clock.now() });
+      await deps.audit.append({ requestId: req.requestId, status: "timeout", at: deps.clock.now() });
+      deps.logger?.log({ requestId: req.requestId, event: "timeout", at: deps.clock.now() });
+      return { requestId: req.requestId, status: "timeout" };
+    }
+    if (result.ambiguous) {
+      await deps.intents.put({ requestId: req.requestId, status: "ambiguous", at: deps.clock.now() });
+      await deps.audit.append({ requestId: req.requestId, status: "error", reason: "ambiguous", at: deps.clock.now() });
+      deps.logger?.log({ requestId: req.requestId, event: "ambiguous", at: deps.clock.now() });
+      return { requestId: req.requestId, status: "error", reason: "ambiguous" };
+    }
+    if (!result.ok) {
+      await deps.intents.put({ requestId: req.requestId, status: "pending", at: deps.clock.now() });
+      await deps.audit.append({ requestId: req.requestId, status: "error", reason: "submit-failed", at: deps.clock.now() });
+      deps.logger?.log({ requestId: req.requestId, event: "submit-failed", at: deps.clock.now() });
+      return { requestId: req.requestId, status: "error", reason: "submit-failed" };
+    }
+    await deps.intents.put({ requestId: req.requestId, status: "confirmed", at: deps.clock.now() });
+    await deps.audit.append({ requestId: req.requestId, status: "accepted", at: deps.clock.now() });
+    deps.logger?.log({ requestId: req.requestId, event: "accepted", at: deps.clock.now() });
+    return { requestId: req.requestId, status: "accepted" };
+  } catch {
+    await deps.intents.put({ requestId: req.requestId, status: "ambiguous", at: deps.clock.now() });
+    await deps.audit.append({ requestId: req.requestId, status: "error", reason: "adapter-error", at: deps.clock.now() });
+    deps.logger?.log({ requestId: req.requestId, event: "adapter-error", at: deps.clock.now() });
+    return { requestId: req.requestId, status: "error", reason: "adapter-error" };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
