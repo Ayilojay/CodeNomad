@@ -134,12 +134,13 @@ else
 TRACE
   TRACE_HASH=$(python3 -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$TRACE_JSON")
   echo "trace hash: $TRACE_HASH"
-  TRACE_CID=${TRACE_CID:-oracledesk-demo-trace.json}
+  # The registry only accepts canonical CIDs: a raw CIDv1 of the trace bytes.
+  TRACE_CID=${TRACE_CID:-$(python3 -c "import base64,sys; print('b'+base64.b32encode(bytes.fromhex('01551220'+sys.argv[1])).decode().lower().rstrip('='))" "$TRACE_HASH")}
   TRACE_DIR=${TRACE_DIR:-deployments/traces-$NETWORK}
   mkdir -p "$TRACE_DIR"
   cp "$TRACE_JSON" "$TRACE_DIR/$TRACE_CID"
   TRACE_ID=$(invoke "$REGISTRY" "$AGENT_KEY" publish_trace \
-    --agent "$AGENT" --market_id "$MARKET_ID" --action '"create_market"' \
+    --agent "$AGENT" --market_id "$MARKET_ID" --action '"CreateMarket"' \
     --trace_hash "$TRACE_HASH" --ipfs_cid "\"$TRACE_CID\"")
   echo "trace id: $TRACE_ID"
   echo
