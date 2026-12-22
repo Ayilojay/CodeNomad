@@ -465,6 +465,50 @@ jobs:
           name: contract-wasm
           path: artifacts/contract-wasm
 
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: artifacts/release-bundle
+
+      - name: Verify release bundle integrity
+        run: |
+          set -euo pipefail
+          bundle="artifacts/release-bundle"
+          if [ ! -f "$bundle/SHA256SUMS" ]; then
+            echo "::error::Missing SHA256SUMS in release bundle."
+            exit 1
+          fi
+          if [ ! -f "$bundle/interface-manifest.json" ]; then
+            echo "::error::Missing interface-manifest.json in release bundle."
+            exit 1
+          fi
+          if [ ! -f "$bundle/build-metadata.json" ]; then
+            echo "::error::Missing build-metadata.json in release bundle."
+            exit 1
+          fi
+
+          # Checksums must match the published artifacts.
+          (cd "$bundle" && sha256sum -c SHA256SUMS)
+
+          # Source revision must match the checked-out commit.
+          recorded_rev=$(grep -o '"sourceRevision": "[^"]*"' "$bundle/build-metadata.json" | sed 's/.*"sourceRevision": "\([^"]*\)"/\1/')
+          if [ "$recorded_rev" != "${GITHUB_SHA}" ]; then
+            echo "::error::Bundle sourceRevision ($recorded_rev) does not match checked-out commit (${GITHUB_SHA})."
+            exit 1
+          fi
+
+          # Every WASM artifact must be covered by the interface manifest.
+          for wasm in artifacts/contract-wasm/*.wasm; do
+            name=$(basename "$wasm")
+            if ! grep -q "wasm/$name" "$bundle/interface-manifest.json"; then
+              echo "::error::WASM artifact $name is not listed in interface-manifest.json."
+              exit 1
+            fi
+          done
+
+          echo "Release bundle verified."
+
       - name: Verify release checklist evidence
         run: |
           set -euo pipefail
