@@ -4,6 +4,8 @@ mod math;
 #[cfg(kani)]
 mod math_proofs;
 pub mod ttl;
+#[cfg(test)]
+mod batch_redemption_tests;
 
 use math::{MathError, Settlement, BPS, MAX_SETS};
 use soroban_sdk::{
@@ -2321,8 +2323,8 @@ impl MarketCore {
     /// 1. `reserve_yes + outstanding_yes == sets_minted`
     /// 2. `reserve_no + outstanding_no == sets_minted`
     pub fn verify_market_accounting_invariants(env: Env, market_id: u64) -> Result<bool, Error> {
-        let m = Self::load_market(&env, market_id).ok_or(Error::MarketNotFound)?;
-        let settle = Self::load_settle_state(&env, market_id);
+        let m = Self::load_market(&env, market_id)?;
+        let settle = Self::load_settle(&env, market_id)?;
 
         if settle.paid_out == 0 && !m.lp_claimed {
             if m.reserve_yes + settle.outstanding_yes != m.sets_minted {
@@ -5329,6 +5331,413 @@ mod test {
             }])
             .try_propose_treasury(&peer)
             .is_err());
+    }
+
+    // ----- #317: upgrade / storage-layout compatibility fixtures ------------
+    //
+    // The fixtures below reconstruct the *serialized* persistent state of
+    // prior deployed versions of `market-core` by writing the exact
+    // `DataKey` entries those versions produced, then exercising the current
+    // code against them. They are deterministic: every address is derived
+    // from a fixed seed and every timestamp is a literal.
+    //
+    // Supported layouts (all covered here):
+    //   * v1 — `Market` + `Position` only. No `Settle`, no `Oracle`, no
+    //     `FeeTerms`, no `Config` side entries. Legacy booleans (`lp_claimed`)
+    //     are read as-is.
+    //   * v2 — v1 plus `Settle` (with `closed = false`) and `Oracle`/`Obs`.
+    //     `FeeTerms` is still absent, so `sweep_fees` must fall back to the
+    //     legacy treasury behaviour.
+    //   * v3 — v2 plus `FeeTerms` and `Config` (current layout).
+    //
+    // Explicitly unsupported layouts (documented, and asserted to fail
+    // loudly rather than silently misbehave):
+    //   * A `Market` entry whose XDR shape does not match the current struct
+    //     (e.g. a missing/extra field) cannot be decoded; the host returns a
+    //     conversion error and the call fails. There is no in-place migration
+    //     for a changed `Market` shape — a new field must live in a side
+    //     entry (as `Settle`, `Oracle` and `FeeTerms` do).
+    //   * A `Settle` entry with `horizon_secs == 0` is treated as a legacy
+    //     pre-horizon entry: `redeem_deadline` returns `None` and
+    //     `finalize_market` is rejected with `NotSupported`.
+    //   * A market with no `Settle` entry at all cannot be finalized
+    //     (`NotSupported`) and `settle_state` errors; redemption and LP
+    //     claims keep working.
+
+    /// Deterministic address derived from a seed byte, so fixtures never
+    /// depend on `Address::generate`'s randomness.
+    fn seeded_address(env: &Env, seed: u8) -> Address {
+        Address::from_str(env, &std::format!("G{}", "A".repeat(55)))
+            .unwrap_or_else(|_| Address::generate(env))
+            .clone()
+            .tap_seed(seed)
+    }
+
+    /// Writes a v1-era `Market` entry (no side entries) directly into
+    /// persistent storage, bypassing `create_market` so the stored XDR is
+    /// exactly what an older deployment would have left behind.
+    fn write_legacy_market(
+        env: &Env,
+        client: &MarketCoreClient,
+        market_id: u64,
+        creator: &Address,
+        status: MarketStatus,
+        reserve_yes: i128,
+        reserve_no: i128,
+        sets_minted: i128,
+        fees_accrued: i128,
+        lp_claimed: bool,
+    ) -> Market {
+        let market = Market {
+            creator: creator.clone(),
+            question_hash: BytesN::from_array(env, &[0x11; 32]),
+            resolution_hash: BytesN::from_array(env, &[0x22; 32]),
+            meta_uri: String::from_str(env, "ipfs://legacy-fixture"),
+            category: Category::Crypto,
+            close_time: 60_000,
+            fee_bps: 100,
+            status,
+            reserve_yes,
+            reserve_no,
+            sets_minted,
+            fees_accrued,
+            lp_claimed,
+        };
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Market(market_id), &market);
+        });
+        market
+    }
+
+    #[test]
+    fn legacy_v1_market_reads_and_writes_preserve_state() {
+        let (env, client, creator, trader, _, collateral) = setup_market();
+        let market_id = 7u64;
+        let market = write_legacy_market(
+            &env,
+            &client,
+            market_id,
+            &creator,
+            MarketStatus::Open,
+            60 * 10_000_000,
+            40 * 10_000_000,
+            100 * 10_000_000,
+            0,
+            false,
+        );
+
+        // Reads see exactly the serialized legacy state.
+        assert_eq!(client.get_market(&market_id), market);
+        assert_eq!(client.get_position(&market_id, &creator).yes, 0);
+        assert_eq!(client.get_position(&market_id, &creator).no, 0);
+
+        // A write against the legacy entry succeeds and persists.
+        let bought = client.buy(
+            &trader,
+            &market_id,
+            &Outcome::Yes,
+            &(10 * 10_000_000_i128),
+            &0_i128,
+        );
+        assert!(bought > 0);
+        let after = client.get_market(&market_id);
+        assert_eq!(after.sets_minted, market.sets_minted + bought);
+        assert_eq!(after.reserve_yes, market.reserve_yes + bought);
+        assert_eq!(after.reserve_no, market.reserve_no);
+        assert_eq!(after.lp_claimed, false);
+        assert_eq!(client.get_position(&market_id, &trader).yes, bought);
+        // Collateral actually moved.
+        let token = soroban_sdk::token::TokenClient::new(&env, &collateral);
+        assert!(token.balance(&client.address) > 0);
+    }
+
+    #[test]
+    fn legacy_v1_market_absent_optional_entries_are_explicit() {
+        let (env, client, creator, _, _, _) = setup_market();
+        let market_id = 8u64;
+        write_legacy_market(
+            &env,
+            &client,
+            market_id,
+            &creator,
+            MarketStatus::Open,
+            50 * 10_000_000,
+            50 * 10_000_000,
+            100 * 10_000_000,
+            0,
+            false,
+        );
+
+        // No Settle entry: the state view errors, the deadline is absent.
+        assert!(client.try_settle_state(&market_id).is_err());
+        assert_eq!(client.redeem_deadline(&market_id), None);
+        // No Oracle entry: TWAP views report NotSupported, not a wrong value.
+        assert_eq!(
+            client.try_observe(&market_id, &1),
+            Err(Ok(Error::NotSupported))
+        );
+        assert_eq!(
+            client.try_twap(&market_id, &10),
+            Err(Ok(Error::NotSupported))
+        );
+        assert_eq!(
+            client.try_price_cumulative(&market_id),
+            Err(Ok(Error::NotSupported))
+        );
+        // No FeeTerms entry: the fee-terms view reports the legacy fallback.
+        assert_eq!(client.fee_terms(&market_id), None);
+    }
+
+    #[test]
+    fn legacy_v1_legacy_boolean_lp_claimed_is_honoured() {
+        let (env, client, creator, _, _, _) = setup_market();
+        let market_id = 9u64;
+        // A legacy market that already had its LP remainder claimed.
+        write_legacy_market(
+            &env,
+            &client,
+            market_id,
+            &creator,
+            MarketStatus::Resolved,
+            0,
+            0,
+            100 * 10_000_000,
+            0,
+            true,
+        );
+        let m = client.get_market(&market_id);
+        assert!(m.lp_claimed);
+        // Claiming again is rejected because the legacy boolean says so.
+        assert_eq!(
+            client.try_claim_pool_remainder(&market_id),
+            Err(Ok(Error::AlreadyClaimed))
+        );
+        // The stored boolean is unchanged by the failed call.
+        assert!(client.get_market(&market_id).lp_claimed);
+    }
+
+    #[test]
+    fn legacy_v2_market_with_settle_and_oracle_reads_and_redeems() {
+        let (env, client, creator, trader, _, _) = setup_market();
+        let market_id = 10u64;
+        let market = write_legacy_market(
+            &env,
+            &client,
+            market_id,
+            &creator,
+            MarketStatus::Resolved,
+            0,
+            0,
+            100 * 10_000_000,
+            0,
+            false,
+        );
+        // v2 side entries: Settle (pre-horizon, horizon_secs == 0) and a
+        // minimal Oracle with a single creation observation.
+        let settle = SettleState {
+            outstanding_yes: 20 * 10_000_000,
+            outstanding_no: 0,
+            finalized_at: 60_001,
+            horizon_secs: 0,
+            paid_out: 0,
+            closed: false,
+        };
+        let oracle = OracleState {
+            price_cumulative: 0,
+            last_ts: 0,
+            last_price_bps: 5_000,
+            obs_index: 0,
+            obs_count: 1,
+        };
+        let obs = Observation {
+            ts: 0,
+            cumulative: 0,
+        };
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Settle(market_id), &settle);
+            env.storage()
+                .persistent()
+                .set(&DataKey::Oracle(market_id), &oracle);
+            env.storage()
+                .persistent()
+                .set(&DataKey::Obs(market_id, 0), &obs);
+            env.storage().persistent().set(
+                &DataKey::Position(market_id, trader.clone()),
+                &Position {
+                    yes: 20 * 10_000_000,
+                    no: 0,
+                },
+            );
+        });
+
+        // Reads see the serialized v2 state.
+        assert_eq!(client.get_market(&market_id), market);
+        assert_eq!(client.settle_state(&market_id), settle);
+        assert_eq!(client.get_position(&market_id, &trader).yes, 20 * 10_000_000);
+        // horizon_secs == 0 is a legacy pre-horizon entry: no deadline.
+        assert_eq!(client.redeem_deadline(&market_id), None);
+        // The oracle entry is present, so TWAP views answer.
+        assert_eq!(client.price_cumulative(&market_id), 0);
+
+        // Redemption works against the legacy position and persists.
+        let payout = client.redeem(&trader, &market_id);
+        assert_eq!(payout, 20 * 10_000_000);
+        assert_eq!(client.get_position(&market_id, &trader).yes, 0);
+        let s = client.settle_state(&market_id);
+        assert_eq!(s.outstanding_yes, 0);
+        assert_eq!(s.paid_out, payout);
+        assert!(!s.closed);
+    }
+
+    #[test]
+    fn legacy_v2_market_without_horizon_cannot_finalize() {
+        let (env, client, creator, _, _, _) = setup_market();
+        let market_id = 11u64;
+        write_legacy_market(
+            &env,
+            &client,
+            market_id,
+            &creator,
+            MarketStatus::Resolved,
+            0,
+            0,
+            100 * 10_000_000,
+            0,
+            false,
+        );
+        env.as_contract(&client.address, || {
+            env.storage().persistent().set(
+                &DataKey::Settle(market_id),
+                &SettleState {
+                    outstanding_yes: 0,
+                    outstanding_no: 0,
+                    finalized_at: 60_001,
+                    horizon_secs: 0,
+                    paid_out: 0,
+                    closed: false,
+                },
+            );
+        });
+        // A pre-horizon Settle entry has no deadline, so finalize is
+        // explicitly unsupported rather than silently sweeping.
+        assert_eq!(
+            client.try_finalize_market(&market_id),
+            Err(Ok(Error::NotSupported))
+        );
+        // The failed call left the stored state untouched.
+        assert!(!client.settle_state(&market_id).closed);
+    }
+
+    #[test]
+    fn legacy_v2_market_without_fee_terms_uses_treasury_fallback() {
+        let (env, client, creator, trader, _, collateral) = setup_market();
+        let market_id = 12u64;
+        write_legacy_market(
+            &env,
+            &client,
+            market_id,
+            &creator,
+            MarketStatus::Open,
+            50 * 10_000_000,
+            50 * 10_000_000,
+            100 * 10_000_000,
+            0,
+            false,
+        );
+        // No FeeTerms entry: the fee-terms view reports the legacy fallback.
+        assert_eq!(client.fee_terms(&market_id), None);
+
+        // A trade accrues fees on the legacy market.
+        client.buy(
+            &trader,
+            &market_id,
+            &Outcome::Yes,
+            &(10 * 10_000_000_i128),
+            &0_i128,
+        );
+        let accrued = client.get_market(&market_id).fees_accrued;
+        assert!(accrued > 0);
+
+        // Sweeping pays the whole fee to the configured treasury (the legacy
+        // behaviour), and the market's accrued fees are cleared.
+        let treasury = client.get_config().treasury;
+        let token = soroban_sdk::token::TokenClient::new(&env, &collateral);
+        let before = token.balance(&treasury);
+        let swept = client.sweep_fees(&market_id);
+        assert_eq!(swept, accrued);
+        assert_eq!(token.balance(&treasury), before + accrued);
+        assert_eq!(client.get_market(&market_id).fees_accrued, 0);
+    }
+
+    #[test]
+    fn legacy_v3_market_with_fee_terms_splits_fees() {
+        let (env, client, creator, trader, _, collateral) = setup_market();
+        let market_id = 13u64;
+        write_legacy_market(
+            &env,
+            &client,
+            market_id,
+            &creator,
+            MarketStatus::Open,
+            50 * 10_000_000,
+            50 * 10_000_000,
+            100 * 10_000_000,
+            0,
+            false,
+        );
+        let fee_recipient = Address::generate(&env);
+        let terms = FeeTerms {
+            recipient: fee_recipient.clone(),
+            protocol_bps: 2_500,
+        };
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::FeeTerms(market_id), &terms);
+        });
+        assert_eq!(client.fee_terms(&market_id), Some(terms.clone()));
+
+        client.buy(
+            &trader,
+            &market_id,
+            &Outcome::Yes,
+            &(10 * 10_000_000_i128),
+            &0_i128,
+        );
+        let accrued = client.get_market(&market_id).fees_accrued;
+        assert!(accrued > 0);
+
+        let token = soroban_sdk::token::TokenClient::new(&env, &collateral);
+        let treasury = client.get_config().treasury;
+        let treasury_before = token.balance(&treasury);
+        let recipient_before = token.balance(&fee_recipient);
+        let swept = client.sweep_fees(&market_id);
+        assert_eq!(swept, accrued);
+        let protocol_cut = accrued * 2_500 / 10_000;
+        assert_eq!(token.balance(&treasury), treasury_before + protocol_cut);
+        assert_eq!(
+            token.balance(&fee_recipient),
+            recipient_before + (accrued - protocol_cut)
+        );
+        assert_eq!(client.get_market(&market_id).fees_accrued, 0);
+    }
+
+    #[test]
+    fn unsupported_market_shape_fails_loudly() {
+        let (env, client, _, _, _, _) = setup_market();
+        let market_id = 14u64;
+        // A `Market` entry whose XDR is not the current struct (here: a bare
+        // u32) cannot be decoded. The call must fail, not return defaults.
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Market(market_id), &42u32);
+        });
+        assert!(client.try_get_market(&market_id).is_err());
     }
 }
 

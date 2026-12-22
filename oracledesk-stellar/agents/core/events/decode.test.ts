@@ -161,3 +161,51 @@ test("a malformed payload for a known event is Unknown, never a success-shaped f
   assert.equal(decoded?.kind, "Unknown");
   assert.equal(decoded?.kind === "Unknown" ? decoded.name : "x", "MarketResolved");
 });
+
+test("malformed payloads retain raw XDR for operator recovery", async () => {
+  const decoder = await testDecoder();
+  const spec = decoder.spec("market_core");
+  const { topic } = encodeEvent(spec, "MarketResolved", { market_id: 1n, outcome: undefined });
+  const rawValue = xdr.ScVal.scvVoid();
+  const decoded = decoder.decode({
+    id: "1",
+    type: "contract",
+    ledger: 1,
+    ledgerClosedAt: new Date().toISOString(),
+    transactionIndex: 0,
+    operationIndex: 0,
+    inSuccessfulContractCall: true,
+    txHash: "00",
+    contractId: new Contract(IDS.market_core),
+    topic,
+    value: rawValue,
+  });
+  assert.equal(decoded?.kind, "Unknown");
+  if (decoded?.kind !== "Unknown") return;
+  assert.ok(decoded.raw, "malformed known event must retain raw XDR");
+  assert.equal(decoded.raw.value.toXDR("base64"), rawValue.toXDR("base64"));
+});
+
+test("unknown interface versions retain raw XDR and are not silently dropped", async () => {
+  const decoder = await testDecoder();
+  const spec = decoder.spec("market_core");
+  const { topic, value } = encodeEvent(spec, "MarketResolved", { market_id: 1n, outcome: undefined });
+  const decoded = decoder.decode({
+    id: "1",
+    type: "contract",
+    ledger: 1,
+    ledgerClosedAt: new Date().toISOString(),
+    transactionIndex: 0,
+    operationIndex: 0,
+    inSuccessfulContractCall: true,
+    txHash: "00",
+    contractId: new Contract(IDS.market_core),
+    topic: [xdr.ScVal.scvSymbol("MarketResolvedV99"), ...topic.slice(1)],
+    value,
+  });
+  assert.equal(decoded?.kind, "Unknown");
+  if (decoded?.kind !== "Unknown") return;
+  assert.equal(decoded.name, "MarketResolvedV99");
+  assert.ok(decoded.raw, "unknown version must retain raw XDR");
+  assert.equal(decoded.raw.value.toXDR("base64"), value.toXDR("base64"));
+});

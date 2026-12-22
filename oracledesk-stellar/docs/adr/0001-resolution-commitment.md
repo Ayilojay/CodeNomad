@@ -293,6 +293,91 @@ High-frequency Reflector oracle feeds can experience unexpected upstream outages
 - After `close_time + fallback_delay`, anyone can call `open_fallback(market_id)` to transition `ResolutionState::HybridPricePending` to `ResolutionState::HybridFallbackOpen`, enabling signers to attest.
 - Dual-path safety: if a usable price report arrives while an attested proposal is still pending in its dispute window, `resolve_price` immediately supersedes the proposal and finalizes the market directly from the oracle feed.
 
+### Transition semantics (issue #308)
+
+The hybrid mode has exactly two states after reveal — `HybridPricePending` and
+`HybridFallbackOpen` — and every transition between them, and out of them, is
+deterministic and observable. The rules below are normative for off-chain
+clients; the contract enforces them and emits an event for each accepted
+transition.
+
+**Fallback eligibility and opening time.**
+
+- A hybrid market is revealed into `HybridPricePending`. While in that state
+  only `resolve_price` may settle it; `attest` / `submit_signatures` are
+  refused (`FallbackNotOpen`).
+- `open_fallback(market_id)` is permissionless and becomes callable at
+  `close_time + fallback_delay` (inclusive). Before that timestamp it is
+  refused with `FallbackNotOpen` and changes nothing. `fallback_open_time(market_id)`
+  exposes `close_time + fallback_delay` so clients need not recompute it.
+- `open_fallback` is idempotent only in the sense that a second call on an
+  already-open market is refused (`FallbackAlreadyOpen`); it never re-emits the
+  opening event or resets any timestamp.
+- Opening the fallback does **not** disable the price path: `resolve_price`
+  remains callable in `HybridFallbackOpen` and still wins (see precedence).
+
+**Permitted attesters.**
+
+- Only addresses in `HybridConfig.fallback_signers` may attest, and only while
+  the market is in `HybridFallbackOpen`. Non-members are skipped by
+  `submit_signatures` (as in the weighted-key path) and rejected by `attest`
+  (`UnauthorizedSigner`).
+- A signer counts once per `(market, round, outcome)`; a duplicate submission
+  from an already-counted signer is a no-op that emits no new event and does
+  not move `proposed_at`. A signer that has already voted for the opposite
+  outcome is refused (`SigSeen`).
+- The proposal (and its `dispute_window`) is written only when the accumulated
+  weight first reaches `fallback_threshold`; later signatures never move
+  `proposed_at`.
+
+**Finalization precedence.**
+
+1. `resolve_price` — if the committed feed yields a usable report at any point
+   while the market is `HybridPricePending` or `HybridFallbackOpen`, it
+   finalizes the market from the oracle and supersedes any pending fallback
+   proposal (the proposal is discarded, not finalized).
+2. `finalize_signers` — once a fallback proposal exists and its
+   `dispute_window` has elapsed without a successful `resolve_price`, anyone
+   may finalize it. Before the window closes it is refused
+   (`DisputeWindowOpen`).
+3. `expire_market` — after `close_time + RESOLUTION_GRACE_SECS`, if neither
+   path can settle the market, it is voided as described in "Liveness
+   fallback". A hybrid market with an open fallback and no proposal is
+   therefore voidable at the deadline; one with a pending proposal is refused
+   with `ResolutionAvailable` until the proposal is finalized or superseded.
+
+**Rejected transitions are atomic.** Every refusal above returns the listed
+error before any state write: `ResolutionState`, the proposal record, the
+signer tally and the evidence trail are unchanged, and no event is emitted.
+Indexers can therefore treat the presence of an event as proof the transition
+committed.
+
+**Events and views for replay.** Each accepted transition emits one event
+carrying the market id, the resulting state and the ledger timestamp, so an
+indexer can reconstruct the path without guessing:
+
+- `HybridFallbackOpened { market_id, opened_at }` — emitted by `open_fallback`.
+- `HybridFallbackProposed { market_id, outcome, proposed_at, round }` — emitted
+  when the threshold is first reached.
+- `HybridFallbackSuperseded { market_id, by: Price }` — emitted when
+  `resolve_price` discards a pending proposal.
+- `HybridFallbackFinalized { market_id, outcome }` — emitted by
+  `finalize_signers`.
+
+The read-only views `resolution_state(market_id)`, `fallback_open_time(market_id)`
+and the existing `proposal(market_id)` / `state()` accessors mirror the same
+facts for clients that poll rather than subscribe.
+
+**Event-version implications.** These events are additive: they introduce no
+new `ResolutionState` variant and do not change the XDR of `HybridConfig`,
+`ResolutionSpec` or any previously committed `resolution_hash`. Indexers that
+predate them keep working — they simply observe the state change through
+`resolution_state` — but to replay the hybrid path they must handle the four
+event names above and treat an unknown event name as ignorable rather than an
+error. The event payloads are versioned by their field set: fields may be
+appended in future versions, never removed or reordered, so a decoder that
+reads a prefix of the fields stays forward-compatible.
+
 ## Reasoning evidence commitments
 
 To guarantee verifiable accountability for off-chain agent attestations, the resolver links attestation votes to cryptographic evidence traces published in `reasoning-registry`:
@@ -372,3 +457,59 @@ leaves entries behind for a live run. Creating and revealing atomically in
 one transaction (`agent_create_market_and_reveal`, used by
 `scripts/seed-market.sh`) removes this window entirely; this flow and its
 recovery loop cover agents that still use the two-step path.
+
+## Historical oracle snapshots
+
+A price market can close after the committed feed's bounded history has
+already rolled past `close_time` (Reflector keeps a fixed retention window
+of records). Resolution then fails `StalePrice` even though a valid print
+existed at close. Issue #309 adds a restartable snapshot service
+(`agents/bin/oracle-snapshot.ts`, `agents/core/oracle-snapshot.ts`) that
+samples the committed feed *before* retention expires and stores the
+contract snapshot, so the market stays resolvable.
+
+* **Deadline from retention.** The snapshot deadline for a market is
+  `min(close_time, feed_latest_ts - retention_secs)` — the earlier of the
+  market's close and the last moment the feed still holds the record the
+  resolver will read. `retention_secs` comes from the feed's own
+  configuration (`SNAPSHOT_RETENTION_SECS` override for feeds that do not
+  publish it); a market whose deadline has already passed is reported as
+  missed rather than retried forever.
+* **Committed evidence.** The snapshot is stored under the market's
+  committed `resolution_hash` and the sampled `(asset, timestamp, price,
+  decimals)` tuple is recorded verbatim, so `resolve_price` /
+  `resolve_twap` can replay the exact read the resolver would have made.
+  The stored snapshot is evidence, not a new commitment: it cannot change
+  which outcome the committed spec selects, and a snapshot whose price
+  disagrees with the committed threshold still resolves to the outcome the
+  spec dictates.
+* **Authorization.** Taking a snapshot is permissionless (like revealing a
+  spec): only a party who can produce a record matching the committed feed
+  and timestamp can write one, and the write is keyed by
+  `(market_id, resolution_hash)`. A snapshot for a market whose spec is
+  unrevealed is rejected, and a snapshot for a market already `Finalized`
+  or `Expired` is rejected without touching state.
+* **Duplicates and competing transitions.** A second snapshot for the same
+  `(market_id, resolution_hash, timestamp)` is a no-op that returns the
+  existing record (`SnapshotAlreadyRecorded`), so a retried submission
+  after an RPC interruption is idempotent. If a resolution (`resolve_price`,
+  `finalize_signers`, `expire_market`) lands between the sample and the
+  write, the write is refused and the market's terminal state is left
+  untouched — a rejected transition never partially changes state.
+* **Missed or stale feeds.** A feed that is unavailable, returns a
+  non-positive price, or whose record is already outside retention is
+  recorded as a `SnapshotMissed` event with the reason (`Unavailable`,
+  `Stale`, `NonPositive`) for operator action instead of being silently
+  dropped; the service keeps retrying until the deadline and then stops.
+* **Replayability and event versions.** Every snapshot attempt emits a
+  structured event carrying the market id, `resolution_hash`, sampled
+  timestamp, price, decimals and outcome (`Recorded` / `Missed`), so the
+  committed spec, the evidence and the final outcome can be replayed from
+  emitted events alone. The event is additive: it introduces a new event
+  version and does not change the encoding of any existing resolver event
+  or of `ResolutionSpec`, so previously committed `resolution_hash` values
+  and golden vectors are unaffected.
+* **Restartability.** Progress is persisted per market (deadline, last
+  attempt, last outcome) so a restart resumes where it stopped; a retry
+  after an RPC interruption re-reads the market state first and skips
+  markets that are already terminal or already snapshotted.

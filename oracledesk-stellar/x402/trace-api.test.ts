@@ -574,3 +574,215 @@ test("response encoding failure never verifies or settles", async () => {
     await f.close();
   }
 });
+
+type MarketFixture = {
+  market: string;
+  asset: string;
+  treasuryBalance: string;
+  exposure: string;
+  price: string;
+  priceAsOfLedger: number;
+  realizedPnl: string;
+  idleCapital: string;
+  yieldCapital: string;
+};
+
+const ledgerSequence = 4242;
+const markets: MarketFixture[] = [
+  {
+    market: "market-a",
+    asset: "USDC",
+    treasuryBalance: "1000.0000000",
+    exposure: "250.0000000",
+    price: "1.0000000",
+    priceAsOfLedger: ledgerSequence,
+    realizedPnl: "12.5000000",
+    idleCapital: "750.0000000",
+    yieldCapital: "100.0000000",
+  },
+  {
+    market: "market-b",
+    asset: "XLM",
+    treasuryBalance: "500.0000000",
+    exposure: "0.0000000",
+    price: "0.1200000",
+    priceAsOfLedger: ledgerSequence - 5,
+    realizedPnl: "-3.0000000",
+    idleCapital: "500.0000000",
+    yieldCapital: "0.0000000",
+  },
+];
+
+async function dashboardFixture(overrides: Partial<TraceApiOptions> = {}) {
+  const f = await fixture({
+    ledgerSequence: async () => ledgerSequence,
+    treasury: {
+      async markets() {
+        return markets.map((m) => ({
+          market: m.market,
+          asset: m.asset,
+          treasuryBalance: m.treasuryBalance,
+          exposure: m.exposure,
+          realizedPnl: m.realizedPnl,
+          idleCapital: m.idleCapital,
+          yieldCapital: m.yieldCapital,
+        }));
+      },
+      async price(market: string) {
+        const m = markets.find((x) => x.market === market);
+        if (!m) throw new Error("unknown market");
+        return { price: m.price, asOfLedger: m.priceAsOfLedger };
+      },
+    },
+    ...overrides,
+  });
+  return f;
+}
+
+test("dashboard reconciles balances, exposure and freshness against fixtures", async () => {
+  const f = await dashboardFixture();
+  try {
+    const r = await request(f.app).get("/dashboard");
+    assert.equal(r.status, 200);
+    assert.equal(r.body.asOfLedger, ledgerSequence);
+    assert.equal(r.body.markets.length, 2);
+    const a = r.body.markets.find((m: any) => m.market === "market-a");
+    assert.equal(a.treasuryBalance, "1000.0000000");
+    assert.equal(a.exposure, "250.0000000");
+    assert.equal(a.price, "1.0000000");
+    assert.equal(a.priceFreshness, "on-chain");
+    assert.equal(a.realizedPnl, "12.5000000");
+    assert.equal(a.idleCapital, "750.0000000");
+    assert.equal(a.yieldCapital, "100.0000000");
+    const b = r.body.markets.find((m: any) => m.market === "market-b");
+    assert.equal(b.priceFreshness, "stale");
+    assert.equal(b.exposure, "0.0000000");
+  } finally {
+    await f.close();
+  }
+});
+
+test("dashboard distinguishes unavailable and stale values from zero", async () => {
+  const f = await dashboardFixture({
+    treasury: {
+      async markets() {
+        return [
+          {
+            market: "market-a",
+            asset: "USDC",
+            treasuryBalance: "1000.0000000",
+            exposure: "250.0000000",
+            realizedPnl: "12.5000000",
+            idleCapital: "750.0000000",
+            yieldCapital: "100.0000000",
+          },
+          {
+            market: "market-b",
+            asset: "XLM",
+            treasuryBalance: "0.0000000",
+            exposure: "0.0000000",
+            realizedPnl: "0.0000000",
+            idleCapital: "0.0000000",
+            yieldCapital: "0.0000000",
+          },
+        ];
+      },
+      async price(market: string) {
+        if (market === "market-a") throw new Error("rpc unavailable");
+        return { price: "0.1200000", asOfLedger: ledgerSequence - 5 };
+      },
+    },
+  });
+  try {
+    const r = await request(f.app).get("/dashboard");
+    assert.equal(r.status, 200);
+    const a = r.body.markets.find((m: any) => m.market === "market-a");
+    assert.equal(a.price, null);
+    assert.equal(a.priceFreshness, "unavailable");
+    const b = r.body.markets.find((m: any) => m.market === "market-b");
+    assert.equal(b.price, "0.1200000");
+    assert.equal(b.priceFreshness, "stale");
+    assert.equal(b.exposure, "0.0000000");
+  } finally {
+    await f.close();
+  }
+});
+
+test("dashboard pagination is stable and handles empty and high-cardinality sets", async () => {
+  const f = await dashboardFixture({
+    treasury: {
+      async markets() {
+        return Array.from({ length: 250 }, (_, i) => ({
+          market: `market-${String(i).padStart(3, "0")}`,
+          asset: "USDC",
+          treasuryBalance: "1.0000000",
+          exposure: "0.0000000",
+          realizedPnl: "0.0000000",
+          idleCapital: "1.0000000",
+          yieldCapital: "0.0000000",
+        }));
+      },
+      async price() {
+        return { price: "1.0000000", asOfLedger: ledgerSequence };
+      },
+    },
+  });
+  try {
+    const first = await request(f.app).get("/dashboard?limit=100");
+    assert.equal(first.status, 200);
+    assert.equal(first.body.markets.length, 100);
+    assert.ok(first.body.nextCursor);
+    const second = await request(f.app).get(
+      `/dashboard?limit=100&cursor=${encodeURIComponent(first.body.nextCursor)}`,
+    );
+    assert.equal(second.status, 200);
+    assert.equal(second.body.markets.length, 100);
+    assert.notEqual(
+      first.body.markets[0].market,
+      second.body.markets[0].market,
+    );
+    const third = await request(f.app).get(
+      `/dashboard?limit=100&cursor=${encodeURIComponent(second.body.nextCursor)}`,
+    );
+    assert.equal(third.body.markets.length, 50);
+    assert.equal(third.body.nextCursor, null);
+  } finally {
+    await f.close();
+  }
+  const empty = await dashboardFixture({
+    treasury: {
+      async markets() {
+        return [];
+      },
+      async price() {
+        throw new Error("no markets");
+      },
+    },
+  });
+  try {
+    const r = await request(empty.app).get("/dashboard");
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body.markets, []);
+    assert.equal(r.body.nextCursor, null);
+  } finally {
+    await empty.close();
+  }
+});
+
+test("dashboard is read-only, scoped and leaks no signer credentials", async () => {
+  const f = await dashboardFixture();
+  try {
+    const r = await request(f.app).get("/dashboard");
+    assert.equal(r.status, 200);
+    const text = JSON.stringify(r.body);
+    assert.ok(!text.includes("test-key"));
+    assert.ok(!text.includes("main-key"));
+    assert.ok(!text.includes("secret"));
+    assert.equal(
+      (await request(f.app).post("/dashboard").send({})).status,
+      404,
+    );
+  } finally {
+    await f.close();
+  }
+});
