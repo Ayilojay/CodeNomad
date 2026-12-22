@@ -12,3 +12,4 @@ doctest = false
 soroban-sdk = { version = "27.0.6", features = ["testutils", "experimental_spec_shaking_v2"] }
 treasury = { path = "../treasury" }
 market-core = { path = "../market-core" }
+timelock = { path = "../timelock" }
