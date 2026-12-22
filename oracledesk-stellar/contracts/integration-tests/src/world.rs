@@ -102,6 +102,8 @@ pub struct World {
     /// Price-mode market with two signers configured as a fallback? It is
     /// price-only so `resolve_price` exercises the resolver → market-core path.
     pub price_market: u64,
+    /// Snapshot lead (seconds before close) configured on the resolver.
+    pub snapshot_lead: u64,
     /// Signer-mode market committed to `signer_a`/`signer_b` with threshold 2.
     pub signer_market: u64,
     /// Hybrid-mode market combining the price and signer components above.
@@ -149,6 +151,22 @@ impl World {
             resolver::WASM,
             resolver::Args::__constructor(&admin, &core_id),
         );
+        // Wire the snapshot automation: the resolver samples the committed
+        // oracle feed ahead of close and stores the contract snapshot.
+        env.set_auths(&[]);
+        let snapshot_invoke = MockAuthInvoke {
+            contract: &resolver_id,
+            fn_name: "configure_snapshot",
+            args: (oracle_id.clone(), 60u64).into_val(&env),
+            sub_invokes: &[],
+        };
+        resolver::Client::new(&env, &resolver_id)
+            .mock_auths(&[MockAuth {
+                address: &admin,
+                invoke: &snapshot_invoke,
+            }])
+            .configure_snapshot(&oracle_id, &60u64);
+        env.set_auths(&[]);
         let policy = treasury::CreationPolicy {
             max_seed: 200 * USDC,
             max_markets_per_window: 100,
@@ -181,6 +199,7 @@ impl World {
         let resolver = resolver::Client::new(&env, &resolver_id);
         let treasury = treasury::Client::new(&env, &treasury_id);
         let registry = reasoning_registry::Client::new(&env, &registry_id);
+        let snapshot_lead = 60u64;
 
         // Seed vault shares through the real deposit path. Minting straight to
         // the treasury would leave supply at zero and make NAV per share
@@ -222,6 +241,15 @@ impl World {
         );
         env.set_auths(&[]);
         resolver.register_price_spec(&price_market, &import_price_spec(&price_spec));
+        // Seed the committed feed at the snapshot deadline so the shared
+        // price market is snapshot-ready out of the box.
+        env.set_auths(&[]);
+        MockOracleClient::new(&env, &oracle_id).set_price(
+            &OracleAsset::Other(Symbol::new(&env, "XLM")),
+            &(MARKET_CLOSE - 60),
+            &2_500,
+        );
+        env.set_auths(&[]);
 
         let signer_spec = signer_spec(&env, &signer_a, &signer_b);
         let signer_hash = resolver_native::legacy_spec_hash(
@@ -281,6 +309,7 @@ impl World {
             price_market,
             signer_market,
             hybrid_market,
+            snapshot_lead,
         }
     }
 
@@ -294,6 +323,11 @@ impl World {
 
     pub fn set_time(&self, timestamp: u64) {
         self.env.ledger().set_timestamp(timestamp);
+    }
+
+    /// The resolver's configured snapshot lead (seconds before close).
+    pub fn snapshot_lead(&self) -> u64 {
+        self.snapshot_lead
     }
 
     pub fn create_market(&self, close_time: u64, yes_bps: u32) -> u64 {
@@ -330,6 +364,59 @@ impl World {
             &timestamp,
             &price,
         );
+    }
+
+    /// Create a price-mode market committed to the mock oracle with the
+    /// standard `price_spec` (threshold 2_000, Above, max_staleness 10).
+    pub fn create_price_market(&self, close_time: u64, yes_bps: u32) -> u64 {
+        let spec = price_spec(&self.env, &self.oracle_id);
+        let hash = resolver_native::legacy_spec_hash(
+            &self.env,
+            &resolver_native::ResolutionSpec::Price(spec.clone()),
+        );
+        let id = self.create_market_with_hash(hash, close_time, yes_bps);
+        self.env.set_auths(&[]);
+        self.resolver
+            .register_price_spec(&id, &import_price_spec(&spec));
+        self.env.set_auths(&[]);
+        id
+    }
+
+    /// Advance the ledger to the snapshot deadline for `market`, i.e. the
+    /// close time minus the resolver's configured snapshot lead. Returns the
+    /// timestamp used so fixtures can record it deterministically.
+    pub fn advance_to_snapshot_deadline(&self, market: u64) -> u64 {
+        let close = self.core.get_market(&market).close_time;
+        let at = close - self.snapshot_lead;
+        self.set_time(at);
+        at
+    }
+
+    /// Submit a price snapshot for `market` with targeted auth from `caller`.
+    /// The caller must be the resolver's configured snapshot authority.
+    pub fn submit_snapshot(&self, market: u64, caller: &Address) {
+        self.env.set_auths(&[]);
+        let invoke = MockAuthInvoke {
+            contract: &self.resolver_id,
+            fn_name: "submit_snapshot",
+            args: (market,).into_val(&self.env),
+            sub_invokes: &[],
+        };
+        self.resolver
+            .mock_auths(&[MockAuth {
+                address: caller,
+                invoke: &invoke,
+            }])
+            .submit_snapshot(&market);
+        self.env.set_auths(&[]);
+    }
+
+    /// Sample the committed feed at `timestamp` and submit the snapshot for
+    /// `market` as the configured snapshot authority (`admin`). The oracle
+    /// must already hold a price at `timestamp`.
+    pub fn snapshot_price_market(&self, market: u64, timestamp: u64, price: i128) {
+        self.set_oracle_price(timestamp, price);
+        self.submit_snapshot(market, &self.admin);
     }
 
     pub fn resolve_signer_market(&self) {

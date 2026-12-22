@@ -10,7 +10,15 @@
  */
 import type { Server as StellarServer } from "@stellar/stellar-sdk/rpc";
 import { Address, xdr } from "@stellar/stellar-sdk";
-import type { ChainMarket, PortfolioState, Snapshot, MarketStatus, ResolutionMode } from "./types.js";
+import type {
+  ChainMarket,
+  PortfolioState,
+  Snapshot,
+  MarketStatus,
+  ResolutionMode,
+  OracleFeedState,
+  ResolverSnapshotState,
+} from "./types.js";
 
 const MAX_LEDGER_DRIFT = Number(process.env.AGENT_MAX_LEDGER_DRIFT ?? 2);
 const RPC_TIMEOUT_MS = Number(process.env.AGENT_RPC_TIMEOUT_MS ?? 30_000);
@@ -201,6 +209,95 @@ export class ChainStateReader {
     if (!first) return defaultPortfolio();
     return decodePortfolioEntry(first as RpcLedgerEntry);
   }
+
+  /**
+   * Read oracle feed state for the given feed ids in a single atomic
+   * getLedgerEntries call so all feeds are observed at one ledger point.
+   * Missing entries are reported as unavailable rather than throwing.
+   */
+  async readOracleFeeds(feedIds: string[]): Promise<{
+    feeds: Map<string, OracleFeedState>;
+    ledgerRange: { min: number; max: number };
+    errors: Snapshot["errors"];
+  }> {
+    const errors: Snapshot["errors"] = [];
+    const feeds = new Map<string, OracleFeedState>();
+    if (feedIds.length === 0) {
+      return { feeds, ledgerRange: { min: 0, max: 0 }, errors };
+    }
+
+    const keys = feedIds.map((id) => buildOracleFeedKey(this.opts.marketContractId, id));
+    const entries = await withTimeout(
+      this.opts.server.getLedgerEntries(...keys),
+      RPC_TIMEOUT_MS,
+      "getLedgerEntries(oracle-feeds) timed out",
+    );
+
+    let minLedger = Infinity;
+    let maxLedger = 0;
+    for (const entry of (entries as any).entries ?? []) {
+      const typed = entry as RpcLedgerEntry;
+      minLedger = Math.min(minLedger, typed.lastModifiedLedgerSeq);
+      maxLedger = Math.max(maxLedger, typed.lastModifiedLedgerSeq);
+      try {
+        const feed = decodeOracleFeedEntry(typed);
+        feeds.set(feed.feedId, feed);
+      } catch (e) {
+        errors.push({ scope: "oracle-feed-decode", message: String(e) });
+      }
+    }
+
+    return {
+      feeds,
+      ledgerRange: { min: minLedger === Infinity ? 0 : minLedger, max: maxLedger },
+      errors,
+    };
+  }
+
+  /**
+   * Read resolver snapshot state for the given market ids in a single atomic
+   * getLedgerEntries call. Used by the historical snapshot task to determine
+   * whether a snapshot already exists (duplicate submission guard) and to
+   * observe the committed resolution transition.
+   */
+  async readResolverSnapshots(marketIds: bigint[]): Promise<{
+    snapshots: Map<bigint, ResolverSnapshotState>;
+    ledgerRange: { min: number; max: number };
+    errors: Snapshot["errors"];
+  }> {
+    const errors: Snapshot["errors"] = [];
+    const snapshots = new Map<bigint, ResolverSnapshotState>();
+    if (marketIds.length === 0) {
+      return { snapshots, ledgerRange: { min: 0, max: 0 }, errors };
+    }
+
+    const keys = marketIds.map((id) => buildResolverSnapshotKey(this.opts.marketContractId, id));
+    const entries = await withTimeout(
+      this.opts.server.getLedgerEntries(...keys),
+      RPC_TIMEOUT_MS,
+      "getLedgerEntries(resolver-snapshots) timed out",
+    );
+
+    let minLedger = Infinity;
+    let maxLedger = 0;
+    for (const entry of (entries as any).entries ?? []) {
+      const typed = entry as RpcLedgerEntry;
+      minLedger = Math.min(minLedger, typed.lastModifiedLedgerSeq);
+      maxLedger = Math.max(maxLedger, typed.lastModifiedLedgerSeq);
+      try {
+        const snap = decodeResolverSnapshotEntry(typed);
+        snapshots.set(snap.marketId, snap);
+      } catch (e) {
+        errors.push({ scope: "resolver-snapshot-decode", message: String(e) });
+      }
+    }
+
+    return {
+      snapshots,
+      ledgerRange: { min: minLedger === Infinity ? 0 : minLedger, max: maxLedger },
+      errors,
+    };
+  }
 }
 
 // ── XDR helpers ──────────────────────────────────────────────────────────────
@@ -230,6 +327,36 @@ function buildPortfolioKey(contractId: string): xdr.LedgerKey {
   );
 }
 
+function buildOracleFeedKey(contractId: string, feedId: string): xdr.LedgerKey {
+  return xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: new Address(contractId).toScAddress(),
+      key: xdr.ScVal.scvMap([
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("OracleFeed"),
+          val: xdr.ScVal.scvSymbol(feedId),
+        }),
+      ]),
+      durability: xdr.ContractDataDurability.persistent(),
+    }),
+  );
+}
+
+function buildResolverSnapshotKey(contractId: string, marketId: bigint): xdr.LedgerKey {
+  return xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: new Address(contractId).toScAddress(),
+      key: xdr.ScVal.scvMap([
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("ResolverSnapshot"),
+          val: xdr.ScVal.scvU64(xdr.Uint64.fromString(String(marketId))),
+        }),
+      ]),
+      durability: xdr.ContractDataDurability.persistent(),
+    }),
+  );
+}
+
 function decodeMarketEntry(entry: RpcLedgerEntry): ChainMarket {
   const scval = xdr.ScVal.fromXDR(Buffer.from(entry.val));
   const map = scval.map() ?? [];
@@ -251,6 +378,37 @@ function decodeMarketEntry(entry: RpcLedgerEntry): ChainMarket {
     feesAccrued: BigInt(get("fees_accrued")?.i128()?.toString() ?? "0"),
     lpClaimed: get("lp_claimed")?.b() ?? false,
     resolution: decodeResolution(get("resolution")),
+  };
+}
+
+function decodeOracleFeedEntry(entry: RpcLedgerEntry): OracleFeedState {
+  const scval = xdr.ScVal.fromXDR(Buffer.from(entry.val));
+  const map = scval.map() ?? [];
+  const get = (key: string) => map.find((e) => e.key().sym?.().toString() === key)?.val();
+
+  return {
+    feedId: get("feed_id")?.sym()?.toString() ?? "",
+    price: BigInt(get("price")?.i128()?.toString() ?? "0"),
+    decimals: Number(get("decimals")?.u32() ?? 0),
+    updatedAt: BigInt(get("updated_at")?.u64()?.toString() ?? "0"),
+    liveUntilLedgerSeq: entry.liveUntilLedgerSeq ?? 0,
+    lastModifiedLedgerSeq: entry.lastModifiedLedgerSeq,
+  };
+}
+
+function decodeResolverSnapshotEntry(entry: RpcLedgerEntry): ResolverSnapshotState {
+  const scval = xdr.ScVal.fromXDR(Buffer.from(entry.val));
+  const map = scval.map() ?? [];
+  const get = (key: string) => map.find((e) => e.key().sym?.().toString() === key)?.val();
+
+  return {
+    marketId: BigInt(get("market_id")?.u64()?.toString() ?? "0"),
+    feedId: get("feed_id")?.sym()?.toString() ?? "",
+    price: BigInt(get("price")?.i128()?.toString() ?? "0"),
+    decimals: Number(get("decimals")?.u32() ?? 0),
+    observedAt: BigInt(get("observed_at")?.u64()?.toString() ?? "0"),
+    ledgerSeq: Number(get("ledger_seq")?.u32() ?? entry.lastModifiedLedgerSeq),
+    finalized: get("finalized")?.b() ?? false,
   };
 }
 
