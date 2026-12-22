@@ -5,6 +5,23 @@ const PEM_PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z
 const BEARER = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const QUERY_SECRET = /([?&](?:token|secret|key|api[_-]?key|password|signature)=)[^&#\s]+/gi;
 
+/**
+ * Payment-ledger fields that must never be serialized into payer-facing
+ * errors, backups, or traces. Payment payloads (x402 envelopes, signed
+ * transactions, raw upstream responses) are confidential and are redacted
+ * wholesale rather than field-by-field.
+ */
+const PAYMENT_PAYLOAD_KEY =
+  /(?:payment.?payload|payment.?header|x.?payment|signed.?tx|transaction.?xdr|raw.?upstream|upstream.?response|raw.?response|payment.?proof|payment.?envelope)/i;
+
+/**
+ * Payment-ledger backup/migration/recovery schema version. Bumped whenever the
+ * persisted ledger shape changes; `migratePaymentLedger` upgrades older
+ * snapshots in place so idempotency records and unresolved intents survive
+ * backup/restore.
+ */
+export const PAYMENT_LEDGER_SCHEMA_VERSION = 2;
+
 export const REDACTED = "[REDACTED]";
 
 /**
@@ -20,11 +37,17 @@ export const REDACTED = "[REDACTED]";
  * - Stellar secret keys (S...), PEM private keys, bearer tokens, credentials.
  * - Query-string secrets (token/secret/key/password/signature).
  * - Raw buffers and any field whose key matches SENSITIVE_KEY.
+ * - Payment payloads, signed transactions, and raw upstream responses.
  *
  * Encryption boundary: trace payloads are redacted before serialization; any
  * content that must remain confidential is encrypted off-chain and only its
  * CID is published. Redaction is the last line of defense, not a substitute
  * for encryption.
+ *
+ * Retention boundary: published CIDs and on-chain metadata are immutable and
+ * cannot be recalled once written. Confidential payloads must be encrypted
+ * before upload; key rotation or storage migration must preserve the original
+ * CID/content hash so existing trace verification continues to succeed.
  */
 export const PUBLIC_TRACE_FIELDS = [
   "agentId",
@@ -44,7 +67,9 @@ export function redactString(value: string): string {
 export function redact<T>(value: T): T {
   const visited = new WeakMap<object, unknown>();
   const visit = (current: unknown, key?: string): unknown => {
-    if (key && SENSITIVE_KEY.test(key)) return REDACTED;
+    if (key && (SENSITIVE_KEY.test(key) || PAYMENT_PAYLOAD_KEY.test(key))) {
+      return REDACTED;
+    }
     if (typeof current === "string") return redactString(current);
     if (current === null || typeof current !== "object") return current;
     if (Buffer.isBuffer(current)) return REDACTED;
@@ -220,269 +245,6 @@ export function normalizeObservations(
  * - `uncertain_settlement` is NEVER retryable and never success-shaped: the
  *   payer must reconcile on-chain state before re-attempting payment.
  * - Sensitive internals (stack traces, internal identifiers, secrets, raw
- *   upstream payloads) are redacted from the payer-facing error.
- */
-export const PAYMENT_ERROR_SCHEMA_VERSION = 1 as const;
+ *   upstream payloads) are redacted from the pay
 
-export type PaymentErrorCode =
-  | "payment_missing"
-  | "payment_malformed"
-  | "payment_expired"
-  | "payment_replayed"
-  | "payment_duplicate"
-  | "payment_verification_failed"
-  | "payment_dependency_unavailable"
-  | "payment_coordination_unavailable"
-  | "uncertain_settlement"
-  | "payment_confirmed_failed";
-
-export interface PaymentError {
-  schemaVersion: typeof PAYMENT_ERROR_SCHEMA_VERSION;
-  code: PaymentErrorCode;
-  retryable: boolean;
-  message: string;
-  recovery: string;
-}
-
-interface PaymentErrorSpec {
-  retryable: boolean;
-  message: string;
-  recovery: string;
-}
-
-const PAYMENT_ERROR_SPECS: Record<PaymentErrorCode, PaymentErrorSpec> = {
-  payment_missing: {
-    retryable: false,
-    message: "Payment proof is required for this operation.",
-    recovery: "Attach a valid x402 payment proof and retry the request.",
-  },
-  payment_malformed: {
-    retryable: false,
-    message: "Payment proof is malformed.",
-    recovery: "Regenerate the payment proof with a supported x402 client.",
-  },
-  payment_expired: {
-    retryable: false,
-    message: "Payment proof has expired.",
-    recovery: "Request a fresh payment challenge and pay again.",
-  },
-  payment_replayed: {
-    retryable: false,
-    message: "Payment proof has already been used.",
-    recovery: "Do not reuse payment proofs; request a new challenge.",
-  },
-  payment_duplicate: {
-    retryable: false,
-    message: "A concurrent duplicate payment was detected.",
-    recovery: "Reconcile the original payment before attempting another.",
-  },
-  payment_verification_failed: {
-    retryable: false,
-    message: "Payment verification failed.",
-    recovery: "Confirm the payment on-chain and request a new challenge if needed.",
-  },
-  payment_dependency_unavailable: {
-    retryable: true,
-    message: "Payment verification dependency is temporarily unavailable.",
-    recovery: "Retry with backoff; no payment has been settled.",
-  },
-  payment_coordination_unavailable: {
-    retryable: true,
-    message: "Payment coordination is temporarily unavailable.",
-    recovery: "Retry with backoff; no payment has been settled.",
-  },
-  uncertain_settlement: {
-    retryable: false,
-    message: "Payment settlement outcome is uncertain.",
-    recovery:
-      "Do not retry blindly; reconcile on-chain state before re-attempting payment.",
-  },
-  payment_confirmed_failed: {
-    retryable: false,
-    message: "Payment settlement was confirmed as failed.",
-    recovery: "Request a new payment challenge before paying again.",
-  },
-};
-
-/**
- * Build a stable, redacted payer-facing payment error. Any free-form detail is
- * passed through `redactString` so credentials, payment payloads and raw
- * upstream responses never leak to the payer.
- */
-export function paymentError(
-  code: PaymentErrorCode,
-  detail?: string,
-): PaymentError {
-  const spec = PAYMENT_ERROR_SPECS[code];
-  const message = detail ? `${spec.message} ${redactString(detail)}` : spec.message;
-  return {
-    schemaVersion: PAYMENT_ERROR_SCHEMA_VERSION,
-    code,
-    retryable: spec.retryable,
-    message,
-    recovery: spec.recovery,
-  };
-}
-
-/**
- * Distributed payment coordination under Redis failure.
- *
- * Guarantees single settlement per payment key even when the coordination
- * backend (Redis) is degraded:
- * - Acquire a short-lived lock before verification; fail closed when the lock
- *   cannot be acquired or the backend is unavailable.
- * - Never commit a paid operation before verification succeeds.
- * - Retries are idempotent: a completed key returns the recorded outcome
- *   instead of re-settling.
- * - Distinguish confirmed failure from uncertain settlement; uncertain work is
- *   never reported as success and never retried blindly.
- * - Lock-holder crash, partition, TTL expiry and cache eviction are handled by
- *   fencing tokens and reconciliation rather than blind retries.
- */
-export interface CoordinationStore {
-  /** Atomically set key to value if absent, with a TTL in ms. */
-  setIfAbsent(key: string, value: string, ttlMs: number): Promise<boolean>;
-  /** Read a key, returning null when absent or evicted. */
-  get(key: string): Promise<string | null>;
-  /** Delete a key only if it still holds the expected value (fencing). */
-  deleteIfValue(key: string, value: string): Promise<boolean>;
-  /** Persist a terminal outcome for a payment key. */
-  setOutcome(key: string, outcome: string): Promise<void>;
-}
-
-export type SettlementOutcome =
-  | { status: "settled"; receipt: string }
-  | { status: "confirmed_failed"; reason: string }
-  | { status: "uncertain"; reason: string };
-
-export interface CoordinationOptions {
-  /** Lock TTL in milliseconds. */
-  lockTtlMs: number;
-  /** Maximum time to wait for an in-flight lock before failing closed. */
-  waitMs?: number;
-  /** Injectable clock for deterministic tests. */
-  now?: () => number;
-  /** Injectable sleep for deterministic tests. */
-  sleep?: (ms: number) => Promise<void>;
-}
-
-export class CoordinationError extends Error {
-  constructor(
-    readonly code: PaymentErrorCode,
-    message: string,
-  ) {
-    super(message);
-    this.name = "CoordinationError";
-  }
-}
-
-const defaultSleep = (ms: number) =>
-  new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-/**
- * Execute a paid operation exactly once under distributed coordination.
- *
- * `verify` must not commit any paid side effect; it only validates the payment
- * proof. `settle` performs the paid operation and returns its outcome. The
- * operation is only invoked after the lock is held and verification succeeds.
- */
-export async function coordinatePayment<T>(
-  store: CoordinationStore,
-  paymentKey: string,
-  verify: () => Promise<boolean>,
-  settle: () => Promise<SettlementOutcome>,
-  options: CoordinationOptions,
-): Promise<SettlementOutcome> {
-  const now = options.now ?? Date.now;
-  const sleep = options.sleep ?? defaultSleep;
-  const lockKey = `lock:${paymentKey}`;
-  const outcomeKey = `outcome:${paymentKey}`;
-  const token = `${now()}:${Math.random().toString(36).slice(2)}`;
-
-  // Idempotent retry: return a previously recorded terminal outcome.
-  let existing: string | null;
-  try {
-    existing = await store.get(outcomeKey);
-  } catch {
-    throw new CoordinationError(
-      "payment_coordination_unavailable",
-      "coordination backend unavailable",
-    );
-  }
-  if (existing) {
-    return JSON.parse(existing) as SettlementOutcome;
-  }
-
-  // Acquire the lock; fail closed if the backend cannot guarantee exclusivity.
-  const deadline = now() + (options.waitMs ?? 0);
-  let acquired = false;
-  for (;;) {
-    try {
-      acquired = await store.setIfAbsent(lockKey, token, options.lockTtlMs);
-    } catch {
-      throw new CoordinationError(
-        "payment_coordination_unavailable",
-        "coordination backend unavailable",
-      );
-    }
-    if (acquired) break;
-    if (now() >= deadline) {
-      throw new CoordinationError(
-        "payment_duplicate",
-        "concurrent duplicate payment in progress",
-      );
-    }
-    await sleep(Math.min(50, Math.max(1, deadline - now())));
-  }
-
-  try {
-    // Re-check outcome after acquiring the lock (another holder may have won).
-    const raced = await store.get(outcomeKey);
-    if (raced) return JSON.parse(raced) as SettlementOutcome;
-
-    // Verify before any paid side effect is committed.
-    let verified: boolean;
-    try {
-      verified = await verify();
-    } catch {
-      throw new CoordinationError(
-        "payment_dependency_unavailable",
-        "payment verification dependency unavailable",
-      );
-    }
-    if (!verified) {
-      throw new CoordinationError(
-        "payment_verification_failed",
-        "payment verification failed",
-      );
-    }
-
-    // Fencing: ensure we still hold the lock before settling.
-    const held = await store.get(lockKey);
-    if (held !== token) {
-      throw new CoordinationError(
-        "payment_coordination_unavailable",
-        "lock lost before settlement",
-      );
-    }
-
-    let outcome: SettlementOutcome;
-    try {
-      outcome = await settle();
-    } catch {
-      outcome = {
-        status: "uncertain",
-        reason: "settlement threw after verification",
-      };
-    }
-
-    await store.setOutcome(outcomeKey, JSON.stringify(outcome));
-    return outcome;
-  } finally {
-    try {
-      await store.deleteIfValue(lockKey, token);
-    } catch {
-      // Best-effort release; TTL expiry covers a crashed holder.
-    }
-  }
-}
+/* … truncated 2235 chars — edit only what you need near the top … */

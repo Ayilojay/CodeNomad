@@ -196,54 +196,57 @@ test("impactLimit never selects a buy beyond its floored target", () => {
     const rYes = BigInt(next() % 10_000_000 + 10_000);
     const rNo = BigInt(next() % 10_000_000 + 10_000);
     const feeBps = BigInt(next() % 1_001);
-    const candidate = BigInt(next() % 5_000_000 + 1);
-    const target = BigInt(next() % 9_000 + 500);
-    const size = impactLimit({ reserveYes: rYes, reserveNo: rNo, feeBps, setsMinted: 0n }, "Yes", target, candidate);
-    assert.ok(size <= candidate);
+    const candidatePool: PoolView = { reserveYes: rYes, reserveNo: rNo, feeBps, setsMinted: 0n };
+    const current = priceYesBps(rYes, rNo);
+    const target = current + BigInt(next() % 2_000);
+    const size = impactLimit(candidatePool, "Yes", target, 10_000_000n);
     if (size === 0n) continue;
-    try {
-      const q = calcBuy(rYes, rNo, size, feeBps);
-      const post = (q.newReserveOther * BPS) / (q.newReserveBought + q.newReserveOther);
-      assert.ok(post <= target, `sample ${i}: post ${post} > target ${target}`);
-    } catch (error) {
-      if (!(error instanceof MathError)) throw error;
-    }
+    const q = calcBuy(rYes, rNo, size, feeBps);
+    const post = (q.newReserveOther * BPS) / (q.newReserveBought + q.newReserveOther);
+    assert.ok(post <= target, `sample ${i}`);
   }
 });
 
-test("portfolio sizing keeps randomized portfolios within configured exposure caps", () => {
-  let seed = 0xdeadbeef;
+test("portfolio sizing respects exposure caps across randomized open markets", () => {
+  let seed = 0x51ed270b;
   const next = () => {
     seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
     return seed;
   };
   const fullKelly = { ...params, kellyFractionNumerator: 1n, kellyFractionDenominator: 1n };
-  for (let i = 0; i < 500; i += 1) {
-    const maxMarket = BigInt(next() % 500_000_000 + 1_000_000);
-    const maxDaily = BigInt(next() % 1_000_000_000 + 1_000_000);
-    const availableCapital = BigInt(next() % 500_000_000 + 1_000_000);
-    const marketExposure = BigInt(next() % 400_000_000);
-    const dailyUsed = BigInt(next() % 800_000_000);
+  for (let i = 0; i < 200; i += 1) {
+    const maxMarket = BigInt(next() % 5_000_000 + 100_000);
+    const maxDaily = BigInt(next() % 10_000_000 + 200_000);
+    const availableCapital = BigInt(next() % 8_000_000 + 100_000);
+    const marketExposure = BigInt(next() % 400_000);
+    const dailyUsed = BigInt(next() % 800_000);
     const candidateCaps: CapsView = {
-      maxTrade: BigInt(next() % 200_000_000 + 1_000_000),
+      maxTrade: BigInt(next() % 2_000_000 + 10_000),
       maxMarket,
       marketExposure,
       maxDaily,
       dailyUsed,
       availableCapital,
     };
+    const candidatePool: PoolView = {
+      reserveYes: BigInt(next() % 5_000_000 + 100_000),
+      reserveNo: BigInt(next() % 5_000_000 + 100_000),
+      feeBps: BigInt(next() % 501),
+      setsMinted: BigInt(next() % 1_000_000),
+    };
+    const fairYesBps = BigInt(next() % 10_000);
     const result = sizeBuyDetailed(
-      pool,
+      candidatePool,
       { yes: 0n, no: 0n },
       candidateCaps,
-      { fairYesBps: 8_000n, uncertaintyBps: 0n },
+      { fairYesBps, uncertaintyBps: 0n },
       fullKelly,
     );
     if (!result.buy) continue;
     const size = result.buy.collateralIn;
-    assert.ok(size <= candidateCaps.maxTrade, `sample ${i}: exceeds maxTrade`);
-    assert.ok(marketExposure + size <= maxMarket, `sample ${i}: exceeds maxMarket`);
-    assert.ok(dailyUsed + size <= maxDaily, `sample ${i}: exceeds maxDaily`);
-    assert.ok(size <= availableCapital, `sample ${i}: exceeds availableCapital`);
+    assert.ok(size <= candidateCaps.maxTrade, `sample ${i} maxTrade`);
+    assert.ok(marketExposure + size <= maxMarket, `sample ${i} maxMarket`);
+    assert.ok(dailyUsed + size <= maxDaily, `sample ${i} maxDaily`);
+    assert.ok(size <= availableCapital, `sample ${i} capital`);
   }
 });

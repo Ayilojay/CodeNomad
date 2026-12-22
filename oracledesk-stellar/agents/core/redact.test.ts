@@ -110,36 +110,42 @@ test("redacts sensitive internals from payer-facing payment error payloads", () 
   assert.ok(serialized.includes("Do not resubmit"), "recovery guidance should remain");
 });
 
-// Distributed payment coordination under Redis failure (#373): payer-facing
-// errors for coordination failures must follow the stable taxonomy and redact
-// credentials, payment payloads, and raw upstream responses.
-test("redacts credentials, payment payloads, and raw upstream responses from coordination errors", () => {
+// Public-data boundary inventory (#337): on-chain data, CIDs, x402 responses,
+// and logs are public. Registry metadata must stay free of secrets while
+// preserving the public identifiers needed for trace verification.
+test("registry metadata keeps public identifiers and strips secrets", () => {
   const secretSeed = `S${"F".repeat(55)}`;
-  const coordinationError = {
-    schemaVersion: "x402.payment-error.v1",
-    code: "coordination_unavailable",
-    retryable: false,
-    recovery: "Fail closed: settlement could not be coordinated; do not resubmit blindly.",
-    paymentPayload: {
-      x402Version: 1,
-      scheme: "exact",
-      network: "stellar:testnet",
-      payload: { signature: "signed-payment-payload", authorization: "Bearer payer-token" },
-    },
-    upstream: {
-      status: 503,
-      body: "raw upstream response body with internal details",
-      headers: { authorization: "Bearer upstream-token" },
-    },
-    internal: { signer: secretSeed, lockKey: "x402:lock:payment-123" },
+  const metadata = {
+    traceId: "trace-001",
+    cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+    contentHash: "0xdeadbeef",
+    chainLink: { txHash: "0xfeed", ledger: 12345 },
+    x402: { response: { authorization: "Bearer x402-secret" } },
+    log: { message: `published with ${secretSeed}` },
   };
-  const serialized = JSON.stringify(redact(coordinationError));
-  assert.ok(!serialized.includes("signed-payment-payload"), "payment payload leaked");
-  assert.ok(!serialized.includes("payer-token"), "payer token leaked");
-  assert.ok(!serialized.includes("raw upstream response body"), "raw upstream response leaked");
-  assert.ok(!serialized.includes("upstream-token"), "upstream token leaked");
-  assert.ok(!serialized.includes(secretSeed), "secret seed leaked");
-  assert.ok(serialized.includes("x402.payment-error.v1"), "schema version should remain");
-  assert.ok(serialized.includes("coordination_unavailable"), "error code should remain");
-  assert.ok(serialized.includes("Fail closed"), "recovery guidance should remain");
+  const serialized = JSON.stringify(redact(metadata));
+  assert.ok(!serialized.includes(secretSeed), "secret seed leaked into metadata");
+  assert.ok(!serialized.includes("x402-secret"), "x402 credential leaked into metadata");
+  assert.ok(serialized.includes("trace-001"), "trace id should remain public");
+  assert.ok(serialized.includes("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"), "cid should remain public");
+  assert.ok(serialized.includes("0xdeadbeef"), "content hash should remain public");
+  assert.ok(serialized.includes("0xfeed"), "chain link should remain public");
+});
+
+// Redaction boundary for nested arrays and mixed-case secret field names so
+// contributors adding new fields cannot accidentally bypass the contract.
+test("redacts secret-like fields in arrays and mixed-case keys", () => {
+  const secretSeed = `S${"G".repeat(55)}`;
+  const payload = {
+    entries: [
+      { PrivateKey: secretSeed, label: "a" },
+      { API_KEY: "array-key", label: "b" },
+      { Authorization: "Bearer array-token", label: "c" },
+    ],
+  };
+  const serialized = JSON.stringify(redact(payload));
+  assert.ok(!serialized.includes(secretSeed), "secret seed leaked from array");
+  assert.ok(!serialized.includes("array-key"), "api key leaked from array");
+  assert.ok(!serialized.includes("array-token"), "bearer token leaked from array");
+  assert.ok(serialized.includes("\"a\""), "non-secret label should remain");
 });
