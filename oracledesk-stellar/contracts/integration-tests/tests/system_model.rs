@@ -1090,3 +1090,129 @@ fn oracle_policy_rejects_unlisted_oracle() {
         "oracle outside the allow list must be rejected"
     );
 }
+
+// ----- hybrid fallback transition replay ------------------------------------
+
+/// Deterministic hybrid-mode fixtures. Each fixture pins one fallback
+/// boundary (close-time, oracle freshness/availability, authorization,
+/// duplicate submission, competing transitions) and is replayed through both
+/// the wasm contracts and the Python model.
+fn hybrid_fallback_fixtures() -> Vec<ResolutionFixture> {
+    resolution_fixtures::all()
+        .into_iter()
+        .filter(|f| f.mode == ResolutionMode::Hybrid)
+        .collect()
+}
+
+#[test]
+fn hybrid_fallback_fixtures_are_present() {
+    let fixtures = hybrid_fallback_fixtures();
+    assert!(
+        !fixtures.is_empty(),
+        "no hybrid-mode fixture committed; hybrid fallback transitions must be replayable"
+    );
+    let mut names = std::collections::BTreeSet::new();
+    for fixture in &fixtures {
+        assert!(
+            names.insert(fixture.name.clone()),
+            "duplicate hybrid fixture name {}",
+            fixture.name
+        );
+    }
+}
+
+#[test]
+fn hybrid_fallback_transitions_are_replayable_from_events() {
+    for fixture in hybrid_fallback_fixtures() {
+        // The decoder must reconstruct the committed spec/evidence and the
+        // final outcome purely from the emitted event stream.
+        let decoded = resolution_fixtures::decode(&fixture.events).unwrap_or_else(|e| {
+            panic!(
+                "{}: decoder rejected hybrid fallback events: {e:?}",
+                fixture.name
+            )
+        });
+        assert_eq!(
+            decoded.mode,
+            ResolutionMode::Hybrid,
+            "{}: hybrid fixture must decode as Hybrid",
+            fixture.name
+        );
+        assert_eq!(
+            decoded.spec, fixture.spec,
+            "{}: decoder did not reconstruct the committed resolution spec",
+            fixture.name
+        );
+        assert_eq!(
+            decoded.evidence, fixture.evidence,
+            "{}: decoder did not reconstruct the committed evidence",
+            fixture.name
+        );
+        assert_eq!(
+            decoded.final_state, fixture.final_state,
+            "{}: decoder did not reconstruct the final outcome",
+            fixture.name
+        );
+        // And the contracts + Python model must agree on the same sequence.
+        assert_decoder_matches_contract(&fixture);
+    }
+}
+
+#[test]
+fn hybrid_rejected_transitions_do_not_partially_change_state() {
+    for fixture in hybrid_fallback_fixtures() {
+        // Rejected transitions are recorded in the fixture as steps that the
+        // contracts refuse. Replaying the sequence must leave the snapshot
+        // identical to the snapshot produced by the accepted steps alone.
+        let mut accepted_only = ResolutionFixture {
+            name: format!("{}-accepted", fixture.name),
+            mode: fixture.mode.clone(),
+            steps: fixture
+                .steps
+                .iter()
+                .filter(|s| fixture.accepted_steps.contains(&s.index))
+                .cloned()
+                .collect(),
+            events: fixture
+                .events
+                .iter()
+                .filter(|e| e.accepted)
+                .cloned()
+                .collect(),
+            spec: fixture.spec.clone(),
+            evidence: fixture.evidence.clone(),
+            final_state: fixture.final_state.clone(),
+        };
+        accepted_only.name = format!("{}-accepted", fixture.name);
+
+        let full = execute_fixture(fixture);
+        let accepted = execute_fixture(&accepted_only);
+        assert_eq!(
+            full, accepted,
+            "{}: rejected transition partially mutated contract state",
+            fixture.name
+        );
+
+        // The Python model must agree that the rejected steps are no-ops.
+        let model_full = replay_fixture_through_model(fixture);
+        let model_accepted = replay_fixture_through_model(&accepted_only);
+        assert_eq!(
+            model_full, model_accepted,
+            "{}: python model disagrees that rejected transitions are no-ops",
+            fixture.name
+        );
+    }
+}
+
+#[test]
+fn hybrid_fallback_event_version_is_stable() {
+    for fixture in hybrid_fallback_fixtures() {
+        for event in &fixture.events {
+            assert_eq!(
+                event.schema_version, SCHEMA_VERSION,
+                "{}: hybrid fallback event uses unexpected schema version {}",
+                fixture.name, event.schema_version
+            );
+        }
+    }
+}

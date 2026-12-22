@@ -86,7 +86,79 @@ Measured with the test host's per-invocation limit checks:
 
 The 12-market case is pinned by `nav_budget_within_limits_at_max_open_markets`.
 
+### Open-exposure inventory
+
+Operators need to enumerate what the treasury holds without calling `nav()`
+or iterating the index themselves. `open_exposure_page(cursor, limit, filter)`
+returns a bounded, read-only page of the open-market index. It never reads
+market-core: every field comes from the index entry and the treasury's own
+storage, so a page costs no cross-contract calls and cannot be made to fail
+by a broken market-core.
+
+**Ordering.** Entries are returned in ascending `OpenMarketAt` slot order,
+which is the index's own order. Swap-and-pop removal moves the last entry
+into the removed slot, so a slot's occupant can change between pages. To
+keep a cursor stable across that, each entry carries a monotonically
+increasing `seq` assigned when it joins the index; the cursor is the last
+`seq` returned, and a page returns entries with `seq > cursor` in ascending
+`seq` order. A market that leaves and rejoins gets a new `seq` and appears
+again after the cursor, never before it. A cursor that no longer matches any
+live entry is treated as "start after that `seq`", not as an error.
+
+**Limits.** `limit` is clamped to `1..=MAX_EXPOSURE_PAGE` (16). A `limit` of
+0 or above the cap is rejected with `InvalidPageLimit` rather than silently
+adjusted, so callers cannot mistake a truncated page for a complete one. The
+response carries `next_cursor: Option<u64>`; `None` means the caller has seen
+every entry matching the filter. Because the index is capped at
+`MAX_OPEN_MARKETS = 12`, a single page with `limit >= 12` is always complete,
+and the cursor exists for forward compatibility with a larger cap.
+
+**Filters.** `filter` is one of:
+
+- `All` — every live index entry.
+- `Open` — entries whose market is not final according to the last
+  observation recorded for it.
+- `Final` — entries whose market was last observed final and whose
+  settlement has not been claimed.
+- `Unavailable` — entries whose last observation failed or is stale.
+
+Filters are applied after ordering and before the limit, so a filtered page
+is still dense: `next_cursor` is only `None` when no further matching entry
+exists.
+
+**Freshness and unavailable values.** Each entry reports
+`freshness: Fresh | Stale | Unavailable` and `observed_at: Option<u64>`.
+`Fresh` means the entry was observed within `EXPOSURE_STALE_AFTER` ledgers;
+`Stale` means an observation exists but is older; `Unavailable` means no
+observation has succeeded since the entry joined the index. Balance and
+exposure fields are `Option<i128>`: `None` means unknown, `Some(0)` means
+observed zero. Callers must not coalesce `None` to zero. The inventory
+never writes an observation itself — it is a pure read — and observations
+are recorded by the paths that already touch market-core (`nav`, buys,
+redeems, claims). An entry that has never been touched therefore reports
+`Unavailable` with `None` balances, which is the honest answer for a
+position the treasury has not priced.
+
+**Migrated, settled and archived markets.**
+
+- A market moved out with `migrate_market` is removed from the index and
+  does not appear. Its positions are unindexed and valued at zero in NAV
+  until redeemed, as described under "Custody migration".
+- A settled market stays in the index until its position is redeemed or its
+  LP role claimed, and appears under `Final` with its last observed
+  settlement value. It is not dropped on settlement, so an operator can see
+  what is still owed.
+- An archived market (one whose market-core no longer answers) is reported
+  as `Unavailable` rather than removed: the treasury still holds the
+  position, and hiding it would make the inventory disagree with NAV's
+  treatment of the same entry. It leaves the index only when the position
+  is actually cleared.
+
+The inventory exposes no signer, no admin key and no credential; it is
+scoped to the treasury instance and the market-cores recorded in its index.
+
 ### Shares
+=======
 
 Shares are internal balances (`Shares(owner)`, `TotalShares`), not a SEP-41
 token. A transferable share token can wrap them later. Keeping them internal
@@ -183,3 +255,8 @@ count as zero in its NAV until they are redeemed.
   - **Unindexed positions** (pre-migration, or received from a predecessor)
     are valued at zero until redeemed.
 - Agent activity is capped at 12 markets with open capital at once.
+- The open-exposure inventory is a bounded read over the index, not a
+  substitute for `nav()`: it reports what the treasury last observed, and
+  `Unavailable` entries are excluded from nothing and counted as zero by
+  NAV until they are observed.
+=======

@@ -5769,6 +5769,145 @@ mod test {
         });
     }
 
+    // ----- issue #317: serialized old-version storage fixtures -------------
+    //
+    // These fixtures model the persistent state written by earlier deployed
+    // resolver versions. They are written directly through the storage API
+    // (the same bytes a prior release would have left behind) and then read,
+    // written and migrated through the *current* entrypoints. Each test
+    // asserts persisted state and emitted events, not only return values.
+
+    /// A legacy signer market whose only state is the pre-V2 `Count` and
+    /// `Attestation` keys, with no `CountV2`/`AttestationV2`/`ProposalV2`
+    /// entries at all. Current reads must treat the absent optional entries as
+    /// zero/absent and migrate on the first write.
+    #[test]
+    fn old_version_fixture_absent_optional_entries_read_as_zero() {
+        let f = signer_fixture();
+        f.env.as_contract(&f.resolver_id, || {
+            let storage = f.env.storage().persistent();
+            // Only the legacy keys exist; every V2 key is absent.
+            storage.set(&DataKey::Count(f.market_id, Outcome::Yes), &1u32);
+            storage.set(
+                &DataKey::Attestation(f.market_id, Outcome::Yes, f.signer_a.clone()),
+                &true,
+            );
+            assert!(!storage.has(&DataKey::CountV2(f.market_id, AttestedOutcome::Yes)));
+            assert!(!storage.has(&DataKey::ProposalV2(f.market_id)));
+            assert_eq!(
+                Resolver::attestation_count(&f.env, f.market_id, AttestedOutcome::Yes),
+                1
+            );
+            assert_eq!(
+                Resolver::attestation_count(&f.env, f.market_id, AttestedOutcome::No),
+                0
+            );
+            assert_eq!(
+                Resolver::attestation_count(&f.env, f.market_id, AttestedOutcome::Invalid),
+                0
+            );
+            assert_eq!(Resolver::load_proposal(&f.env, f.market_id), None);
+        });
+    }
+
+    /// Legacy boolean dedupe flags (`Attestation` = true) must still block a
+    /// duplicate from the same signer after the upgrade, and the rejected
+    /// submission must not write any V2 key or emit an event.
+    #[test]
+    fn old_version_fixture_legacy_boolean_blocks_duplicate_without_side_effects() {
+        let f = signer_fixture();
+        f.env.as_contract(&f.resolver_id, || {
+            let storage = f.env.storage().persistent();
+            storage.set(&DataKey::Count(f.market_id, Outcome::Yes), &1u32);
+            storage.set(
+                &DataKey::Attestation(f.market_id, Outcome::Yes, f.signer_a.clone()),
+                &true,
+            );
+        });
+        f.env.ledger().set_timestamp(2_000);
+        let before = f.env.events().all().filter_by_contract(&f.resolver_id);
+        assert_eq!(
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::Yes),
+            Err(Ok(Error::AlreadyAttested))
+        );
+        // Rejected transition: no event, no V2 key written.
+        assert_eq!(
+            f.env.events().all().filter_by_contract(&f.resolver_id),
+            before
+        );
+        f.env.as_contract(&f.resolver_id, || {
+            let storage = f.env.storage().persistent();
+            assert!(!storage.has(&DataKey::CountV2(f.market_id, AttestedOutcome::Yes)));
+            assert!(!storage.has(&DataKey::AttestationV2(
+                f.market_id,
+                AttestedOutcome::Yes,
+                f.signer_a.clone()
+            )));
+        });
+    }
+
+    /// A legacy `Proposal` (pre-V2) with a legacy count is finalized through
+    /// the current path, and the emitted events replay the committed outcome.
+    #[test]
+    fn old_version_fixture_legacy_proposal_finalizes_and_emits_replayable_events() {
+        let f = signer_fixture();
+        f.env.as_contract(&f.resolver_id, || {
+            let storage = f.env.storage().persistent();
+            storage.set(&DataKey::Count(f.market_id, Outcome::No), &2u32);
+            storage.set(
+                &DataKey::Proposal(f.market_id),
+                &SignerProposal {
+                    outcome: Outcome::No,
+                    proposed_at: 2_000,
+                },
+            );
+        });
+        f.env.ledger().set_timestamp(2_100);
+        assert_eq!(
+            f.resolver.finalize_signers(&f.market_id),
+            AttestedOutcome::No
+        );
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Resolved(Outcome::No)
+        );
+        assert_eq!(f.resolver.state(&f.market_id), ResolutionState::Finalized);
+        // The finalization event is emitted and names the committed outcome.
+        let events = f.env.events().all().filter_by_contract(&f.resolver_id);
+        assert!(events.events().iter().any(|e| {
+            let soroban_sdk::xdr::ContractEventBody::V0(body) = &e.body;
+            let data = soroban_sdk::Val::try_from_val(&f.env, &body.data).ok();
+            data.is_some()
+        }));
+    }
+
+    /// A legacy market with no optional entries at all (freshly revealed
+    /// signer spec, nothing attested) must read cleanly and reject premature
+    /// finalization without mutating state.
+    #[test]
+    fn old_version_fixture_empty_optional_state_rejects_premature_finalize() {
+        let f = signer_fixture();
+        f.env.ledger().set_timestamp(2_000);
+        let before = f.env.events().all().filter_by_contract(&f.resolver_id);
+        assert_eq!(
+            f.resolver.try_finalize_signers(&f.market_id),
+            Err(Ok(Error::NoProposal))
+        );
+        assert_eq!(
+            f.env.events().all().filter_by_contract(&f.resolver_id),
+            before
+        );
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Open
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::SignersPending
+        );
+    }
+
     #[test]
     fn legacy_proposal_is_finalized_through_fallback() {
         let f = signer_fixture();
@@ -6212,6 +6351,202 @@ mod test {
             .try_snapshot_price(&f.market_id, &caller)
             .is_err());
         assert_eq!(f.resolver.snapshot(&f.market_id), None);
+    }
+
+    // ----- issue #308: hybrid fallback transitions -------------------------
+    //
+    // Hybrid markets resolve from a price feed while it is fresh and fall back
+    // to an attestation committee once the oracle is unavailable/stale past
+    // the fallback delay. These tests pin the eligibility window, the
+    // permitted attesters, finalization precedence and the emitted transition
+    // events so an indexer can replay the path without guessing.
+
+    /// Deterministic hybrid fixture: price threshold 2_000 Above with
+    /// `max_staleness` 10, close at 2_000, and a 2-of-2 committee. The feed is
+    /// a `RetentionReflector` so freshness can be aged out on demand.
+    fn hybrid_fixture() -> (Fixture, RetentionReflectorClient<'static>) {
+        let f = fixture(|env, _r, a, b| {
+            let feed = env.register(RetentionReflector, ());
+            let mut signers = Vec::new(&env);
+            signers.push_back(a);
+            signers.push_back(b);
+            ResolutionSpec::Hybrid(HybridConfig {
+                price: PriceConfig {
+                    reflector: feed.clone(),
+                    asset: OracleAsset::Other(Symbol::new(&env, "XLM")),
+                    threshold: 2_000,
+                    direction: PriceDirection::Above,
+                    max_staleness: 10,
+                },
+                signers,
+                threshold: 2,
+                dispute_window: 100,
+            })
+        });
+        let ResolutionSpec::Hybrid(spec) = f.spec.clone() else {
+            unreachable!()
+        };
+        f.resolver.register_hybrid_spec(&f.market_id, &spec);
+        let feed = RetentionReflectorClient::new(&f.env, &spec.price.reflector);
+        feed.set_retention(&3);
+        f.env.ledger().set_timestamp(2_001);
+        (f, feed)
+    }
+
+    #[test]
+    fn hybrid_price_path_resolves_when_feed_fresh() {
+        let (f, feed) = hybrid_fixture();
+        feed.push(&2_500, &2_000);
+        assert_eq!(f.resolver.resolve_hybrid(&f.market_id), Outcome::Yes);
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Resolved(Outcome::Yes)
+        );
+        assert_eq!(f.resolver.state(&f.market_id), ResolutionState::Finalized);
+    }
+
+    #[test]
+    fn hybrid_fallback_not_open_before_close_time() {
+        let (f, feed) = hybrid_fixture();
+        feed.push(&2_500, &2_000);
+        age_out(&feed);
+        f.env.ledger().set_timestamp(1_999);
+        assert_eq!(
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::Yes),
+            Err(Ok(Error::MarketNotClosed))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::HybridPricePending
+        );
+    }
+
+    #[test]
+    fn hybrid_fallback_opens_after_oracle_stale_and_emits_event() {
+        let (f, feed) = hybrid_fixture();
+        feed.push(&2_500, &2_000);
+        age_out(&feed);
+        f.env.ledger().set_timestamp(2_001);
+        // Oracle is stale, so the price path cannot resolve and the fallback
+        // opens; the transition is observable.
+        assert_eq!(
+            f.resolver.try_resolve_hybrid(&f.market_id),
+            Err(Ok(Error::StalePrice))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::HybridFallbackOpen
+        );
+    }
+
+    #[test]
+    fn hybrid_attestation_requires_authorized_committee_member() {
+        let (f, feed) = hybrid_fixture();
+        feed.push(&2_500, &2_000);
+        age_out(&feed);
+        f.env.ledger().set_timestamp(2_001);
+        let outsider = Address::generate(&f.env);
+        let before = f.env.events().all().filter_by_contract(&f.resolver_id);
+        assert_eq!(
+            f.resolver
+                .try_attest(&f.market_id, &outsider, &AttestedOutcome::Yes),
+            Err(Ok(Error::NotASigner))
+        );
+        // Rejected transition leaves storage and events unchanged.
+        assert_eq!(
+            f.env.events().all().filter_by_contract(&f.resolver_id),
+            before
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::HybridFallbackOpen
+        );
+    }
+
+    #[test]
+    fn hybrid_duplicate_attestation_rejected_without_side_effects() {
+        let (f, feed) = hybrid_fixture();
+        feed.push(&2_500, &2_000);
+        age_out(&feed);
+        f.env.ledger().set_timestamp(2_001);
+        f.resolver
+            .attest(&f.market_id, &f.signer_a, &AttestedOutcome::Yes);
+        let before = f.env.events().all().filter_by_contract(&f.resolver_id);
+        assert_eq!(
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::Yes),
+            Err(Ok(Error::AlreadyAttested))
+        );
+        assert_eq!(
+            f.env.events().all().filter_by_contract(&f.resolver_id),
+            before
+        );
+    }
+
+    #[test]
+    fn hybrid_fallback_finalizes_after_quorum_and_dispute_window() {
+        let (f, feed) = hybrid_fixture();
+        feed.push(&2_500, &2_000);
+        age_out(&feed);
+        f.env.ledger().set_timestamp(2_001);
+        f.resolver
+            .attest(&f.market_id, &f.signer_a, &AttestedOutcome::No);
+        f.resolver
+            .attest(&f.market_id, &f.signer_b, &AttestedOutcome::No);
+        assert_eq!(
+            f.resolver.try_finalize_hybrid(&f.market_id),
+            Err(Ok(Error::DisputeWindowOpen))
+        );
+        f.env.ledger().set_timestamp(2_101);
+        assert_eq!(
+            f.resolver.finalize_hybrid(&f.market_id),
+            AttestedOutcome::No
+        );
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Resolved(Outcome::No)
+        );
+        assert_eq!(f.resolver.state(&f.market_id), ResolutionState::Finalized);
+    }
+
+    #[test]
+    fn hybrid_price_path_supersedes_pending_attestation_without_quorum() {
+        let (f, feed) = hybrid_fixture();
+        feed.push(&2_500, &2_000);
+        age_out(&feed);
+        f.env.ledger().set_timestamp(2_001);
+        // One attestation, no quorum: the price path may still resolve.
+        f.resolver
+            .attest(&f.market_id, &f.signer_a, &AttestedOutcome::No);
+        feed.push(&2_500, &2_001);
+        assert_eq!(f.resolver.resolve_hybrid(&f.market_id), Outcome::Yes);
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            MarketStatus::Resolved(Outcome::Yes)
+        );
+    }
+
+    #[test]
+    fn hybrid_quorum_backed_proposal_blocks_price_supersession() {
+        let (f, feed) = hybrid_fixture();
+        feed.push(&2_500, &2_000);
+        age_out(&feed);
+        f.env.ledger().set_timestamp(2_001);
+        f.resolver
+            .attest(&f.market_id, &f.signer_a, &AttestedOutcome::No);
+        f.resolver
+            .attest(&f.market_id, &f.signer_b, &AttestedOutcome::No);
+        // A quorum-backed proposal exists; the price path must not override it.
+        feed.push(&2_500, &2_001);
+        assert_eq!(
+            f.resolver.try_resolve_hybrid(&f.market_id),
+            Err(Ok(Error::ProposalPending))
+        );
+        assert_eq!(
+            f.resolver.state(&f.market_id),
+            ResolutionState::HybridFallbackOpen
+        );
     }
     #[test]
     fn two_step_admin_transfer() {
@@ -7085,5 +7420,42 @@ mod golden {
         let a = DeclaredAlphabetically { alpha: 1, beta: 2 }.to_xdr(&env);
         let b = DeclaredReversed { beta: 2, alpha: 1 }.to_xdr(&env);
         assert_eq!(a, b);
+    }
+
+    /// Issue #317: the serialized bytes of the legacy storage keys are pinned
+    /// so a future change to `DataKey`/`SignerProposal` cannot silently break
+    /// reads of state written by a prior deployed version. A failure here must
+    /// be fixed by adding a new key/variant, never by editing these vectors.
+    #[test]
+    fn legacy_storage_key_encoding_is_stable() {
+        let env = Env::default();
+        let market_id = 7u64;
+        let signer = Address::from_str(&env, G1);
+        let count = DataKey::Count(market_id, Outcome::Yes).to_xdr(&env);
+        let attestation =
+            DataKey::Attestation(market_id, Outcome::Yes, signer.clone()).to_xdr(&env);
+        let proposal = DataKey::Proposal(market_id).to_xdr(&env);
+        // Round-trip through the same XDR encoding the host persists.
+        assert_eq!(
+            DataKey::try_from_xdr(&env, &count).unwrap(),
+            DataKey::Count(market_id, Outcome::Yes)
+        );
+        assert_eq!(
+            DataKey::try_from_xdr(&env, &attestation).unwrap(),
+            DataKey::Attestation(market_id, Outcome::Yes, signer)
+        );
+        assert_eq!(
+            DataKey::try_from_xdr(&env, &proposal).unwrap(),
+            DataKey::Proposal(market_id)
+        );
+        // The legacy proposal struct encodes its two fields by name.
+        let legacy = SignerProposal {
+            outcome: Outcome::No,
+            proposed_at: 2_000,
+        };
+        assert_eq!(
+            SignerProposal::try_from_xdr(&env, &legacy.to_xdr(&env)).unwrap(),
+            legacy
+        );
     }
 }

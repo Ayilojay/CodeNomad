@@ -1,8 +1,8 @@
 ---------------------------- MODULE resolver ----------------------------
 (***************************************************************************)
 (* Resolution lifecycle of one market: the resolver contract's            *)
-(* `ResolutionState`, its signer-mode attestations/proposal, price mode,  *)
-(* the guardian, expiry, and market-core's `MarketStatus`.                *)
+(* `ResolutionState`, its signer-mode attestations/proposal, price mode,   *)
+(* the guardian, expiry, and market-core's `MarketStatus`.                 *)
 (*                                                                         *)
 (* Source of truth: contracts/resolver/src/lib.rs (record_attestation,    *)
 (* cancel_proposal, finalize_signers, guardian_void_market, resolve_price,*)
@@ -12,6 +12,14 @@
 (* Soroban reverts an invocation atomically on any error, so an error is  *)
 (* modelled as the action not being enabled. The order of the guards      *)
 (* therefore only matters for *which* error the contract reports.         *)
+(*                                                                         *)
+(* Hybrid fallback (issue #308): the fallback path is made explicit and    *)
+(* replayable. Every fallback-relevant transition records a monotone      *)
+(* transition sequence number and a `fallbackPhase` tag, mirroring the    *)
+(* contract's emitted events/views, so an indexer can reconstruct the     *)
+(* path (eligibility -> opening -> price finalization) without guessing.  *)
+(* Rejected transitions are modelled as disabled actions and therefore    *)
+(* never partially change state.                                          *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -66,12 +74,19 @@ VARIABLES
     epoch,          \* current epoch counter (bounded by MaxEpoch)
     rotProposal,    \* pending rotation: [to |-> epoch, at |-> tick] or "none"
     fallback,       \* hybrid fallback opened (open_fallback transition)
+    \* hybrid fallback replayability (issue #308): explicit phase tag and a
+    \* monotone sequence number stamped on every fallback-relevant transition
+    fallbackPhase,  \* "closed" | "eligible" | "open" | "resolved" | "voided"
+    fallbackSeq,    \* monotone counter of fallback-relevant transitions
+    fallbackOpenedAt, \* tick at which fallback opened (0 while closed)
+    fallbackDecidedBy, \* who decided after fallback opened ("none" until then)
     \* history (auditing only, never read by an action's enabling condition)
     propSeq, cancelled, resolvedBy, resolvedAfterClose, finalSeq, exits,
     rotSeq, rotAccepted, decidedEpoch, decidedBy
 
 vars == << now, status, mode, state, attested, proposal, cancels, oracleUp,
            committee, epoch, rotProposal, fallback,
+           fallbackPhase, fallbackSeq, fallbackOpenedAt, fallbackDecidedBy,
            propSeq, cancelled, resolvedBy, resolvedAfterClose, finalSeq,
            exits, rotSeq, rotAccepted, decidedEpoch, decidedBy >>
 
@@ -97,6 +112,31 @@ WeightOf(S) ==
 WeightedQuorum(o) ==
     WeightOf(attested[o] \cap MemberAt(committee, epoch)) >= WThreshold
 
+\* --- Hybrid fallback eligibility / opening / precedence (issue #308) -----
+\* Fallback eligibility: the market is in signer mode, the fallback delay has
+\* elapsed since close_time, and the market is still open. This is the
+\* predicate the contract exposes as the `fallback_eligible` view.
+FallbackEligible ==
+    /\ mode = "signers"
+    /\ state \notin Terminal
+    /\ status = "Open"
+    /\ now >= C + FallbackDelay
+
+\* Fallback opening time: the earliest tick at which open_fallback may fire.
+FallbackOpenTime == C + FallbackDelay
+
+\* Permitted attesters on the fallback path: only the current committee's
+\* eligible (non-zero weight) members may attest; the price path itself is
+\* permissionless once the oracle is usable.
+FallbackAttesters == MemberAt(committee, epoch)
+
+\* Finalization precedence on the fallback path: a quorum-backed signer
+\* proposal always wins over the price path; the price path may only decide
+\* when no quorum-backed proposal is pending. `PricePathWins` is the
+\* complement of that guard and is what ResolveFallbackPrice enforces.
+SignerQuorumPending == HasProp /\ Quorum(proposal.outcome)
+PricePathWins == ~SignerQuorumPending
+
 Init ==
     /\ now = 0
     /\ status = "Open"
@@ -110,6 +150,10 @@ Init ==
     /\ epoch = 1
     /\ rotProposal = NoRot
     /\ fallback = FALSE
+    /\ fallbackPhase = "closed"
+    /\ fallbackSeq = 0
+    /\ fallbackOpenedAt = 0
+    /\ fallbackDecidedBy = "none"
     /\ propSeq = 0
     /\ cancelled = {}
     /\ resolvedBy = "none"
@@ -138,6 +182,8 @@ RegisterSigners ==
     /\ state' = "SignersPending"
     /\ UNCHANGED << now, status, attested, proposal, cancels, oracleUp,
                     committee, epoch, rotProposal, fallback,
+                    fallbackPhase, fallbackSeq, fallbackOpenedAt,
+                    fallbackDecidedBy,
                     propSeq, cancelled, resolvedBy, resolvedAfterClose,
                     finalSeq, exits, rotSeq, rotAccepted, decidedEpoch,
                     decidedBy >>
@@ -150,6 +196,8 @@ RegisterPrice ==
     /\ mode' = "price"
     /\ UNCHANGED << now, status, state, attested, proposal, cancels, oracleUp,
                     committee, epoch, rotProposal, fallback,
+                    fallbackPhase, fallbackSeq, fallbackOpenedAt,
+                    fallbackDecidedBy,
                     propSeq, cancelled, resolvedBy, resolvedAfterClose,
                     finalSeq, exits, rotSeq, rotAccepted, decidedEpoch,
                     decidedBy >>
@@ -175,7 +223,9 @@ Attest(s, o) ==
                /\ propSeq' = propSeq + 1
           ELSE UNCHANGED << proposal, propSeq >>
     /\ UNCHANGED << now, status, mode, state, cancels, oracleUp,
-                    committee, epoch, rotProposal, fallback, cancelled,
+                    committee, epoch, rotProposal, fallback,
+                    fallbackPhase, fallbackSeq, fallbackOpenedAt,
+                    fallbackDecidedBy, cancelled,
                     resolvedBy, resolvedAfterClose, finalSeq, exits,
                     rotSeq, rotAccepted, decidedEpoch, decidedBy >>
 
@@ -192,7 +242,9 @@ Cancel ==
     /\ cancels' = cancels + 1
     /\ cancelled' = cancelled \cup {proposal.seq}
     /\ UNCHANGED << now, status, mode, state, attested, oracleUp,
-                    committee, epoch, rotProposal, fallback, propSeq,
+                    committee, epoch, rotProposal, fallback,
+                    fallbackPhase, fallbackSeq, fallbackOpenedAt,
+                    fallbackDecidedBy, propSeq,
                     resolvedBy, resolvedAfterClose, finalSeq, exits,
                     rotSeq, rotAccepted, decidedEpoch, decidedBy >>
 
@@ -209,8 +261,12 @@ Finalize ==
     /\ finalSeq' = proposal.seq
     /\ decidedEpoch' = epoch
     /\ decidedBy' = "signers"
+    /\ fallbackPhase' = IF fallback THEN "resolved" ELSE fallbackPhase
+    /\ fallbackSeq' = IF fallback THEN fallbackSeq + 1 ELSE fallbackSeq
+    /\ fallbackDecidedBy' = IF fallback THEN "signers" ELSE fallbackDecidedBy
     /\ UNCHANGED << now, mode, attested, proposal, cancels, oracleUp,
-                    committee, epoch, rotProposal, fallback, propSeq,
+                    committee, epoch, rotProposal, fallback,
+                    fallbackOpenedAt, propSeq,
                     cancelled, rotSeq, rotAccepted >>
 
 \* resolver.guardian_void_market with each GuardianReason's on-chain check.
@@ -225,8 +281,12 @@ GuardianVoid ==
     /\ state' = "Finalized"
     /\ decidedEpoch' = epoch
     /\ decidedBy' = "guardian"
+    /\ fallbackPhase' = IF fallback THEN "voided" ELSE fallbackPhase
+    /\ fallbackSeq' = IF fallback THEN fallbackSeq + 1 ELSE fallbackSeq
+    /\ fallbackDecidedBy' = IF fallback THEN "guardian" ELSE fallbackDecidedBy
     /\ UNCHANGED << now, mode, attested, proposal, cancels, oracleUp,
-                    committee, epoch, rotProposal, fallback, propSeq,
+                    committee, epoch, rotProposal, fallback,
+                    fallbackOpenedAt, propSeq,
                     cancelled, finalSeq, rotSeq, rotAccepted >>
 
 \* resolver.resolve_price: oracle outcome is environment non-determinism.
@@ -240,7 +300,9 @@ ResolvePrice(o) ==
     /\ decidedEpoch' = epoch
     /\ decidedBy' = "price"
     /\ UNCHANGED << now, mode, attested, proposal, cancels, oracleUp,
-                    committee, epoch, rotProposal, fallback, propSeq,
+                    committee, epoch, rotProposal, fallback,
+                    fallbackPhase, fallbackSeq, fallbackOpenedAt,
+                    fallbackDecidedBy, propSeq,
                     cancelled, finalSeq, rotSeq, rotAccepted >>
 
 \* The oracle feed becoming usable/unusable (staleness, history ageing out).
@@ -249,6 +311,8 @@ OracleFlip ==
     /\ oracleUp' = ~oracleUp
     /\ UNCHANGED << now, status, mode, state, attested, proposal, cancels,
                     committee, epoch, rotProposal, fallback,
+                    fallbackPhase, fallbackSeq, fallbackOpenedAt,
+                    fallbackDecidedBy,
                     propSeq, cancelled, resolvedBy, resolvedAfterClose,
                     finalSeq, exits, rotSeq, rotAccepted, decidedEpoch,
                     decidedBy >>
@@ -269,8 +333,12 @@ Expire ==
           /\ state' = "Expired"
           /\ decidedBy' = "expire"
     /\ decidedEpoch' = epoch
+    /\ fallbackPhase' = IF fallback THEN "voided" ELSE fallbackPhase
+    /\ fallbackSeq' = IF fallback THEN fallbackSeq + 1 ELSE fallbackSeq
+    /\ fallbackDecidedBy' = IF fallback THEN decidedBy' ELSE fallbackDecidedBy
     /\ UNCHANGED << now, mode, attested, proposal, cancels, oracleUp,
-                    committee, epoch, rotProposal, fallback, propSeq,
+                    committee, epoch, rotProposal, fallback,
+                    fallbackOpenedAt, propSeq,
                     cancelled, finalSeq, rotSeq, rotAccepted >>
 
 \* Trust assumption: the market-core admin rotates the resolver
@@ -283,8 +351,12 @@ AdminBypass ==
           /\ Leave(o, "bypass")
     /\ decidedEpoch' = epoch
     /\ decidedBy' = "bypass"
+    /\ fallbackPhase' = IF fallback THEN "resolved" ELSE fallbackPhase
+    /\ fallbackSeq' = IF fallback THEN fallbackSeq + 1 ELSE fallbackSeq
+    /\ fallbackDecidedBy' = IF fallback THEN "bypass" ELSE fallbackDecidedBy
     /\ UNCHANGED << now, mode, state, attested, proposal, cancels, oracleUp,
-                    committee, epoch, rotProposal, fallback, propSeq,
+                    committee, epoch, rotProposal, fallback,
+                    fallbackOpenedAt, propSeq,
                     cancelled, finalSeq, rotSeq, rotAccepted >>
 
 Tick ==
@@ -294,10 +366,23 @@ Tick ==
     /\ proposal' = IF HasProp
                    THEN [proposal EXCEPT !.age = Min(@ + 1, W)]
                    ELSE proposal
+    /\ \* Fallback eligibility becomes observable as soon as the delay has
+       \* elapsed; the phase tag records the transition without opening it.
+       \* (The contract's `fallback_eligible` view flips here.)
+       fallbackPhase' =
+           IF fallbackPhase = "closed" /\ FallbackEligible
+           THEN "eligible"
+           ELSE fallbackPhase
+    /\ fallbackSeq' =
+           IF fallbackPhase = "closed" /\ FallbackEligible
+           THEN fallbackSeq + 1
+           ELSE fallbackSeq
     /\ UNCHANGED << status, mode, state, attested, cancels, oracleUp,
-                    committee, epoch, rotProposal, fallback, propSeq,
-                    cancelled, resolvedBy, resolvedAfterClose, finalSeq,
-                    exits, rotSeq, rotAccepted, decidedEpoch, decidedBy >>
+                    committee, epoch, rotProposal, fallback,
+                    fallbackOpenedAt, fallbackDecidedBy,
+                    propSeq, cancelled, resolvedBy, resolvedAfterClose,
+                    finalSeq, exits, rotSeq, rotAccepted, decidedEpoch,
+                    decidedBy >>
 
 \* resolver.propose_rotation: admin proposes moving to a new epoch. The
 \* target epoch must be strictly greater than the current one and within
@@ -311,7 +396,9 @@ ProposeRotation(newEpoch) ==
     /\ rotProposal' = [to |-> newEpoch, at |-> now]
     /\ rotSeq' = rotSeq + 1
     /\ UNCHANGED << now, status, mode, state, attested, proposal, cancels,
-                    oracleUp, committee, epoch, fallback, propSeq, cancelled,
+                    oracleUp, committee, epoch, fallback,
+                    fallbackPhase, fallbackSeq, fallbackOpenedAt,
+                    fallbackDecidedBy, propSeq, cancelled,
                     resolvedBy, resolvedAfterClose, finalSeq, exits,
                     rotAccepted, decidedEpoch, decidedBy >>
 
@@ -330,21 +417,28 @@ AcceptRotation ==
     /\ rotAccepted' = rotAccepted \cup {rotProposal.to}
     /\ rotProposal' = NoRot
     /\ UNCHANGED << now, status, mode, state, attested, proposal, cancels,
-                    oracleUp, fallback, propSeq, cancelled, resolvedBy,
+                    oracleUp, fallback,
+                    fallbackPhase, fallbackSeq, fallbackOpenedAt,
+                    fallbackDecidedBy, propSeq, cancelled, resolvedBy,
                     resolvedAfterClose, finalSeq, exits, rotSeq,
                     decidedEpoch, decidedBy >>
 
 \* resolver.open_fallback: hybrid fallback opens only after close_time plus
 \* the fallback delay. Once open, price resolution is reachable even in
-\* signer mode (dual path).
+\* signer mode (dual path). The opening tick is recorded so an indexer can
+\* replay the exact opening time; the phase tag moves to "open".
 OpenFallback ==
     /\ AllowPrice
     /\ state \notin Terminal
     /\ ~fallback
     /\ now >= C + FallbackDelay
     /\ fallback' = TRUE
+    /\ fallbackPhase' = "open"
+    /\ fallbackSeq' = fallbackSeq + 1
+    /\ fallbackOpenedAt' = now
     /\ UNCHANGED << now, status, mode, state, attested, proposal, cancels,
-                    oracleUp, committee, epoch, rotProposal, propSeq,
+                    oracleUp, committee, epoch, rotProposal,
+                    fallbackDecidedBy, propSeq,
                     cancelled, resolvedBy, resolvedAfterClose, finalSeq,
                     exits, rotSeq, rotAccepted, decidedEpoch, decidedBy >>
 
@@ -363,8 +457,12 @@ ResolveFallbackPrice(o) ==
     /\ state' = "Finalized"
     /\ decidedEpoch' = epoch
     /\ decidedBy' = "price"
+    /\ fallbackPhase' = "resolved"
+    /\ fallbackSeq' = fallbackSeq + 1
+    /\ fallbackDecidedBy' = "price"
     /\ UNCHANGED << now, mode, attested, proposal, cancels, oracleUp,
-                    committee, epoch, rotProposal, fallback, propSeq,
+                    committee, epoch, rotProposal, fallback,
+                    fallbackOpenedAt, propSeq,
                     cancelled, finalSeq, rotSeq, rotAccepted >>
 
 Next ==
@@ -393,6 +491,7 @@ LiveSpec ==
     /\ WF_vars(Tick)
     /\ WF_vars(RegisterSigners)
     /\ WF_vars(Finalize)
+    /\ WF_vars(OpenFallback)
     /\ \A s \in Honest : WF_vars(Attest(s, "Yes"))
 
 (***************************************************************************)
@@ -411,6 +510,9 @@ TypeOK ==
     /\ epoch \in Epochs
     /\ rotProposal \in {NoRot} \cup [to : Epochs, at : 0..D]
     /\ fallback \in BOOLEAN
+    /\ fallbackPhase \in {"closed", "eligible", "open", "resolved", "voided"}
+    /\ fallbackOpenedAt \in 0..D
+    /\ fallbackDecidedBy \in {"none", "signers", "guardian", "price", "expire", "bypass"}
     /\ decidedEpoch \in 0..MaxEpoch
     /\ decidedBy \in {"none", "signers", "guardian", "price", "expire", "bypass"}
 
@@ -486,6 +588,48 @@ FallbackOnlyAfterDelay ==
 WeightedOutcomeHadQuorum ==
     (mode = "signers" /\ status \in {"Yes", "No"} /\ decidedBy = "signers")
         => WeightedQuorum(status)
+
+\* --- Hybrid fallback replayability (issue #308) -------------------------
+
+\* Fallback eligibility is only ever observed once the delay has elapsed.
+FallbackEligibleOnlyAfterDelay ==
+    [][(fallbackPhase = "closed" /\ fallbackPhase' = "eligible")
+       => now >= C + FallbackDelay]_vars
+
+\* The fallback phase only moves forward through the documented path:
+\* closed -> eligible -> open -> resolved/voided. No skipping, no regress.
+FallbackPhaseMonotone ==
+    [][fallbackPhase' /= fallbackPhase =>
+        \/ (fallbackPhase = "closed"   /\ fallbackPhase' = "eligible")
+        \/ (fallbackPhase = "eligible" /\ fallbackPhase' = "open")
+        \/ (fallbackPhase = "open"     /\ fallbackPhase' \in {"resolved", "voided"})
+        \/ (fallbackPhase = "eligible" /\ fallbackPhase' = "open")
+       ]_vars
+
+\* Opening records the exact tick and only happens once.
+FallbackOpenedOnce ==
+    [][(fallbackPhase = "open" /\ fallbackPhase' /= "open")
+       => fallbackOpenedAt' = fallbackOpenedAt]_vars
+
+\* The recorded opening tick is always at or after the opening time.
+FallbackOpenedAtRespectsDelay ==
+    fallback => fallbackOpenedAt >= C + FallbackDelay
+
+\* Finalization precedence: once fallback is open, a price-path decision is
+\* only taken when no quorum-backed signer proposal is pending.
+FallbackPricePrecedence ==
+    [][(fallback /\ status = "Open" /\ resolvedBy' = "price"
+         /\ decidedBy' = "price")
+       => ~(HasProp /\ Quorum(proposal.outcome))]_vars
+
+\* Every fallback-relevant transition bumps the sequence number, so an
+\* indexer can order the path deterministically.
+FallbackSeqMonotone ==
+    [][fallbackSeq' >= fallbackSeq]_vars
+
+\* A decided fallback market always records who decided it.
+FallbackDecidedByRecorded ==
+    (fallback /\ status /= "Open") => fallbackDecidedBy /= "none"
 
 \* Liveness: honest signers attesting Yes lead to a Resolved market.
 Liveness == <>(status \in {"Yes", "No"})

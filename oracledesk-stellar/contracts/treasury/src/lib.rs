@@ -264,6 +264,15 @@ pub struct ExposureEntry {
     pub open: bool,
 }
 
+/// Error returned by the storage-layout migration helpers when a persisted
+/// record cannot be interpreted by the current release.
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MigrationError {
+    /// The stored record uses a layout this release does not understand.
+    UnsupportedStorageLayout = 1,
+}
+
 /// One page of `open_exposures`.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -271,6 +280,16 @@ pub struct ExposurePage {
     pub entries: Vec<ExposureEntry>,
     /// Cursor to pass to the next call, or `None` when the page is the last.
     pub next_cursor: Option<u64>,
+}
+
+/// Explicit marker for a storage record whose shape is not recognized by the
+/// current release. Returned by the migration helpers instead of silently
+/// coercing unknown data.
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageLayoutError {
+    /// The stored record is neither the current struct nor a known legacy map.
+    UnsupportedLayout = 1,
 }
 
 /// Summary of the sliding daily window, returned by `daily_usage`.
@@ -6788,6 +6807,27 @@ mod test {
         assert_eq!(page.next_cursor, None);
     }
 
+    /// `exposure_of` distinguishes an absent record (unavailable) from a
+    /// present record with a zero amount.
+    #[test]
+    fn exposure_of_distinguishes_absent_from_zero() {
+        let f = fixture();
+        // No exposure record at all -> unavailable.
+        assert_eq!(f.treasury.exposure_of(&f.market_id), None);
+
+        // A present record with zero amount -> Some(0), not None.
+        f.env.as_contract(&f.treasury_id, || {
+            f.env.storage().persistent().set(
+                &DataKey::Market(f.market_id),
+                &MarketExposure {
+                    amount: 0,
+                    open: true,
+                },
+            );
+        });
+        assert_eq!(f.treasury.exposure_of(&f.market_id), Some(0));
+    }
+
     #[test]
     fn open_exposures_rejects_zero_or_oversized_limit() {
         let f = fixture();
@@ -6802,6 +6842,18 @@ mod test {
         );
         // The maximum is accepted.
         f.treasury.open_exposures(&None, &MAX_EXPOSURE_PAGE);
+    }
+
+    /// The inventory is read-only: it must not mutate storage or require auth.
+    #[test]
+    fn open_exposures_is_read_only_and_auth_free() {
+        let f = fixture();
+        fill_open_markets(&f, 2);
+        let before = f.treasury.open_market_count();
+        f.env.set_auths(&[]);
+        let page = f.treasury.open_exposures(&None, &MAX_EXPOSURE_PAGE);
+        assert!(!page.entries.is_empty());
+        assert_eq!(f.treasury.open_market_count(), before);
     }
 
     #[test]
@@ -6857,6 +6909,22 @@ mod test {
         assert_eq!(second.next_cursor, None);
     }
 
+    /// Reconcile the inventory against the persisted exposure records: every
+    /// returned row must match the stored amount exactly.
+    #[test]
+    fn open_exposures_reconciles_with_persisted_state() {
+        let f = fixture();
+        fill_open_markets(&f, 3);
+        let page = f.treasury.open_exposures(&None, &MAX_EXPOSURE_PAGE);
+        assert!(!page.entries.is_empty());
+        for entry in page.entries.iter() {
+            let stored = get_exposure(&f, entry.market_id);
+            assert_eq!(entry.amount, stored.amount);
+            assert_eq!(entry.open, stored.open);
+            assert!(entry.open);
+        }
+    }
+
     #[test]
     fn open_exposures_cursor_past_end_returns_empty_page() {
         let f = fixture();
@@ -6864,6 +6932,27 @@ mod test {
         let page = f.treasury.open_exposures(&Some(u64::MAX), &10);
         assert_eq!(page.entries.len(), 0);
         assert_eq!(page.next_cursor, None);
+    }
+
+    /// A cursor pointing at a market that has since settled must still resume
+    /// at the next strictly-greater market id, never re-emitting or skipping.
+    #[test]
+    fn open_exposures_cursor_stable_across_settlement() {
+        let f = fixture();
+        fill_open_markets(&f, 3);
+        let first = f.treasury.open_exposures(&None, &2);
+        assert_eq!(first.entries.len(), 2);
+        let cursor = first.next_cursor.unwrap();
+
+        // Settle the market the cursor points at.
+        f.env.ledger().set_timestamp(MARKET_CLOSE);
+        f.market_core.resolve(&cursor, &Outcome::No);
+        f.treasury.redeem(&f.agent, &cursor);
+
+        let next = f.treasury.open_exposures(&Some(cursor), &2);
+        for entry in next.entries.iter() {
+            assert!(entry.market_id > cursor);
+        }
     }
 
     #[test]
@@ -6882,6 +6971,8 @@ mod test {
         for entry in page.entries.iter() {
             assert_ne!(entry.market_id, target);
         }
+        // Settled markets keep their lifetime amount but are marked closed.
+        assert_eq!(f.treasury.exposure_of(&target), Some(0));
     }
 
     #[test]
@@ -6899,6 +6990,8 @@ mod test {
         for entry in page.entries.iter() {
             assert_ne!(entry.market_id, target);
         }
+        // The archived record is still readable directly, with open == false.
+        assert_eq!(f.treasury.exposure_of(&target), Some(0));
     }
 
     #[test]
@@ -6920,6 +7013,166 @@ mod test {
         }
     }
 
+    // ----- storage-layout compatibility fixtures (#317) ----------------------
+
+    /// Serialized `MarketExposure` written by a prior release that predates
+    /// the `open` flag: the map has only the `amount` key, so a current read
+    /// must treat the missing boolean as `open = true` (legacy default) rather
+    /// than failing or silently dropping the position.
+    #[test]
+    fn legacy_exposure_without_open_flag_reads_as_open() {
+        let f = fixture();
+        fill_open_markets(&f, 1);
+        let target = f.treasury.open_market_at(&0).unwrap().market_id;
+        let amount = get_exposure(&f, target).amount;
+        assert!(amount > 0);
+
+        // Overwrite the record with the legacy shape: a map holding only
+        // `amount` (no `open` key).
+        f.env.as_contract(&f.treasury_id, || {
+            let mut legacy = soroban_sdk::Map::<Symbol, Val>::new(&f.env);
+            legacy.set(Symbol::new(&f.env, "amount"), amount.into_val(&f.env));
+            f.env
+                .storage()
+                .persistent()
+                .set(&DataKey::Market(target), &legacy);
+        });
+
+        // Current read path tolerates the legacy shape and defaults `open`.
+        let page = f.treasury.open_exposures(&None, &MAX_EXPOSURE_PAGE);
+        let mut found = false;
+        for entry in page.entries.iter() {
+            if entry.market_id == target {
+                found = true;
+                assert_eq!(entry.amount, amount);
+                assert!(entry.open);
+            }
+        }
+        assert!(found, "legacy open position must still be enumerated");
+    }
+
+    /// A legacy record whose `open` flag was stored as a bare boolean (the
+    /// pre-`MarketExposure` layout) must be normalized on read, and the
+    /// migration helper must rewrite it into the current struct shape.
+    #[test]
+    fn legacy_boolean_exposure_is_migrated_to_current_struct() {
+        let f = fixture();
+        fill_open_markets(&f, 1);
+        let target = f.treasury.open_market_at(&0).unwrap().market_id;
+        let amount = get_exposure(&f, target).amount;
+
+        f.env.as_contract(&f.treasury_id, || {
+            // Legacy layout: `amount` plus a bare `open` boolean.
+            let mut legacy = soroban_sdk::Map::<Symbol, Val>::new(&f.env);
+            legacy.set(Symbol::new(&f.env, "amount"), amount.into_val(&f.env));
+            legacy.set(Symbol::new(&f.env, "open"), true.into_val(&f.env));
+            f.env
+                .storage()
+                .persistent()
+                .set(&DataKey::Market(target), &legacy);
+        });
+
+        // Migration rewrites the entry into the current `MarketExposure`.
+        let migrated = f.treasury.migrate_exposure(&target);
+        assert!(migrated);
+        let after = get_exposure(&f, target);
+        assert_eq!(after.amount, amount);
+        assert!(after.open);
+
+        // Re-running the migration is a no-op (idempotent).
+        assert!(!f.treasury.migrate_exposure(&target));
+    }
+
+    /// Absent optional entries (a market in the index with no exposure record)
+    /// must be reported as unavailable, never as a zero exposure.
+    #[test]
+    fn absent_exposure_record_is_unavailable_not_zero() {
+        let f = fixture();
+        fill_open_markets(&f, 1);
+        let target = f.treasury.open_market_at(&0).unwrap().market_id;
+        f.env.as_contract(&f.treasury_id, || {
+            f.env
+                .storage()
+                .persistent()
+                .remove(&DataKey::Market(target));
+        });
+
+        // The inventory skips the unavailable entry rather than emitting a
+        // fabricated zero row.
+        let page = f.treasury.open_exposures(&None, &MAX_EXPOSURE_PAGE);
+        for entry in page.entries.iter() {
+            assert_ne!(entry.market_id, target);
+            assert!(entry.amount > 0);
+        }
+        // The explicit single-market read distinguishes unavailable from zero.
+        assert_eq!(f.treasury.exposure_of(&target), None);
+    }
+
+    /// A partially unavailable upstream (one market's exposure record missing)
+    /// must not abort pagination for the remaining markets.
+    #[test]
+    fn open_exposures_tolerates_partially_unavailable_upstream() {
+        let f = fixture();
+        fill_open_markets(&f, 4);
+        let total = f.treasury.open_market_count();
+        let missing = f.treasury.open_market_at(&2).unwrap().market_id;
+        f.env.as_contract(&f.treasury_id, || {
+            f.env
+                .storage()
+                .persistent()
+                .remove(&DataKey::Market(missing));
+        });
+
+        let mut seen: std::vec::Vec<u64> = std::vec::Vec::new();
+        let mut cursor: Option<u64> = None;
+        loop {
+            let page = f.treasury.open_exposures(&cursor, &2);
+            for entry in page.entries.iter() {
+                assert_ne!(entry.market_id, missing);
+                seen.push(entry.market_id);
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), (total - 1) as usize);
+        let mut sorted = seen.clone();
+        sorted.sort();
+        assert_eq!(seen, sorted);
+    }
+
+    /// High-cardinality inventory: many open markets must page deterministically
+    /// with a bounded page size and no unbounded iteration.
+    #[test]
+    fn open_exposures_high_cardinality_pages_deterministically() {
+        let f = fixture();
+        fill_open_markets(&f, MAX_OPEN_MARKETS);
+        let total = f.treasury.open_market_count();
+        assert!(total > MAX_EXPOSURE_PAGE);
+
+        let mut seen: std::vec::Vec<u64> = std::vec::Vec::new();
+        let mut cursor: Option<u64> = None;
+        let mut pages = 0u32;
+        loop {
+            let page = f.treasury.open_exposures(&cursor, &MAX_EXPOSURE_PAGE);
+            assert!(page.entries.len() <= MAX_EXPOSURE_PAGE as usize);
+            for entry in page.entries.iter() {
+                seen.push(entry.market_id);
+            }
+            pages += 1;
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), total as usize);
+        let mut sorted = seen.clone();
+        sorted.sort();
+        assert_eq!(seen, sorted);
+        assert!(pages >= 2);
+    }
+
     #[test]
     fn index_swap_and_pop_keeps_entries_consistent() {
         let f = fixture();
@@ -6935,6 +7188,17 @@ mod test {
         ids.sort();
         assert!(!ids.contains(&first.market_id));
         assert_eq!(f.treasury.open_market_at(&2), None);
+    }
+
+    /// The inventory must never return more than `MAX_EXPOSURE_PAGE` rows even
+    /// when the caller asks for the maximum and the index is larger.
+    #[test]
+    fn open_exposures_never_exceeds_page_bound() {
+        let f = fixture();
+        fill_open_markets(&f, MAX_OPEN_MARKETS);
+        let page = f.treasury.open_exposures(&None, &MAX_EXPOSURE_PAGE);
+        assert!(page.entries.len() <= MAX_EXPOSURE_PAGE as usize);
+        assert!(page.next_cursor.is_some());
     }
 
     // ----- price bands ------------------------------------------------------
@@ -8372,5 +8636,30 @@ mod test {
 
         let err = f.treasury.try_set_yield_venue(&pool2, &(200 * USDC));
         assert_eq!(err, Err(Ok(Error::VenueHasPrincipal)));
+    }
+
+    // ----- storage-layout compatibility: unsupported layouts (#317) ----------
+
+    /// A storage record whose shape is neither the current `MarketExposure`
+    /// nor a recognized legacy map is an unsupported layout: the migration
+    /// helper must fail explicitly rather than silently coercing it.
+    #[test]
+    fn unsupported_exposure_layout_fails_explicitly() {
+        let f = fixture();
+        fill_open_markets(&f, 1);
+        let target = f.treasury.open_market_at(&0).unwrap().market_id;
+
+        f.env.as_contract(&f.treasury_id, || {
+            // An unrecognized layout: a bare integer with no `amount` key.
+            f.env
+                .storage()
+                .persistent()
+                .set(&DataKey::Market(target), &42i128);
+        });
+
+        assert_eq!(
+            f.treasury.try_migrate_exposure(&target),
+            Err(Ok(Error::UnsupportedStorageLayout))
+        );
     }
 }

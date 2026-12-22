@@ -293,6 +293,91 @@ High-frequency Reflector oracle feeds can experience unexpected upstream outages
 - After `close_time + fallback_delay`, anyone can call `open_fallback(market_id)` to transition `ResolutionState::HybridPricePending` to `ResolutionState::HybridFallbackOpen`, enabling signers to attest.
 - Dual-path safety: if a usable price report arrives while an attested proposal is still pending in its dispute window, `resolve_price` immediately supersedes the proposal and finalizes the market directly from the oracle feed.
 
+### Transition semantics (issue #308)
+
+The hybrid mode has exactly two states after reveal — `HybridPricePending` and
+`HybridFallbackOpen` — and every transition between them, and out of them, is
+deterministic and observable. The rules below are normative for off-chain
+clients; the contract enforces them and emits an event for each accepted
+transition.
+
+**Fallback eligibility and opening time.**
+
+- A hybrid market is revealed into `HybridPricePending`. While in that state
+  only `resolve_price` may settle it; `attest` / `submit_signatures` are
+  refused (`FallbackNotOpen`).
+- `open_fallback(market_id)` is permissionless and becomes callable at
+  `close_time + fallback_delay` (inclusive). Before that timestamp it is
+  refused with `FallbackNotOpen` and changes nothing. `fallback_open_time(market_id)`
+  exposes `close_time + fallback_delay` so clients need not recompute it.
+- `open_fallback` is idempotent only in the sense that a second call on an
+  already-open market is refused (`FallbackAlreadyOpen`); it never re-emits the
+  opening event or resets any timestamp.
+- Opening the fallback does **not** disable the price path: `resolve_price`
+  remains callable in `HybridFallbackOpen` and still wins (see precedence).
+
+**Permitted attesters.**
+
+- Only addresses in `HybridConfig.fallback_signers` may attest, and only while
+  the market is in `HybridFallbackOpen`. Non-members are skipped by
+  `submit_signatures` (as in the weighted-key path) and rejected by `attest`
+  (`UnauthorizedSigner`).
+- A signer counts once per `(market, round, outcome)`; a duplicate submission
+  from an already-counted signer is a no-op that emits no new event and does
+  not move `proposed_at`. A signer that has already voted for the opposite
+  outcome is refused (`SigSeen`).
+- The proposal (and its `dispute_window`) is written only when the accumulated
+  weight first reaches `fallback_threshold`; later signatures never move
+  `proposed_at`.
+
+**Finalization precedence.**
+
+1. `resolve_price` — if the committed feed yields a usable report at any point
+   while the market is `HybridPricePending` or `HybridFallbackOpen`, it
+   finalizes the market from the oracle and supersedes any pending fallback
+   proposal (the proposal is discarded, not finalized).
+2. `finalize_signers` — once a fallback proposal exists and its
+   `dispute_window` has elapsed without a successful `resolve_price`, anyone
+   may finalize it. Before the window closes it is refused
+   (`DisputeWindowOpen`).
+3. `expire_market` — after `close_time + RESOLUTION_GRACE_SECS`, if neither
+   path can settle the market, it is voided as described in "Liveness
+   fallback". A hybrid market with an open fallback and no proposal is
+   therefore voidable at the deadline; one with a pending proposal is refused
+   with `ResolutionAvailable` until the proposal is finalized or superseded.
+
+**Rejected transitions are atomic.** Every refusal above returns the listed
+error before any state write: `ResolutionState`, the proposal record, the
+signer tally and the evidence trail are unchanged, and no event is emitted.
+Indexers can therefore treat the presence of an event as proof the transition
+committed.
+
+**Events and views for replay.** Each accepted transition emits one event
+carrying the market id, the resulting state and the ledger timestamp, so an
+indexer can reconstruct the path without guessing:
+
+- `HybridFallbackOpened { market_id, opened_at }` — emitted by `open_fallback`.
+- `HybridFallbackProposed { market_id, outcome, proposed_at, round }` — emitted
+  when the threshold is first reached.
+- `HybridFallbackSuperseded { market_id, by: Price }` — emitted when
+  `resolve_price` discards a pending proposal.
+- `HybridFallbackFinalized { market_id, outcome }` — emitted by
+  `finalize_signers`.
+
+The read-only views `resolution_state(market_id)`, `fallback_open_time(market_id)`
+and the existing `proposal(market_id)` / `state()` accessors mirror the same
+facts for clients that poll rather than subscribe.
+
+**Event-version implications.** These events are additive: they introduce no
+new `ResolutionState` variant and do not change the XDR of `HybridConfig`,
+`ResolutionSpec` or any previously committed `resolution_hash`. Indexers that
+predate them keep working — they simply observe the state change through
+`resolution_state` — but to replay the hybrid path they must handle the four
+event names above and treat an unknown event name as ignorable rather than an
+error. The event payloads are versioned by their field set: fields may be
+appended in future versions, never removed or reordered, so a decoder that
+reads a prefix of the fields stays forward-compatible.
+
 ## Reasoning evidence commitments
 
 To guarantee verifiable accountability for off-chain agent attestations, the resolver links attestation votes to cryptographic evidence traces published in `reasoning-registry`:
