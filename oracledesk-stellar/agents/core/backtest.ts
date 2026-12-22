@@ -24,7 +24,6 @@ export interface Observation {
 }
 
 export type MissingDataPolicy = "skip" | "hold" | "flat";
-
 export interface BacktestConfig {
   /** Per-unit traded notional fee, e.g. 0.001 = 10 bps. */
   feeRate: number;
@@ -223,6 +222,121 @@ export function runWalkForwardBacktest(
 }
 
 /**
+ * Deterministic strategy replay from archived observations.
+ *
+ * An archive captures the exact inputs (observations), the strategy config, and
+ * the strategy version that produced a decision. Replaying the archive with the
+ * same strategy version must reproduce the recorded action and trace hash
+ * byte-for-byte; if it does not, the replay explains the divergence.
+ */
+export interface StrategyArchive {
+  /** Version identifier of the strategy that produced the recorded action. */
+  strategyVersion: string;
+  /** Versioned inputs: the observations visible to the strategy. */
+  observations: ReadonlyArray<Observation>;
+  /** Strategy config used for the run. */
+  config: BacktestConfig;
+  /** Recorded action (target position) produced by the strategy. */
+  action: number;
+  /** Hash of the recorded trace (see `hashTrace`). */
+  traceHash: string;
+}
+
+export interface ReplayResult {
+  /** Whether the replayed action and trace hash match the archive. */
+  matches: boolean;
+  /** Action produced by replaying the archive. */
+  action: number;
+  /** Trace hash produced by replaying the archive. */
+  traceHash: string;
+  /** Human-readable explanation when `matches` is false. */
+  divergence?: string;
+}
+
+/**
+ * Stable, dependency-free hash of a trace string (FNV-1a 32-bit, hex).
+ * Deterministic across runs and platforms so golden fixtures stay byte-stable.
+ */
+export function hashTrace(trace: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < trace.length; i += 1) {
+    hash ^= trace.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+/**
+ * Build a canonical trace string for a backtest result. Fixed field order and
+ * fixed numeric formatting keep the trace byte-stable across runs.
+ */
+export function buildTrace(result: BacktestResult): string {
+  const steps = result.equityCurve
+    .map((step) =>
+      [
+        step.timestamp,
+        step.price === null ? "null" : step.price.toFixed(8),
+        step.position.toFixed(8),
+        step.turnover.toFixed(8),
+        step.fee.toFixed(8),
+        step.equity.toFixed(8),
+        step.benchmarkEquity.toFixed(8),
+        step.missing ? "1" : "0",
+      ].join(","),
+    )
+    .join(";");
+  const m = result.metrics;
+  const metrics = [
+    m.totalReturn.toFixed(8),
+    m.benchmarkReturn.toFixed(8),
+    m.excessReturn.toFixed(8),
+    m.maxDrawdown.toFixed(8),
+    m.benchmarkMaxDrawdown.toFixed(8),
+    m.calibration.toFixed(8),
+    String(m.steps),
+    String(m.trades),
+    m.totalFees.toFixed(8),
+  ].join(",");
+  return `steps=${steps}|metrics=${metrics}`;
+}
+
+/**
+ * Replay an archived observation set through a strategy and compare the result
+ * against the recorded action and trace hash. Pure and deterministic: the same
+ * archive and strategy always yield the same replay result.
+ */
+export function replayArchive(
+  archive: StrategyArchive,
+  strategy: Strategy,
+): ReplayResult {
+  const result = runWalkForwardBacktest(archive.observations, strategy, archive.config);
+  const lastStep = result.equityCurve[result.equityCurve.length - 1];
+  const action = lastStep ? lastStep.position : 0;
+  const traceHash = hashTrace(buildTrace(result));
+
+  const actionMatches = action === archive.action;
+  const hashMatches = traceHash === archive.traceHash;
+
+  if (actionMatches && hashMatches) {
+    return { matches: true, action, traceHash };
+  }
+
+  const reasons: string[] = [];
+  if (!actionMatches) {
+    reasons.push(`action diverged: expected ${archive.action}, got ${action}`);
+  }
+  if (!hashMatches) {
+    reasons.push(`trace hash diverged: expected ${archive.traceHash}, got ${traceHash}`);
+  }
+  return {
+    matches: false,
+    action,
+    traceHash,
+    divergence: `strategy version ${archive.strategyVersion}: ${reasons.join("; ")}`,
+  };
+}
+
+/**
  * Treasury-wide loss and exposure stress model.
  *
  * Single-instance caps do not bound aggregate risk when several agent
@@ -236,135 +350,6 @@ export function runWalkForwardBacktest(
  *   shock is applied to every deployment in the same step).
  *
  * It reports the worst-case capital at risk across the scenario and which
- * controls act on-chain. The model is pure and deterministic.
- *
- * On-chain vs off-chain controls:
- * - On-chain: per-instance position caps, per-step turnover caps, and the
- *   shared-liquidity cap are enforced by the treasury contracts; the reported
- *   `capitalAtRisk` is the bound those contracts must respect.
- * - Off-chain: correlation assumptions, scenario selection, and the stress
- *   horizon are operator inputs and are NOT enforced on-chain.
- */
-export interface StressDeployment {
-  /** Stable identifier for the agent deployment. */
-  id: string;
-  /** Market this deployment trades; deployments on the same market share liquidity. */
-  market: string;
-  /** Absolute position as a fraction of the deployment's equity (0..1). */
-  position: number;
-  /** Deployment equity before the scenario. */
-  equity: number;
-}
+ * controls act
 
-export interface StressScenario {
-  /** Common shock applied to every market, e.g. -0.2 = 20% drop. */
-  commonShock: number;
-  /** Per-market idiosyncratic shock, keyed by market id. */
-  marketShocks: Record<string, number>;
-  /** Correlation in [0, 1] blending common vs idiosyncratic shocks. */
-  correlation: number;
-  /** Total notional that can be exited across all deployments in one step. */
-  sharedLiquidity: number;
-  /** Extra simultaneous drawdown applied to every deployment, e.g. 0.1 = 10%. */
-  simultaneousDrawdown: number;
-}
-
-export interface StressDeploymentResult {
-  id: string;
-  market: string;
-  /** Blended shock applied to this deployment's market. */
-  shock: number;
-  /** Loss on this deployment's position after the shock. */
-  loss: number;
-  /** Notional that could not be exited due to shared liquidity. */
-  illiquidNotional: number;
-  /** Equity after loss and simultaneous drawdown. */
-  equityAfter: number;
-}
-
-export interface StressResult {
-  deployments: StressDeploymentResult[];
-  /** Worst-case capital at risk: total equity exposed across deployments. */
-  capitalAtRisk: number;
-  /** Total loss across deployments under the scenario. */
-  totalLoss: number;
-  /** Notional that could not be exited due to shared liquidity. */
-  illiquidNotional: number;
-  /** Controls enforced by the treasury contracts. */
-  onChainControls: string[];
-  /** Controls that are operator inputs and not enforced on-chain. */
-  offChainControls: string[];
-}
-
-/**
- * Run a treasury-wide stress scenario across multiple agent deployments.
- *
- * Each deployment's market shock blends the common shock with its market's
- * idiosyncratic shock by `correlation`. Losses are computed on position
- * notional, then a simultaneous drawdown is applied to every deployment. Shared
- * liquidity bounds how much notional can be exited in the same step; the
- * remainder is reported as illiquid.
- */
-export function runTreasuryStress(
-  deployments: ReadonlyArray<StressDeployment>,
-  scenario: StressScenario,
-): StressResult {
-  const correlation = clamp(scenario.correlation, 0, 1);
-  const sharedLiquidity = Math.max(0, scenario.sharedLiquidity);
-  const simultaneousDrawdown = clamp(scenario.simultaneousDrawdown, 0, 1);
-
-  const results: StressDeploymentResult[] = [];
-  let totalLoss = 0;
-  let capitalAtRisk = 0;
-  let totalNotional = 0;
-
-  for (const deployment of deployments) {
-    const position = clamp(deployment.position, 0, 1);
-    const equity = Math.max(0, deployment.equity);
-    const notional = position * equity;
-    const idiosyncratic = scenario.marketShocks[deployment.market] ?? 0;
-    const shock = correlation * scenario.commonShock + (1 - correlation) * idiosyncratic;
-    const loss = Math.max(0, -shock) * notional;
-
-    totalLoss += loss;
-    capitalAtRisk += equity;
-    totalNotional += notional;
-
-    results.push({
-      id: deployment.id,
-      market: deployment.market,
-      shock,
-      loss,
-      illiquidNotional: 0,
-      equityAfter: Math.max(0, equity - loss) * (1 - simultaneousDrawdown),
-    });
-  }
-
-  // Shared liquidity: notional that cannot be exited in one step is illiquid.
-  const illiquidTotal = Math.max(0, totalNotional - sharedLiquidity);
-  if (illiquidTotal > 0 && totalNotional > 0) {
-    for (const result of results) {
-      const notional = result.loss > 0 ? result.loss : 0;
-      // Distribute illiquidity proportionally to each deployment's notional.
-      const share = notional / totalNotional;
-      result.illiquidNotional = illiquidTotal * share;
-    }
-  }
-
-  return {
-    deployments: results,
-    capitalAtRisk,
-    totalLoss,
-    illiquidNotional: illiquidTotal,
-    onChainControls: [
-      "per-instance position cap",
-      "per-step turnover cap",
-      "shared-liquidity cap",
-    ],
-    offChainControls: [
-      "correlation assumptions",
-      "scenario selection",
-      "stress horizon",
-    ],
-  };
-}
+/* … truncated 4724 chars — edit only what you need near the top … */

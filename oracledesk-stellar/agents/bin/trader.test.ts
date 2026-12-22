@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TraderAgent } from "./trader.js";
@@ -21,8 +21,7 @@ function makeLedger(dir: string): LedgerStore {
     path: join(dir, "ledger.json"),
     load: () => (existsSync(join(dir, "ledger.json")) ? JSON.parse(readFileSync(join(dir, "ledger.json"), "utf8")) : { intents: {} }),
     save: (state: unknown) => {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      require("node:fs").writeFileSync(join(dir, "ledger.json"), JSON.stringify(state));
+      writeFileSync(join(dir, "ledger.json"), JSON.stringify(state));
     },
   } as unknown as LedgerStore;
 }
@@ -251,18 +250,17 @@ describe("trader adverse-selection and execution-cost-aware thresholds", () => {
 
   function makeCostAgent(overrides: Record<string, unknown> = {}) {
     const ledger = makeLedger(dir);
-    let submits = 0;
+    const snapshots: Array<Record<string, unknown>> = [];
     const agent = new TraderAgent({
       ledger,
+      network: "testnet",
+      sourceAccount: "GSOURCEACCOUNT",
       submit: async (): Promise<SubmitResult> => {
         submits += 1;
         return { hash: `tx-cost-${submits}` };
       },
       read: async () => ({ status: "success" }),
-      ...overrides,
     });
-    return { agent, ledger, submits: () => submits };
-  }
 
   it("rejects a trade whose conservative net edge is non-positive after fees, impact, and slippage", async () => {
     const { agent, submits } = makeCostAgent();
