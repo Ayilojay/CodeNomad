@@ -153,6 +153,84 @@ export interface TraceContentResult {
 }
 
 /**
+ * Default TTL for cached verified trace bytes. Entries are additionally
+ * invalidated whenever the committed hash or registry state changes, so the
+ * TTL only bounds how long a verified entry may be reused without re-checking.
+ */
+export const VERIFIED_TRACE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * Cache key isolating verified trace bytes by network, registry, trace ID and
+ * committed hash. Any change to one of these dimensions yields a distinct key,
+ * so a stale entry can never be served for a different commitment.
+ */
+export interface VerifiedTraceCacheKey {
+  network: string;
+  registry: string;
+  traceId: string;
+  committedHash: string;
+}
+
+export function verifiedTraceCacheKey(k: VerifiedTraceCacheKey): string {
+  return [k.network, k.registry, k.traceId, k.committedHash.toLowerCase()].join("|");
+}
+
+interface VerifiedTraceCacheEntry {
+  bytes: Uint8Array;
+  committedHash: string;
+  registryState: string;
+  expiresAt: number;
+}
+
+/**
+ * In-memory cache of verified trace bytes. Only bytes that already passed
+ * hash verification are ever stored; entries expire after `ttlMs` and are
+ * invalidated on committed-hash mismatch or changed registry state.
+ */
+export class VerifiedTraceCache {
+  private readonly entries = new Map<string, VerifiedTraceCacheEntry>();
+  private readonly ttlMs: number;
+  private readonly now: () => number;
+
+  constructor(o: { ttlMs?: number; now?: () => number } = {}) {
+    this.ttlMs = o.ttlMs ?? VERIFIED_TRACE_CACHE_TTL_MS;
+    this.now = o.now ?? (() => Date.now());
+  }
+
+  get(key: VerifiedTraceCacheKey, registryState: string): Uint8Array | undefined {
+    const id = verifiedTraceCacheKey(key);
+    const entry = this.entries.get(id);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= this.now()) {
+      this.entries.delete(id);
+      return undefined;
+    }
+    if (entry.committedHash !== key.committedHash.toLowerCase() || entry.registryState !== registryState) {
+      this.entries.delete(id);
+      return undefined;
+    }
+    return entry.bytes;
+  }
+
+  set(key: VerifiedTraceCacheKey, registryState: string, bytes: Uint8Array): void {
+    this.entries.set(verifiedTraceCacheKey(key), {
+      bytes,
+      committedHash: key.committedHash.toLowerCase(),
+      registryState,
+      expiresAt: this.now() + this.ttlMs,
+    });
+  }
+
+  invalidate(key: VerifiedTraceCacheKey): void {
+    this.entries.delete(verifiedTraceCacheKey(key));
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
+/**
  * Resolves trace content for an indexed event by fetching through the
  * independent verifier and checking the served bytes against the expected
  * `trace_hash`. Never trusts indexed data: a mismatch is reported as
@@ -279,6 +357,8 @@ export class TraceAvailabilityChecker {
   private async probe(gateway: string, cid: string, expectedHash: string): Promise<GatewayProbeResult> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const res = await this.fetchImpl(gatewayUrl(gateway, cid), { signal: controller.signal });
       if (!res.ok) {
@@ -304,6 +384,7 @@ export class TraceAvailabilityChecker {
       return { gateway, status: "missing", reason: errorText(err) };
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
   }
   return problems;
