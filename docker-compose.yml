@@ -25,14 +25,13 @@ services:
       X402_LOCK_TTL_MS: "30000"
       X402_LOCK_WAIT_MS: "1000"
       X402_RESULT_TTL_MS: "600000"
-      # API versioning and deprecation policy: the current API version is
-      # advertised via the X-API-Version response header and negotiated through
-      # the Accept-Version request header. Older clients are served during the
-      # staged transition window and receive Deprecation/Sunset headers.
-      X402_API_VERSION: "1"
-      X402_API_SUPPORTED_VERSIONS: "1"
-      X402_API_DEPRECATED_VERSIONS: ""
-      X402_API_DEPRECATION_SUNSET: ""
+      # Settlement reconciliation: persist settlement intent before delivery,
+      # reconcile indeterminate settlements by stable facilitator reference
+      # across timeouts/restarts, and never report unresolved work as success.
+      X402_SETTLEMENT_RECONCILE_ENABLED: "true"
+      X402_SETTLEMENT_RECONCILE_INTERVAL_MS: "5000"
+      X402_SETTLEMENT_INTENT_TTL_MS: "86400000"
+      X402_SETTLEMENT_MAX_ATTEMPTS: "5"
       # Rate limiting: per-client and global limits (requests per window).
       # Client identity is derived from the immediate peer address unless that
       # peer is listed in X402_TRUSTED_PROXIES, in which case the right-most
@@ -79,14 +78,13 @@ services:
       X402_LOCK_TTL_MS: "30000"
       X402_LOCK_WAIT_MS: "1000"
       X402_RESULT_TTL_MS: "600000"
-      # API versioning and deprecation policy: the current API version is
-      # advertised via the X-API-Version response header and negotiated through
-      # the Accept-Version request header. Older clients are served during the
-      # staged transition window and receive Deprecation/Sunset headers.
-      X402_API_VERSION: "1"
-      X402_API_SUPPORTED_VERSIONS: "1"
-      X402_API_DEPRECATED_VERSIONS: ""
-      X402_API_DEPRECATION_SUNSET: ""
+      # Settlement reconciliation: persist settlement intent before delivery,
+      # reconcile indeterminate settlements by stable facilitator reference
+      # across timeouts/restarts, and never report unresolved work as success.
+      X402_SETTLEMENT_RECONCILE_ENABLED: "true"
+      X402_SETTLEMENT_RECONCILE_INTERVAL_MS: "5000"
+      X402_SETTLEMENT_INTENT_TTL_MS: "86400000"
+      X402_SETTLEMENT_MAX_ATTEMPTS: "5"
       # Rate limiting: per-client and global limits (requests per window).
       # Client identity is derived from the immediate peer address unless that
       # peer is listed in X402_TRUSTED_PROXIES, in which case the right-most
