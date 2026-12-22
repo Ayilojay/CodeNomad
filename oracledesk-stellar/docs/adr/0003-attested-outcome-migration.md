@@ -110,6 +110,86 @@ These paths are tested by writing legacy keys directly with
 `legacy_keys_not_double_counted_after_migration` and
 `legacy_proposal_is_finalized_through_fallback`.
 
+### Legacy storage-layout compatibility fixtures
+
+The legacy fallback reads are pinned by deterministic fixtures in
+`contracts/resolver/src/test.rs` (the `legacy_*` tests). Each fixture writes
+the exact XDR of a prior deployed version directly into persistent storage
+with `env.as_contract`, then drives the current entrypoints and asserts both
+the returned values and the persisted entries afterwards:
+
+- **Legacy counters and dedupe flags.** `Count(id, Outcome::Yes|No)` and
+  `Attestation(id, Outcome::Yes|No, signer)` are seeded for a subset of
+  signers. Reads report the legacy count, a legacy signer is rejected as a
+  duplicate, and the first new attestation folds the legacy count into
+  `CountV2` and deletes the legacy `Count` in the same invocation. The legacy
+  `Attestation` flags are left in place (they are dedupe markers only) and are
+  never copied into `AttestationV2`.
+- **Absent optional entries.** A market with no `Proposal`/`ProposalV2`,
+  no `Count`/`CountV2` and no `Attestation`/`AttestationV2` entries at all
+  reads as zero votes, no proposal and no prior attestation. Absent entries
+  are never treated as an error and never written by a read; only the write
+  path creates `CountV2`/`AttestationV2`/`ProposalV2`. A legacy `Proposal`
+  with no matching `Count` entries is likewise valid and finalizes through
+  the fallback.
+- **Legacy booleans.** Older layouts stored per-signer and per-outcome flags
+  as bare `bool` values (`true` = present). Those decode unchanged: `true`
+  behaves exactly like a present `Attestation` entry (dedupe and quorum
+  counting), and `false` behaves like an absent entry. A `false` flag is
+  never migrated into `AttestationV2` and never counts toward quorum.
+- **Legacy proposals.** `Proposal(id)` → `SignerProposal { outcome: Outcome,
+  .. }` is converted on read to `SignerProposalV2` with
+  `outcome: AttestedOutcome::Yes|No`. Writing or removing a proposal
+  (`propose`, `cancel_proposal`, a hybrid `resolve_price` superseding the
+  fallback) deletes both `ProposalV2` and the legacy `Proposal`, so a stale
+  legacy proposal can never resurface after a cancel.
+
+### Unsupported layouts
+
+The following layouts are explicitly **not** supported and are rejected or
+ignored rather than silently reinterpreted:
+
+- Legacy `Count`/`Attestation` entries for `Invalid`. No prior version could
+  write them, so `Invalid` counts and dedupe flags come only from
+  `CountV2`/`AttestationV2`. A hand-written legacy `Invalid` key is ignored.
+- Legacy `Proposal` entries whose `outcome` is anything other than `Yes` or
+  `No`. They fail to decode as `SignerProposal` and are treated as absent;
+  they are never coerced to `Invalid`.
+- `AttestationV2`/`CountV2`/`ProposalV2` entries written with a different
+  payload shape (for example a future `AttestedOutcome` variant). Decoding
+  fails and the entry is not read as a legacy entry either.
+- Mixed layouts where a legacy `Count(id, o)` and a `CountV2(id, o)` both
+  exist for the same outcome. The sum is used on read (legacy is folded in
+  once), and the next attestation rewrites `CountV2` and deletes the legacy
+  key; no attempt is made to reconcile a legacy count that is larger than the
+  number of legacy `Attestation` flags.
+- Storage written by a resolver that predates `AttestationV2` but already
+  emitted `ResolutionProposedV2`/`ResolutionFinalizedV2`. Event history is
+  not migrated; indexers must replay from the deployment block.
+
+### Migration and rollout plan
+
+1. Deploy the new resolver (`__constructor(admin, market_core)`). It starts
+   with empty storage; no legacy keys exist there.
+2. Keep revealing specs on the old resolver until step 4 below; new markets
+   created in market-core are revealed on the new resolver only after it is
+   active.
+3. Drain the old resolver: finalize (`finalize_signers`, `resolve_price`),
+   void (`guardian_void_market`, `expire_market`, `expire_dispute`) or hand
+   over every market configured there, and claim settled dispute bonds.
+4. Call market-core `propose_resolver(new_resolver)` and then the new
+   resolver's `accept_resolver`. From then on the old resolver's
+   `resolve`/`void_market` calls fail market-core's `require_resolver` check.
+5. Point agents, the backend indexer and the frontend at the new address and
+   switch decoders to the V2 events.
+
+If an in-place code upgrade is ever used instead, the legacy fallback reads
+above make the existing storage safe without a separate migration
+entrypoint: migration is lazy and happens on the write path, folding each
+legacy count into `CountV2` exactly once. Rollback to the previous resolver
+code after step 4 is not supported, because the previous code cannot read
+`CountV2`/`AttestationV2`/`ProposalV2` entries.
+
 ### Semantics
 
 - `finalize_signers` returns `AttestedOutcome`. `Yes`/`No` call
@@ -126,16 +206,46 @@ These paths are tested by writing legacy keys directly with
   threshold replaces a pending `Yes`/`No` proposal and restarts the dispute
   window. An `Invalid` proposal is never replaced. A stricter rule, such as
   `Invalid` having to beat every other count, is a possible follow-up.
+- Simultaneous quorums: when one attestation brings two outcomes to
+  threshold at once (possible because a signer may back several outcomes),
+  the outcome being attested is the one proposed; if that outcome is
+  `Invalid` it replaces any pending `Yes`/`No` proposal as above. Only one
+  proposal exists at a time, and a rejected attestation (duplicate signer
+  for that outcome, `now < close_time`, unauthorized signer, or a proposal
+  that cannot be replaced) writes nothing: no count, no dedupe flag, no
+  proposal change.
 - Guardian `cancel_proposal` treats an `Invalid` proposal like any other. It
   removes only the proposal, so votes and counts remain, and the next
-  attestation that brings an outcome to threshold proposes again.
+  attestation that brings an outcome to threshold proposes again. A fresh
+  proposal after a cancel therefore starts a new dispute window from the
+  same retained counts; it does not require new votes.
+- Invalid quorum: `Invalid` is only reachable through `attest` /
+  `attest_with_evidence` with `AttestedOutcome::Invalid` and the same
+  threshold, dedupe and close-time rules as `Yes`/`No`. It is never
+  proposed by weighted-key markets, and a rejected `Invalid` attestation
+  leaves the counts and any pending proposal untouched.
+- Post-finalization guardian calls: once a market is finalized (by
+  `finalize_signers`, `resolve_price`, `expire_market`, `expire_dispute` or
+  `guardian_void_market`), `guardian_void_market`, `cancel_proposal` and
+  further attestations are rejected without changing state. The finalized
+  outcome, the committed spec and the evidence recorded before
+  finalization remain readable and unchanged.
+- Attestations after voiding: after `guardian_void_market` (or a committee
+  `Invalid` quorum) the market is voided in market-core, so attestations
+  and proposals for it are rejected and no new counts, dedupe flags or
+  proposals are written. Existing `AttestationV2`/`CountV2` entries are left
+  in place so the voiding decision stays auditable.
 - Disputes: `dispute(.., None)` claims "invalid", so it is rejected for an
   `Invalid` proposal. A `Verdict::Invalid` ruling *upholds* an `Invalid`
   proposal, and the bond goes to the market-core treasury.
 - Weighted-key markets still sign market-core `Outcome`s. The signed
   message format (ADR 0001) is unchanged, so they never propose `Invalid`.
 - `AttestedOutcome` is not part of any `ResolutionSpec`, so commitment
-  hashes (ADR 0001, ADR 0004) are unaffected.
+  hashes (ADR 0001, ADR 0004) are unaffected. No `ResolutionSpec` encoding
+  or commitment hash changes are introduced by these rules; the spec
+  committed at reveal time is the same value replayed from the emitted
+  events.
+=======
 
 ### Events: breaking for indexers
 
@@ -150,6 +260,27 @@ events still decode. `OracleDesk-Backend`'s indexer and every consumer of
 resolver. The `attest` / `attest_with_evidence` ABI also changed:
 `outcome` is now an `AttestedOutcome`. The CLI form `--outcome Yes` still
 parses.
+
+Replay of a market's committed spec, evidence and final outcome relies on
+these events, and the conflicting-quorum / guardian-action rules above do
+not add any new event version:
+
+- `ResolutionProposedV2` carries the proposed `AttestedOutcome` and the
+  proposal timestamp; a replacement of a pending `Yes`/`No` proposal by an
+  `Invalid` quorum emits a second `ResolutionProposedV2` (with a later
+  timestamp), so the dispute window restart is visible in the log.
+- `ResolutionFinalizedV2` carries the final `AttestedOutcome` and the
+  evidence (`AttestationEvidence`) recorded for it; `CommitteeVoided`
+  carries `invalid_count` for a committee void, and `GuardianAction`
+  records a guardian void or cancel. Together they let an indexer
+  reconstruct which transition finalized the market and which evidence
+  was committed.
+- Rejected transitions (duplicate signer, pre-close attestation,
+  unauthorized signer, post-finalization guardian calls, attestations after
+  voiding) emit no event and change no state, so the event log contains
+  only committed transitions.
+- `ResolutionSpec` encoding and its commitment hash are unchanged, so a
+  spec replayed from the reveal event still matches the committed hash.
 
 ## Consequences
 

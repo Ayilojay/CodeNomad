@@ -50,7 +50,20 @@ export const Errors = {
   /**
    * The router was asked to reveal a rule variant it does not support.
    */
-  5: {message:"UnsupportedRule"}
+  5: {message:"UnsupportedRule"},
+  /**
+   * The router was asked to publish a trace but no reasoning registry is
+   * configured in the address book.
+   */
+  6: {message:"RegistryNotConfigured"},
+  /**
+   * The caller is not authorized to perform the requested action.
+   */
+  7: {message:"Unauthorized"},
+  /**
+   * A downstream contract call failed; the whole atomic flow was rolled back.
+   */
+  8: {message:"DownstreamFailure"}
 }
 
 
@@ -143,6 +156,24 @@ export interface DisputableSignerConfig {
   threshold: u32;
 }
 
+/**
+ * Emitted when a trade and its reasoning trace are published atomically.
+ */
+export interface BoughtAndPublishedTraceEvent {
+  market_id: u64;
+  trader: string;
+  trace_id: u64;
+}
+
+/**
+ * Emitted when a market is created and its resolution spec revealed atomically.
+ */
+export interface MarketCreatedAndRevealedEvent {
+  market_id: u64;
+  creator: string;
+  spec_hash: Buffer;
+}
+
 export interface Client {
   /**
    * Construct and simulate a config transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
@@ -178,6 +209,30 @@ export interface Client {
    * market-core, so the reveal necessarily matches.
    */
   create_and_reveal_signers: ({creator, question_hash, meta_uri, category, close_time, seed_amount, initial_yes_bps, spec_v2}: {creator: string, question_hash: Buffer, meta_uri: string, category: Category, close_time: u64, seed_amount: i128, initial_yes_bps: u32, spec_v2: ResolutionSpecV2}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
+
+  /**
+   * Construct and simulate a create_and_reveal_weighted_keys transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * See [`Router::create_and_reveal_signers`] — same flow, weighted-keys rule.
+   */
+  create_and_reveal_weighted_keys: ({creator, question_hash, meta_uri, category, close_time, seed_amount, initial_yes_bps, spec_v2}: {creator: string, question_hash: Buffer, meta_uri: string, category: Category, close_time: u64, seed_amount: i128, initial_yes_bps: u32, spec_v2: ResolutionSpecV2}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
+
+  /**
+   * Construct and simulate a create_and_reveal_signers_disputable transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * See [`Router::create_and_reveal_signers`] — same flow, disputable-signers rule.
+   */
+  create_and_reveal_signers_disputable: ({creator, question_hash, meta_uri, category, close_time, seed_amount, initial_yes_bps, spec_v2}: {creator: string, question_hash: Buffer, meta_uri: string, category: Category, close_time: u64, seed_amount: i128, initial_yes_bps: u32, spec_v2: ResolutionSpecV2}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
+
+  /**
+   * Construct and simulate a create_and_reveal_committee transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * See [`Router::create_and_reveal_signers`] — same flow, committee rule.
+   */
+  create_and_reveal_committee: ({creator, question_hash, meta_uri, category, close_time, seed_amount, initial_yes_bps, spec_v2}: {creator: string, question_hash: Buffer, meta_uri: string, category: Category, close_time: u64, seed_amount: i128, initial_yes_bps: u32, spec_v2: ResolutionSpecV2}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
+
+  /**
+   * Construct and simulate a create_and_reveal_hybrid transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * See [`Router::create_and_reveal_signers`] — same flow, hybrid rule.
+   */
+  create_and_reveal_hybrid: ({creator, question_hash, meta_uri, category, close_time, seed_amount, initial_yes_bps, spec_v2}: {creator: string, question_hash: Buffer, meta_uri: string, category: Category, close_time: u64, seed_amount: i128, initial_yes_bps: u32, spec_v2: ResolutionSpecV2}, options?: MethodOptions) => Promise<AssembledTransaction<Result<u64>>>
 
 }
 export class Client extends ContractClient {
@@ -222,7 +277,13 @@ export class Client extends ContractClient {
         "AAAAAgAAAAAAAAAAAAAADlJlc29sdXRpb25TcGVjAAAAAAAGAAAAAQAAAAAAAAAFUHJpY2UAAAAAAAABAAAH0AAAAAtQcmljZUNvbmZpZwAAAAABAAAAAAAAAAdTaWduZXJzAAAAAAEAAAfQAAAADFNpZ25lckNvbmZpZwAAAAEAAAAAAAAADFdlaWdodGVkS2V5cwAAAAEAAAfQAAAAEVdlaWdodGVkS2V5Q29uZmlnAAAAAAAAAQAAAAAAAAARU2lnbmVyc0Rpc3B1dGFibGUAAAAAAAABAAAH0AAAABZEaXNwdXRhYmxlU2lnbmVyQ29uZmlnAAAAAAABAAAAAAAAAAlDb21taXR0ZWUAAAAAAAABAAAH0AAAAAxDb21taXR0ZWVSZWYAAAABAAAAAAAAAAZIeWJyaWQAAAAAAAEAAAfQAAAADEh5YnJpZENvbmZpZw==",
         "AAAAAQAAAAAAAAAAAAAAEFJlc29sdXRpb25TcGVjVjIAAAAFAAAAAAAAAAttYXJrZXRfY29yZQAAAAATAAAAAAAAAApuZXR3b3JrX2lkAAAAAAPuAAAAIAAAAAAAAAAEcnVsZQAAB9AAAAAOUmVzb2x1dGlvblNwZWMAAAAAAAAAAAAEc2FsdAAAA+4AAAAgAAAAAAAAAAd2ZXJzaW9uAAAAAAQ=",
         "AAAAAQAAAAAAAAAAAAAAEVdlaWdodGVkS2V5Q29uZmlnAAAAAAAAAwAAAAAAAAAOZGlzcHV0ZV93aW5kb3cAAAAAAAYAAAAAAAAAB3NpZ25lcnMAAAAD6gAAB9AAAAALV2VpZ2h0ZWRLZXkAAAAAAAAAABB3ZWlnaHRfdGhyZXNob2xkAAAABA==",
-        "AAAAAQAAAAAAAAAAAAAAFkRpc3B1dGFibGVTaWduZXJDb25maWcAAAAAAAYAAAAAAAAADGRpc3B1dGVfYm9uZAAAAAsAAAAAAAAADmRpc3B1dGVfd2luZG93AAAAAAAGAAAAAAAAAAplc2NhbGF0aW9uAAAAAAfQAAAACkVzY2FsYXRpb24AAAAAAAAAAAASZXNjYWxhdGlvbl90aW1lb3V0AAAAAAAGAAAAAAAAAAdzaWduZXJzAAAAA+oAAAATAAAAAAAAAAl0aHJlc2hvbGQAAAAAAAAE" ]),
+        "AAAAAQAAAAAAAAAAAAAAFkRpc3B1dGFibGVTaWduZXJDb25maWcAAAAAAAYAAAAAAAAADGRpc3B1dGVfYm9uZAAAAAsAAAAAAAAADmRpc3B1dGVfd2luZG93AAAAAAAGAAAAAAAAAAplc2NhbGF0aW9uAAAAAAfQAAAACkVzY2FsYXRpb24AAAAAAAAAAAASZXNjYWxhdGlvbl90aW1lb3V0AAAAAAAGAAAAAAAAAAdzaWduZXJzAAAAA+oAAAATAAAAAAAAAAl0aHJlc2hvbGQAAAAAAAAE",
+        "AAAABQAAAAAAAAAAAAAAHkJvdWdodEFuZFB1Ymxpc2hlZFRyYWNlRXZlbnQAAAAAAAMAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAABAAAAAAAAAAZ0cmFkZXIAAAAAABMAAAAAAAAAAAAAAAh0cmFjZV9pZAAAAAYAAAAAAAAAAg==",
+        "AAAABQAAAAAAAAAAAAAAIU1hcmtldENyZWF0ZWRBbmRSZXZlYWxlZEV2ZW50AAAAAAADAAAAAAAAAAltYXJrZXRfaWQAAAAAAAAGAAAAAQAAAAAAAAAHY3JlYXRvcgAAAAATAAAAAAAAAAAAAAAJc3BlY19oYXNoAAAAAAAD7gAAACAAAAAAAAAAAg==",
+        "AAAAAAAAAERTZWUgW2BSb3V0ZXI6OmNyZWF0ZV9hbmRfcmV2ZWFsX3NpZ25lcnNgXSDigJQgc2FtZSBmbG93LCB3ZWlnaHRlZC1rZXlzIHJ1bGUuAAAAHGNyZWF0ZV9hbmRfcmV2ZWFsX3dlaWdodGVkX2tleXMAAAAIAAAAAAAAAAdjcmVhdG9yAAAAABMAAAAAAAAADXF1ZXN0aW9uX2hhc2gAAAAAAAPuAAAAIAAAAAAAAAAIbWV0YV91cmkAAAAQAAAAAAAAAAhjYXRlZ29yeQAAB9AAAAAIQ2F0ZWdvcnkAAAAAAAAACmNsb3NlX3RpbWUAAAAAAAYAAAAAAAAAC3NlZWRfYW1vdW50AAAAAAsAAAAAAAAAD2luaXRpYWxfeWVzX2JwcwAAAAAEAAAAAAAAAAdzcGVjX3YyAAAAB9AAAAAQUmVzb2x1dGlvblNwZWNWMgAAAAEAAAPpAAAABgAAAAM=",
+        "AAAAAAAAAERTZWUgW2BSb3V0ZXI6OmNyZWF0ZV9hbmRfcmV2ZWFsX3NpZ25lcnNgXSDigJQgc2FtZSBmbG93LCBkaXNwdXRhYmxlLXNpZ25lcnMgcnVsZS4AAAAoY3JlYXRlX2FuZF9yZXZlYWxfc2lnbmVyc19kaXNwdXRhYmxlAAAACAAAAAAAAAAHY3JlYXRvcgAAAAATAAAAAAAAAA1xdWVzdGlvbl9oYXNoAAAAAAAD7gAAACAAAAAAAAAACG1ldGFfdXJpAAAAEAAAAAAAAAAIY2F0ZWdvcnkAAAfQAAAACENhdGVnb3J5AAAAAAAAAApjbG9zZV90aW1lAAAAAAAGAAAAAAAAAAtzZWVkX2Ftb3VudAAAAAALAAAAAAAAAA9pbml0aWFsX3llc19icHMAAAAABAAAAAAAAAAHc3BlY192MgAAAAfQAAAAEFJlc29sdXRpb25TcGVjVjIAAAABAAAD6QAAAAYAAAAD",
+        "AAAAAAAAAERTZWUgW2BSb3V0ZXI6OmNyZWF0ZV9hbmRfcmV2ZWFsX3NpZ25lcnNgXSDigJQgc2FtZSBmbG93LCBjb21taXR0ZWUgcnVsZS4AAAAaY3JlYXRlX2FuZF9yZXZlYWxfY29tbWl0dGVlAAAAAAgAAAAAAAAAB2NyZWF0b3IAAAAAEwAAAAAAAAANcXVlc3Rpb25faGFzaQAAAAAAA+4AAAAgAAAAAAAAAAhtZXRhX3VyaQAAABAAAAAAAAAACGNhdGVnb3J5AAAH0AAAAAhDYXRlZ29yeQAAAAAAAAAKY2xvc2VfdGltZQAAAAAABgAAAAAAAAALc2VlZF9hbW91bnQAAAAACwAAAAAAAAAPaW5pdGlhbF95ZXNfYnBzAAAAAAQAAAAAAAAAB3NwZWNfdjIAAAAH0AAAABBSZXNvbHV0aW9uU3BlY1YyAAAAAQAAA+kAAAAGAAAAAw==",
+        "AAAAAAAAAERTZWUgW2BSb3V0ZXI6OmNyZWF0ZV9hbmRfcmV2ZWFsX3NpZ25lcnNgXSDigJQgc2FtZSBmbG93LCBoeWJyaWQgcnVsZS4AAAAXY3JlYXRlX2FuZF9yZXZlYWxfaHlicmlkAAAAAAgAAAAAAAAAB2NyZWF0b3IAAAAAEwAAAAAAAAANcXVlc3Rpb25faGFzaQAAAAAAA+4AAAAgAAAAAAAAAAhtZXRhX3VyaQAAABAAAAAAAAAACGNhdGVnb3J5AAAH0AAAAAhDYXRlZ29yeQAAAAAAAAAKY2xvc2VfdGltZQAAAAAABgAAAAAAAAALc2VlZF9hbW91bnQAAAAACwAAAAAAAAAPaW5pdGlhbF95ZXNfYnBzAAAAAAQAAAAAAAAAB3NwZWNfdjIAAAAH0AAAABBSZXNvbHV0aW9uU3BlY1YyAAAAAQAAA+kAAAAGAAAAAw==" ]),
       options
     )
   }
@@ -231,6 +292,10 @@ export class Client extends ContractClient {
         reveal_spec: this.txFromJSON<Result<void>>,
         buy_and_publish_trace: this.txFromJSON<Result<u64>>,
         create_and_reveal_price: this.txFromJSON<Result<u64>>,
-        create_and_reveal_signers: this.txFromJSON<Result<u64>>
+        create_and_reveal_signers: this.txFromJSON<Result<u64>>,
+        create_and_reveal_weighted_keys: this.txFromJSON<Result<u64>>,
+        create_and_reveal_signers_disputable: this.txFromJSON<Result<u64>>,
+        create_and_reveal_committee: this.txFromJSON<Result<u64>>,
+        create_and_reveal_hybrid: this.txFromJSON<Result<u64>>
   }
 }

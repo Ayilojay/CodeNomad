@@ -100,6 +100,152 @@ export function finalityTracker(deps: { markFinal: (marketId: bigint, via: strin
 }
 
 /**
+ * Historical oracle snapshot automation (#309).
+ *
+ * A price snapshot extends resolution beyond an oracle's bounded history, but
+ * it is only valid if it was taken before the relevant record expired. These
+ * handlers keep the snapshot trail replayable from emitted events: the
+ * committed spec/evidence and the final outcome are reconstructed purely from
+ * the event stream, and a rejected transition (a snapshot that was refused by
+ * the contract, or a stale/missed feed) never writes partial state.
+ */
+export type SnapshotStatus = "committed" | "stale" | "missed" | "rejected";
+
+export interface SnapshotSpec {
+  marketId: bigint;
+  /** Oracle feed the sample was taken from. */
+  feed: string;
+  /** Ledger close time at which the sample was taken. */
+  sampledAt: bigint;
+  /** Ledger close time at which the oracle record expires. */
+  expiresAt: bigint;
+  /** Sampled price in the feed's native units. */
+  price: bigint;
+  /** Committed evidence hash (e.g. the contract snapshot digest). */
+  evidenceHash: string;
+}
+
+export interface SnapshotRecord extends SnapshotSpec {
+  status: SnapshotStatus;
+  /** Reason recorded for stale/missed/rejected transitions. */
+  reason?: string;
+  /** Source event identity, for dedupe and replay. */
+  sourceEventId: string;
+}
+
+export interface SnapshotReadModel {
+  /** Latest snapshot per market, keyed by market id. */
+  snapshots: Map<bigint, SnapshotRecord>;
+  /** Final outcome per market, once a resolution path reports it. */
+  outcomes: Map<bigint, { outcome: string; via: string; sourceEventId: string }>;
+  /** Operator-action queue: markets whose feed was stale or missed. */
+  operatorActions: Array<{ marketId: bigint; status: SnapshotStatus; reason: string; sourceEventId: string }>;
+}
+
+export function emptySnapshotReadModel(): SnapshotReadModel {
+  return { snapshots: new Map(), outcomes: new Map(), operatorActions: [] };
+}
+
+/**
+ * Applies a snapshot event to the read model. Idempotent: re-applying the same
+ * event (same `sourceEventId`) is a no-op, and a rejected/stale/missed
+ * transition never overwrites a previously committed snapshot or outcome.
+ */
+export function applySnapshotEvent(model: SnapshotReadModel, e: OracleDeskEvent): SnapshotReadModel {
+  const anyE = e as unknown as {
+    marketId?: bigint;
+    feed?: string;
+    sampledAt?: bigint;
+    expiresAt?: bigint;
+    price?: bigint;
+    evidenceHash?: string;
+    status?: SnapshotStatus;
+    reason?: string;
+    outcome?: string;
+  };
+  const id = sourceEventId(e);
+  const marketId = anyE.marketId;
+  if (marketId === undefined) return model;
+
+  if (e.kind === "MarketResolved" || e.kind === "ResolutionFinalized" || e.kind === "PriceResolution") {
+    const existing = model.outcomes.get(marketId);
+    if (existing && existing.sourceEventId === id) return model;
+    if (existing) return model; // first final outcome wins; later paths are no-ops
+    model.outcomes.set(marketId, {
+      outcome: anyE.outcome ?? e.kind,
+      via: e.kind,
+      sourceEventId: id,
+    });
+    return model;
+  }
+
+  if (e.kind !== "PriceSnapshot" && e.kind !== "PriceSnapshotRejected") return model;
+
+  const existing = model.snapshots.get(marketId);
+  if (existing && existing.sourceEventId === id) return model;
+
+  const status: SnapshotStatus =
+    e.kind === "PriceSnapshotRejected" ? (anyE.status ?? "rejected") : (anyE.status ?? "committed");
+
+  // A rejected/stale/missed transition must not clobber a committed snapshot.
+  if (status !== "committed" && existing?.status === "committed") {
+    if (status === "stale" || status === "missed") {
+      const reason = anyE.reason ?? status;
+      if (!model.operatorActions.some((a) => a.sourceEventId === id)) {
+        model.operatorActions.push({ marketId, status, reason, sourceEventId: id });
+      }
+    }
+    return model;
+  }
+
+  const record: SnapshotRecord = {
+    marketId,
+    feed: anyE.feed ?? "",
+    sampledAt: anyE.sampledAt ?? 0n,
+    expiresAt: anyE.expiresAt ?? 0n,
+    price: anyE.price ?? 0n,
+    evidenceHash: anyE.evidenceHash ?? "",
+    status,
+    reason: anyE.reason,
+    sourceEventId: id,
+  };
+  model.snapshots.set(marketId, record);
+
+  if (status === "stale" || status === "missed") {
+    const reason = anyE.reason ?? status;
+    if (!model.operatorActions.some((a) => a.sourceEventId === id)) {
+      model.operatorActions.push({ marketId, status, reason, sourceEventId: id });
+    }
+  }
+  return model;
+}
+
+/**
+ * Event handler that feeds snapshot events into a shared read model. Replaying
+ * the same event twice reaches the same state because `applySnapshotEvent` is
+ * idempotent on `sourceEventId`.
+ */
+export function snapshotTracker(deps: {
+  model: SnapshotReadModel;
+  onOperatorAction?: (a: { marketId: bigint; status: SnapshotStatus; reason: string; sourceEventId: string }) => void | Promise<void>;
+  log?: (event: string, fields?: Record<string, unknown>) => void;
+}): EventHandler {
+  return {
+    name: "SnapshotTracker",
+    kinds: ["PriceSnapshot", "PriceSnapshotRejected", "MarketResolved", "ResolutionFinalized", "PriceResolution"],
+    async handle(e) {
+      const before = deps.model.operatorActions.length;
+      applySnapshotEvent(deps.model, e);
+      if (deps.model.operatorActions.length > before) {
+        const action = deps.model.operatorActions[deps.model.operatorActions.length - 1];
+        deps.log?.("SNAPSHOT_OPERATOR_ACTION", { ...action });
+        await deps.onOperatorAction?.(action);
+      }
+    },
+  };
+}
+
+/**
  * The retention-gap handler: events were missed, so reload every market's
  * state from the chain instead of trusting incremental updates.
  */
@@ -322,10 +468,12 @@ export interface ReadModels {
   treasury: TreasuryActivityRecord[];
   /** Capital-flow accounting trail (#36). */
   capitalFlows: CapitalFlowRecord[];
+  /** Historical oracle snapshot trail (#309). */
+  snapshots: SnapshotReadModel;
 }
 
 export function emptyReadModels(): ReadModels {
-  return { lifecycle: new Map(), trades: [], treasury: [], capitalFlows: [] };
+  return { lifecycle: new Map(), trades: [], treasury: [], capitalFlows: [], snapshots: emptySnapshotReadModel() };
 }
 
 /** Stable identity for an event, used to dedupe incremental updates. */

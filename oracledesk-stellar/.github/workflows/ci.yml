@@ -288,6 +288,58 @@ jobs:
       - name: Check formatting
         run: npm run format:check
 
+  auth-matrix:
+    # Cross-contract privileged-call matrix gate (issue #315).
+    # Regenerates the matrix from the shipped WASM specs, requires every
+    # exported entrypoint to carry an explicit positive/negative authorization
+    # classification, and fails on unreviewed privilege changes.
+    runs-on: ubuntu-latest
+    needs: toolchain-matrix
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_PINNED }}
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-auth-matrix-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Download shipped WASM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: contract-wasm
+          path: target/wasm32-unknown-unknown/release
+
+      - name: Generate and verify privileged-call matrix
+        # Fails when an exported entrypoint lacks an explicit classification or
+        # when a reviewed privilege classification has changed without review.
+        run: |
+          set -euo pipefail
+          cargo run --locked -p integration-tests --bin auth-matrix -- \
+            --wasm-dir target/wasm32-unknown-unknown/release \
+            --classifications integration-tests/auth_matrix/classifications.json \
+            --out target/auth-matrix.json \
+            --check
+
+      - name: Run auth matrix tests
+        run: cargo test -p integration-tests --test auth_matrix --locked -- --test-threads=1
+
+      - name: Upload generated auth matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: auth-matrix
+          path: target/auth-matrix.json
+          if-no-files-found: error
+
   budget-tests:
     # Cross-contract resource-budget gate (see budget-tests/README.md).
     # Measures representative and maximum-size end-to-end paths (treasury,
@@ -321,7 +373,11 @@ jobs:
 
       - name: Run resource-budget tests
         # --test-threads=1 keeps metering deterministic across test cases.
-        run: cargo test -p budget-tests --locked -- --test-threads=1
+        # The suite asserts measured CPU, memory and ledger I/O against the
+        # reviewed limits and exits non-zero when any budget is exceeded.
+        run: |
+          set -euo pipefail
+          cargo test -p budget-tests --locked -- --test-threads=1
 
   deployment-drift:
     # Testnet deployment drift gate (issue #415).
@@ -409,6 +465,50 @@ jobs:
           name: contract-wasm
           path: artifacts/contract-wasm
 
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: artifacts/release-bundle
+
+      - name: Verify release bundle integrity
+        run: |
+          set -euo pipefail
+          bundle="artifacts/release-bundle"
+          if [ ! -f "$bundle/SHA256SUMS" ]; then
+            echo "::error::Missing SHA256SUMS in release bundle."
+            exit 1
+          fi
+          if [ ! -f "$bundle/interface-manifest.json" ]; then
+            echo "::error::Missing interface-manifest.json in release bundle."
+            exit 1
+          fi
+          if [ ! -f "$bundle/build-metadata.json" ]; then
+            echo "::error::Missing build-metadata.json in release bundle."
+            exit 1
+          fi
+
+          # Checksums must match the published artifacts.
+          (cd "$bundle" && sha256sum -c SHA256SUMS)
+
+          # Source revision must match the checked-out commit.
+          recorded_rev=$(grep -o '"sourceRevision": "[^"]*"' "$bundle/build-metadata.json" | sed 's/.*"sourceRevision": "\([^"]*\)"/\1/')
+          if [ "$recorded_rev" != "${GITHUB_SHA}" ]; then
+            echo "::error::Bundle sourceRevision ($recorded_rev) does not match checked-out commit (${GITHUB_SHA})."
+            exit 1
+          fi
+
+          # Every WASM artifact must be covered by the interface manifest.
+          for wasm in artifacts/contract-wasm/*.wasm; do
+            name=$(basename "$wasm")
+            if ! grep -q "wasm/$name" "$bundle/interface-manifest.json"; then
+              echo "::error::WASM artifact $name is not listed in interface-manifest.json."
+              exit 1
+            fi
+          done
+
+          echo "Release bundle verified."
+
       - name: Verify release checklist evidence
         run: |
           set -euo pipefail
@@ -435,10 +535,8 @@ jobs:
             exit 1
           fi
 
-          # Confirm vendored WASM artifacts are present for the release.
-          if ! ls artifacts/contract-wasm/*.wasm >/dev/null 2>&1; then
-            echo "::error::No vendored WASM artifacts found; release tagging is blocked."
-            exit 1
-          fi
+      - name: Validate OpenAPI contract (deterministic, no network)
+        run: npm run test:contract
 
-          echo "Release checklist satisfied; tagging permitted."
+      - name: Client smoke tests against published contract
+        run: npm run test:smoke

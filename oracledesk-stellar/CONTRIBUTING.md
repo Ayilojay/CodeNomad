@@ -8,6 +8,7 @@ pre-alpha project — see `docs/STATUS.md` for exactly what works today.
 ```bash
 git clone <this repo>
 cd oracledesk-stellar
+make doctor  # read-only environment check (see below)
 make setup   # npm install in x402/, agents/, packages/bindings/*
 make build   # cargo build + stellar contract build
 make test    # cargo test + model/fpmm_model.py + x402 tests
@@ -17,6 +18,40 @@ You'll need Rust (stable, with the `wasm32v1-none` target —
 `rust-toolchain.toml` handles this via `rustup`), the
 [Stellar CLI](https://developers.stellar.org/docs/tools/cli) v27+, Node 22+,
 Python 3.10+, and `jq`.
+
+### One-command environment check
+
+Before building or testing, run the read-only diagnostic:
+
+```bash
+make doctor
+```
+
+It reports the version of every required tool (`rustc`, `cargo`, `rustup`,
+`stellar`, `node`, `npm`, `python3`, `jq`), whether the `wasm32v1-none` target
+is installed, and whether the network-independent prerequisites are present
+(`rust-toolchain.toml`, `Cargo.toml`, `model/fpmm_model.py`, `x402/package.json`,
+`agents/package.json`). It exits non-zero if anything required is missing.
+
+`make doctor` is strictly read-only: it never installs tools, never writes
+files, and never changes machine state. If it reports a missing component,
+install it yourself (e.g. `rustup target add wasm32v1-none`, or install the
+Stellar CLI from the link above) and re-run `make doctor` until it passes.
+
+### Clean-checkout walkthrough
+
+```bash
+git clone <this repo> && cd oracledesk-stellar
+make doctor   # confirm tools + prerequisites; fix anything it flags
+make setup    # install JS deps
+make build    # build contracts + refresh vendored wasm pins
+make test     # run the test suites
+```
+
+No step above requires localnet or testnet access. Anything that does — e.g.
+deploying contracts or running the admin rotation runbook below — is called
+out explicitly and should be exercised on localnet or with deterministic
+fixtures before touching testnet.
 
 ## Branch and commit conventions
 
@@ -91,6 +126,7 @@ every non-obvious invariant).
 
 ## Pull request checklist
 
+- [ ] `make doctor` passes on a clean checkout.
 - [ ] `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D
       warnings` both pass.
 - [ ] `cargo test --workspace` passes.

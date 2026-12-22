@@ -42,6 +42,102 @@ missing from the matrix's positive-row table.
 `scripts/check-no-mock-all-auths.sh` (run by `make lint` and `make
 auth-matrix`) fails the build if `mock_all_auths` ever appears in this crate.
 
+## Generated privileged-call matrix
+
+Hand-maintained rows drift when an entrypoint is added or a privileged role
+changes. The `auth_matrix` test therefore also emits a **generated** matrix
+artifact and checks it against a reviewed classification manifest.
+
+### How the matrix is derived
+
+1. `wasmparser` walks each shipped wasm in `contracts/integration-tests/wasm/`
+   and reads the `contractspecv0` section, yielding every exported entrypoint
+   name and its argument/return types. This is the same interface the network
+   enforces — not a Rust symbol list.
+2. Each entrypoint is joined with the classification manifest
+   (`contracts/integration-tests/auth-matrix.manifest.json`) and with the
+   positive/negative rows actually exercised in `tests/auth_matrix.rs`.
+3. The result is written to
+   `target/auth-matrix/privileged-call-matrix.json` (and printed as a Markdown
+   table when `AUTH_MATRIX_PRINT=1`). The artifact records, per contract and
+   entrypoint: the exported signature, the classification
+   (`privileged` / `permissionless` / `self-auth`), the required role, the
+   positive row id, and the negative row ids.
+
+The artifact is deterministic: entries are sorted by contract then entrypoint
+name, and no timestamps or absolute paths are embedded, so CI can diff it
+between commits.
+
+### The classification manifest
+
+`contracts/integration-tests/auth-matrix.manifest.json` is the reviewed source
+of truth for *intent*. Each entry looks like:
+
+```json
+{
+  "contract": "market-core",
+  "entrypoint": "set_fee_bps",
+  "classification": "privileged",
+  "role": "admin",
+  "positive": "market_core_admin_setters",
+  "negative": ["market_core_wrong_admin"]
+}
+```
+
+* `classification` is one of `privileged` (requires a signer/role),
+  `permissionless` (must record **no** signer auth) or `self-auth` (the
+  contract authorizes itself, e.g. treasury → market-core).
+* `role` names the privileged role for `privileged` rows and is omitted
+  otherwise.
+* `positive` / `negative` reference test function names in
+  `tests/auth_matrix.rs`; the generator verifies those tests exist and that
+  the negative list is non-empty for every `privileged` row.
+
+### Classifying a newly added method
+
+When a contract gains an entrypoint, `cargo test -p integration-tests --test
+auth_matrix` fails with an `unclassified entrypoint` error naming the contract
+and method. To resolve it:
+
+1. add the entry to `auth-matrix.manifest.json` with its classification and
+   role;
+2. add the positive row to `MATRIX` or `PERMISSIONLESS` in
+   `tests/auth_matrix.rs` and a targeted test asserting the exact
+   `env.auths()` tree;
+3. add at least one negative case for a `privileged` row;
+4. re-run `make auth-matrix` and commit the manifest together with the tests.
+
+### Failing on unreviewed privilege changes
+
+The test compares the freshly generated matrix with the committed artifact
+snapshot (`contracts/integration-tests/auth-matrix.snapshot.json`). Any of the
+following fails CI:
+
+* an exported entrypoint missing from the manifest;
+* a manifest entry whose `classification` or `role` differs from the snapshot
+  (an unreviewed privilege change);
+* a manifest entry referencing a test that does not exist, or a `privileged`
+  row with no negative case;
+* a `permissionless` row whose test records signer auth.
+
+To accept an intentional change, regenerate the snapshot with `make
+auth-matrix-update` and include the diff in the pull request so reviewers see
+exactly which entrypoints changed privilege.
+
+### Migration and rollout notes
+
+* Existing rows are migrated by generating the manifest from the current
+  `MATRIX`/`PERMISSIONLESS` tables once; the generated snapshot is committed
+  in the same change so the first CI run is green.
+* No contract state, storage layout or public interface changes: the manifest
+  and snapshot are test-only artifacts under `contracts/integration-tests/`.
+* Deploy scripts and the wasm copies are untouched; `make build` still
+  refreshes the wasm and the matrix is regenerated from it.
+* If a contract is temporarily removed from the wasm set, its manifest entries
+  must be removed in the same commit — stale manifest rows fail the generator
+  rather than being silently ignored.
+=======
+
 ## Nested authorization: what `env.auths()` does and does not show
 
 Soroban's `env.auths()` only reports **signer** authorization entries

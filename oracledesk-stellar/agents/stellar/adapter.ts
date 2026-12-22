@@ -98,6 +98,18 @@ export type LiveResult<T> = { dryRun: false; value: T };
 
 export type AdapterResult<T> = DryRunResult | LiveResult<T>;
 
+/** A committed oracle feed record, from `readOracleFeed`. */
+export interface OracleFeedRead {
+  feedId: string;
+  /** Feed price in bps (0..=10_000). */
+  priceBps: number;
+  /** Ledger timestamp (unix seconds) the feed was last committed. */
+  updatedAt: number;
+  /** Ledger timestamp (unix seconds) after which the record is no longer
+   * available for snapshotting. */
+  expiresAt: number;
+}
+
 /** Snapshot of a market's read-only state, from `readMarket`. */
 export interface MarketRead {
   marketId: number;
@@ -348,6 +360,43 @@ export class StellarAdapter {
   async registerPriceSpec(args: { market_id: bigint; spec: PriceConfigArg }): Promise<AdapterResult<void>> {
     return this.run("resolver", "@oracledesk/bindings-resolver", "register_price_spec", args, (client) =>
       client.register_price_spec(args),
+    );
+  }
+
+  /**
+   * Reads the committed oracle feed for `feedId` (read-only simulation, so
+   * it runs identically in dry-run and live mode). Returns `undefined` when
+   * the feed has no committed record — e.g. it was never written or its
+   * bounded history has already expired.
+   */
+  async readOracleFeed(feedId: string): Promise<OracleFeedRead | undefined> {
+    const client = await this.client<any>("resolver", "@oracledesk/bindings-resolver");
+    const { result } = await client.get_oracle_feed({ feed_id: feedId });
+    if (result?.isErr?.()) return undefined;
+    const f = typeof result?.unwrap === "function" ? result.unwrap() : result;
+    if (!f) return undefined;
+    return {
+      feedId: String(f.feed_id ?? feedId),
+      priceBps: Number(f.price_bps),
+      updatedAt: Number(f.updated_at),
+      expiresAt: Number(f.expires_at),
+    };
+  }
+
+  /**
+   * Submits a committed price snapshot to the resolver
+   * (`submit_price_snapshot`). The snapshot must have been sampled before
+   * the feed's retention window expired; the resolver rejects stale or
+   * duplicate submissions. Permissionless, like the other resolver reveals.
+   */
+  async submitPriceSnapshot(args: {
+    market_id: bigint;
+    feed_id: string;
+    price_bps: number;
+    sampled_at: bigint;
+  }): Promise<AdapterResult<void>> {
+    return this.run("resolver", "@oracledesk/bindings-resolver", "submit_price_snapshot", args, (client) =>
+      client.submit_price_snapshot(args),
     );
   }
 

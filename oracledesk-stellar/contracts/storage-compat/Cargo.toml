@@ -1,0 +1,15 @@
+[package]
+name = "storage-compat"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Storage-layout upgrade compatibility fixtures and tests."
+
+[lib]
+doctest = false
+
+[dependencies]
+soroban-sdk = { version = "27.0.6", features = ["testutils", "experimental_spec_shaking_v2"] }
+
+[profile.test]
+opt-level = 1
