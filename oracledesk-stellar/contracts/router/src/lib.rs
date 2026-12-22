@@ -99,6 +99,17 @@ pub struct BoughtAndPublishedTrace {
     pub trace_id: u64,
 }
 
+/// Emitted once per successfully executed batch action, in submission order,
+/// after the action's own event. Carries the action index so callers can
+/// correlate outcomes with events deterministically.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchActionExecuted {
+    #[topic]
+    pub index: u32,
+    pub result_id: u64,
+}
+
 /// The address book the router calls into. Without it, every entrypoint would
 /// have to take the downstream contract addresses from the caller, letting
 /// anyone point the router at a hostile "resolver". With it, the router is
@@ -270,6 +281,121 @@ impl Router {
         }
         .publish(&env);
         Ok(trace_id)
+    }
+
+    /// Executes up to [`MAX_BATCH_OPS`] compound actions in one transaction.
+    ///
+    /// Validation is performed for **every** action before any external call
+    /// is made: batch size, action support, envelope/domain, rule validity,
+    /// trace content, registry configuration, and root authorization for each
+    /// distinct signer. If any check fails the whole invocation returns the
+    /// mapped error and no downstream call happens.
+    ///
+    /// Execution is atomic: if a downstream call fails, the transaction
+    /// reverts and all earlier subcalls are rolled back. There is no partial
+    /// application and no skipping of actions. On success, events are emitted
+    /// in submission order (each action's own event followed by its
+    /// [`BatchActionExecuted`] marker).
+    pub fn execute_batch(env: Env, actions: soroban_sdk::Vec<BatchAction>) -> Result<BatchResult, Error> {
+        let len = actions.len();
+        if len == 0 || len > MAX_BATCH_OPS {
+            return Err(Error::InvalidBatchSize);
+        }
+        let cfg = Self::load_config(&env)?;
+
+        // Pass 1: validate every action's inputs and authorization up front.
+        for i in 0..len {
+            let action = actions.get(i).unwrap();
+            match &action {
+                BatchAction::CreateAndReveal {
+                    creator,
+                    spec_v2,
+                    ..
+                } => {
+                    Self::verify_envelope(&env, &cfg, spec_v2)?;
+                    Self::validate_rule(&spec_v2.rule)?;
+                    creator.require_auth();
+                }
+                BatchAction::BuyAndPublishTrace {
+                    trader,
+                    action: trace_action,
+                    ipfs_cid,
+                    ..
+                } => {
+                    if trace_action.is_empty() || ipfs_cid.is_empty() {
+                        return Err(Error::InvalidTrace);
+                    }
+                    if cfg.reasoning_registry.is_none() {
+                        return Err(Error::NotInitialized);
+                    }
+                    trader.require_auth();
+                }
+            }
+        }
+
+        // Pass 2: execute in submission order. Any failure aborts the whole
+        // invocation, rolling back earlier subcalls atomically.
+        let mut outcomes = soroban_sdk::Vec::new(&env);
+        for i in 0..len {
+            let action = actions.get(i).unwrap();
+            let result_id = match action {
+                BatchAction::CreateAndReveal {
+                    creator,
+                    question_hash,
+                    meta_uri,
+                    category,
+                    close_time,
+                    seed_amount,
+                    initial_yes_bps,
+                    spec_v2,
+                } => Self::create_and_reveal(
+                    &env,
+                    creator,
+                    question_hash,
+                    meta_uri,
+                    category,
+                    close_time,
+                    seed_amount,
+                    initial_yes_bps,
+                    &spec_v2,
+                )?,
+                BatchAction::BuyAndPublishTrace {
+                    trader,
+                    market_id,
+                    outcome,
+                    collateral_in,
+                    min_shares_out,
+                    action: trace_action,
+                    trace_hash,
+                    ipfs_cid,
+                } => Self::buy_and_publish_trace(
+                    &env,
+                    trader,
+                    market_id,
+                    outcome,
+                    collateral_in,
+                    min_shares_out,
+                    trace_action,
+                    trace_hash,
+                    ipfs_cid,
+                )?,
+            };
+            BatchActionExecuted {
+                index: i,
+                result_id,
+            }
+            .publish(&env);
+            outcomes.push_back(BatchActionOutcome {
+                index: i,
+                result: Ok(result_id),
+            });
+        }
+
+        Ok(BatchResult {
+            outcomes,
+            failed_index: None,
+            error: None,
+        })
     }
 
     // ----- views ----------------------------------------------------------
