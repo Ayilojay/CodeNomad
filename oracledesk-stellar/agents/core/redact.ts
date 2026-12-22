@@ -5,6 +5,23 @@ const PEM_PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z
 const BEARER = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const QUERY_SECRET = /([?&](?:token|secret|key|api[_-]?key|password|signature)=)[^&#\s]+/gi;
 
+/**
+ * Payment-ledger fields that must never be serialized into payer-facing
+ * errors, backups, or traces. Payment payloads (x402 envelopes, signed
+ * transactions, raw upstream responses) are confidential and are redacted
+ * wholesale rather than field-by-field.
+ */
+const PAYMENT_PAYLOAD_KEY =
+  /(?:payment.?payload|payment.?header|x.?payment|signed.?tx|transaction.?xdr|raw.?upstream|upstream.?response|raw.?response|payment.?proof|payment.?envelope)/i;
+
+/**
+ * Payment-ledger backup/migration/recovery schema version. Bumped whenever the
+ * persisted ledger shape changes; `migratePaymentLedger` upgrades older
+ * snapshots in place so idempotency records and unresolved intents survive
+ * backup/restore.
+ */
+export const PAYMENT_LEDGER_SCHEMA_VERSION = 2;
+
 export const REDACTED = "[REDACTED]";
 
 /**
@@ -20,6 +37,7 @@ export const REDACTED = "[REDACTED]";
  * - Stellar secret keys (S...), PEM private keys, bearer tokens, credentials.
  * - Query-string secrets (token/secret/key/password/signature).
  * - Raw buffers and any field whose key matches SENSITIVE_KEY.
+ * - Payment payloads, signed transactions, and raw upstream responses.
  *
  * Encryption boundary: trace payloads are redacted before serialization; any
  * content that must remain confidential is encrypted off-chain and only its
@@ -49,7 +67,9 @@ export function redactString(value: string): string {
 export function redact<T>(value: T): T {
   const visited = new WeakMap<object, unknown>();
   const visit = (current: unknown, key?: string): unknown => {
-    if (key && SENSITIVE_KEY.test(key)) return REDACTED;
+    if (key && (SENSITIVE_KEY.test(key) || PAYMENT_PAYLOAD_KEY.test(key))) {
+      return REDACTED;
+    }
     if (typeof current === "string") return redactString(current);
     if (current === null || typeof current !== "object") return current;
     if (Buffer.isBuffer(current)) return REDACTED;
