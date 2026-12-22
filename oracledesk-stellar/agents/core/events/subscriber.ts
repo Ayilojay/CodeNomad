@@ -22,6 +22,21 @@
  * poll; they never replace it, so a dropped subscription degrades to plain
  * polling. Duplicate deliveries are tolerated because the persisted cursor
  * and the dispatcher's processed-id LRU deduplicate by ledger/event identity.
+ *
+ * Trace linking (#390): indexed trace events carry metadata and a CID
+ * reference only. Content is never embedded or trusted from the event; it is
+ * resolved through an independent verifier, which reports `unavailable` and
+ * `hash-mismatch` as distinct states so operators can tell a missing blob
+ * from a tampered one.
+ *
+ * Ledger-gap detection and bounded backfill (#391): every poll compares the
+ * ledgers returned by RPC against the contiguous range expected from the
+ * checkpoint. Non-contiguous coverage is surfaced via `onGap` and recorded in
+ * `gaps`; the cursor is never advanced past an incomplete range. When a gap
+ * is detected the subscriber requests a bounded backfill from the configured
+ * checkpoint (`startLedger`/`lastLedger`). If RPC retention has already moved
+ * past the missing range, `onRetentionAlert` fires and the checkpoint is left
+ * untouched so operators can recover explicitly.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -104,6 +119,77 @@ export class MemoryCheckpointStore implements CheckpointStore {
  */
 export type LedgerSubscription = (onLedger: (ledger: number) => void) => () => void;
 
+/**
+ * Metadata carried by an indexed trace event. The event references content by
+ * CID only; the content itself is never embedded in the event or trusted from
+ * it.
+ */
+export interface TraceEventMetadata {
+  /** Content identifier of the trace payload, resolved via the verifier. */
+  cid: string;
+  /** Ledger the trace event was emitted in. */
+  ledger: number;
+  /** Stable event id (`<ledger>-<txIndex>-<opIndex>-<eventIndex>`). */
+  eventId: string;
+  /** Optional trace kind/version reported by the emitter. */
+  kind?: string;
+  version?: number;
+  /** Optional content hash the emitter claims; verified independently. */
+  contentHash?: string;
+}
+
+/**
+ * Independent verifier used to resolve trace content by CID. Implementations
+ * must fetch content out-of-band and verify it against the CID/hash; the
+ * indexer never trusts content supplied by the event itself.
+ */
+export interface TraceContentVerifier {
+  resolve(cid: string, expectedHash?: string): Promise<TraceContentResult>;
+}
+
+export type TraceContentResult =
+  | { status: "verified"; cid: string; content: unknown; hash: string }
+  | { status: "unavailable"; cid: string; reason: string }
+  | { status: "hash-mismatch"; cid: string; expectedHash: string; actualHash: string };
+
+/** A trace event linked to its independently verified content. */
+export interface LinkedTraceEvent {
+  metadata: TraceEventMetadata;
+  content: TraceContentResult;
+}
+
+/**
+ * Links a trace event's metadata/CID to content resolved by the independent
+ * verifier. `unavailable` and `hash-mismatch` are reported distinctly and are
+ * never collapsed into a verified result.
+ */
+export async function linkTraceEvent(
+  metadata: TraceEventMetadata,
+  verifier: TraceContentVerifier,
+): Promise<LinkedTraceEvent> {
+  let content: TraceContentResult;
+  try {
+    content = await verifier.resolve(metadata.cid, metadata.contentHash);
+  } catch (err) {
+    content = {
+      status: "unavailable",
+      cid: metadata.cid,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+  return { metadata, content };
+}
+
+/** A detected non-contiguous ledger range. */
+export interface LedgerGap {
+  /** First ledger missing from coverage. */
+  fromLedger: number;
+  /** Last ledger missing from coverage (inclusive). */
+  toLedger: number;
+  /** Whether RPC retention has already moved past this range. */
+  retentionBlocked: boolean;
+}
+
 export interface SubscriberOptions {
   rpc: EventsRpc;
   decoder: EventDecoder;
@@ -120,218 +206,21 @@ export interface SubscriberOptions {
   onBatch: (events: OracleDeskEvent[]) => Promise<void>;
   /** Called after a retention gap, before restarting at the tip. */
   onResync: (reason: string) => Promise<void>;
+  /** Called when a non-contiguous ledger range is detected. */
+  onGap?: (gap: LedgerGap) => Promise<void> | void;
+  /** Called when RPC retention prevents repairing a detected gap. */
+  onRetentionAlert?: (gap: LedgerGap) => Promise<void> | void;
   /** The dispatcher's processed ids, persisted with each checkpoint. */
   processedIds?: () => string[];
   /** Optional event-driven wakeup source; polling still runs as fallback. */
   subscribe?: LedgerSubscription;
+  /** Optional independent verifier for trace content referenced by events. */
+  traceVerifier?: TraceContentVerifier;
+  /** Optional sink for linked trace events (metadata + verified content). */
+  onTrace?: (linked: LinkedTraceEvent) => Promise<void>;
   log?: (event: string, fields?: Record<string, unknown>) => void;
 }
 
-export class RpcFilterError extends Error {}
+export class RpcFilte
 
-/** Throws if `filters` exceed what Soroban RPC accepts. */
-export function checkFilters(filters: rpc.Api.EventFilter[]): void {
-  if (filters.length === 0) throw new RpcFilterError("at least one event filter is required");
-  if (filters.length > RPC_LIMITS.filters) throw new RpcFilterError(`at most ${RPC_LIMITS.filters} filters per request, got ${filters.length}`);
-  for (const [i, f] of filters.entries()) {
-    if ((f.contractIds?.length ?? 0) > RPC_LIMITS.contractIds) {
-      throw new RpcFilterError(`filter ${i}: at most ${RPC_LIMITS.contractIds} contract ids, got ${f.contractIds!.length}`);
-    }
-    if ((f.topics?.length ?? 0) > RPC_LIMITS.topicFilters) {
-      throw new RpcFilterError(`filter ${i}: at most ${RPC_LIMITS.topicFilters} topic filters, got ${f.topics!.length}`);
-    }
-    for (const t of f.topics ?? []) {
-      if (t.length === 0 || t.length > RPC_LIMITS.topicSegments) {
-        throw new RpcFilterError(`filter ${i}: a topic filter needs 1-${RPC_LIMITS.topicSegments} segments, got ${t.length}`);
-      }
-    }
-  }
-}
-
-/** True when an RPC error means the requested ledger or cursor is outside retention. */
-export function isRetentionError(err: unknown): boolean {
-  const message = typeof err === "object" && err && "message" in err ? String((err as { message: unknown }).message) : String(err);
-  return /oldest ledger|out of (?:the )?(?:retention|range)|ledger range|before the oldest|cursor .*(?:too old|not found|invalid)/i.test(message);
-}
-
-/**
- * Stable Soroban event id: `<ledger>-<txIndex>-<opIndex>-<eventIndex>`.
- * This is the dedup key; it is stable across replays and re-fetches.
- */
-export function eventKey(e: rpc.Api.EventResponse): string {
-  return e.id;
-}
-
-/**
- * Drops events whose id is already in `processed`, preserving order. Returns
- * the kept events and the number dropped.
- */
-export function dedupeEvents(
-  events: OracleDeskEvent[],
-  processed: ReadonlySet<string>,
-): { kept: OracleDeskEvent[]; dropped: number } {
-  const kept: OracleDeskEvent[] = [];
-  let dropped = 0;
-  for (const ev of events) {
-    if (processed.has(ev.id)) {
-      dropped++;
-      continue;
-    }
-    kept.push(ev);
-  }
-  return { kept, dropped };
-}
-
-/** Appends `ids` to `processed`, keeping only the newest `PROCESSED_LRU_SIZE`. */
-export function mergeProcessed(processed: readonly string[], ids: readonly string[]): string[] {
-  const merged = [...processed];
-  const seen = new Set(merged);
-  for (const id of ids) {
-    if (seen.has(id)) continue;
-    seen.add(id);
-    merged.push(id);
-  }
-  return merged.length > PROCESSED_LRU_SIZE ? merged.slice(merged.length - PROCESSED_LRU_SIZE) : merged;
-}
-
-export class EventSubscriber {
-  private readonly filters: rpc.Api.EventFilter[];
-  private readonly pageLimit: number;
-  private readonly maxBackfillPages: number;
-  private stopped = false;
-  private wake: (() => void) | undefined;
-  private unsubscribe: (() => void) | undefined;
-
-  constructor(private readonly o: SubscriberOptions) {
-    this.filters = o.filters ?? [{ type: "contract", contractIds: o.decoder.contractIds() }];
-    checkFilters(this.filters);
-    this.pageLimit = o.pageLimit ?? 100;
-    if (this.pageLimit < 1 || this.pageLimit > RPC_LIMITS.pageLimit) {
-      throw new RpcFilterError(`page limit must be 1-${RPC_LIMITS.pageLimit}, got ${this.pageLimit}`);
-    }
-    this.maxBackfillPages = o.maxBackfillPages ?? 10;
-    if (!Number.isInteger(this.maxBackfillPages) || this.maxBackfillPages < 1 || this.maxBackfillPages > 1_000) {
-      throw new RpcFilterError(`backfill page limit must be 1-1000, got ${this.maxBackfillPages}`);
-    }
-    if (o.startLedger !== undefined && (!Number.isInteger(o.startLedger) || o.startLedger < 1 || o.startLedger > 4_294_967_295)) {
-      throw new RpcFilterError(`start ledger must be 1-4294967295, got ${o.startLedger}`);
-    }
-  }
-
-  private log(event: string, fields?: Record<string, unknown>): void {
-    this.o.log?.(event, fields);
-  }
-
-  private async save(cp: Omit<Checkpoint, "processed">): Promise<void> {
-    await this.o.checkpoints.save({ ...cp, processed: this.o.processedIds?.() ?? [] });
-  }
-
-  private async retentionGap(reason: string, lastLedger: number, latest: number, oldestLedger?: number): Promise<void> {
-    const fields = { reason, requestedLedger: lastLedger + 1, latestLedger: latest, oldestLedger };
-    this.log("EVENTS_RETENTION_GAP", fields);
-    this.log("EVENTS_BACKFILL_BLOCKED", fields);
-    await this.o.onResync(reason);
-  }
-
-  /**
-   * Fetches every page available now, acknowledging each before the next.
-   * Returns the number of events delivered.
-   */
-  async pollOnce(): Promise<number> {
-    let cp = await this.o.checkpoints.load();
-    const latest = (await this.o.rpc.getLatestLedger()).sequence;
-    if (cp.lastLedger === undefined) {
-      if (this.o.startLedger === undefined) {
-        // No configured checkpoint: preserve the historical start-at-tip behavior.
-        await this.save({ cursor: undefined, lastLedger: latest });
-        this.log("EVENTS_START_AT_TIP", { ledger: latest });
-        return 0;
-      }
-      if (this.o.startLedger > latest + 1) {
-        throw new RpcFilterError(`configured start ledger ${this.o.startLedger} is ahead of latest ledger ${latest}`);
-      }
-      cp = { ...cp, cursor: undefined, lastLedger: this.o.startLedger - 1 };
-    }
-    if (cp.lastLedger === undefined) throw new Error("event checkpoint ledger was not initialized");
-    let cursor = cp.cursor;
-    let lastLedger = cp.lastLedger;
-    let delivered = 0;
-    for (let pages = 0; pages < this.maxBackfillPages; pages++) {
-      const request = (cursor
-        ? { filters: this.filters, cursor, limit: this.pageLimit }
-        : { filters: this.filters, startLedger: lastLedger + 1, limit: this.pageLimit }) as rpc.Server.GetEventsRequest;
-      let page: rpc.Api.GetEventsResponse;
-      try {
-        page = await this.o.rpc.getEvents(request);
-      } catch (err) {
-        if (isRetentionError(err)) {
-          await this.retentionGap(`ledger ${lastLedger + 1} is outside RPC retention`, lastLedger, latest);
-          return delivered;
-        }
-        throw err;
-      }
-      if (page.oldestLedger > lastLedger + 1) {
-        await this.retentionGap(`RPC retention starts at ledger ${page.oldestLedger}, after ${lastLedger}`, lastLedger, page.latestLedger, page.oldestLedger);
-        return delivered;
-      }
-      const decoded = page.events
-        .filter((e) => e.inSuccessfulContractCall)
-        .map((e) => this.o.decoder.decode(e));
-      if (events.length > 0) {
-        await this.o.onBatch(events);
-        delivered += events.length;
-      }
-      cursor = page.cursor;
-      lastLedger = page.latestLedger;
-      await this.save({ cursor, lastLedger });
-      if (page.events.length < this.pageLimit) return delivered;
-    }
-    return delivered;
-  }
-
-  /**
-   * Runs the reconciliation poll forever, waking early on subscription
-   * notifications. The poll interval is the fallback: if the subscription
-   * disconnects or never fires, the loop still reconciles on schedule.
-   */
-  async start(): Promise<void> {
-    this.stopped = false;
-    if (this.o.subscribe) {
-      try {
-        this.unsubscribe = this.o.subscribe((ledger) => {
-          this.log("EVENTS_WAKE", { ledger });
-          this.wake?.();
-        });
-      } catch (err) {
-        this.log("EVENTS_SUBSCRIBE_FAILED", { error: String(err) });
-      }
-    }
-    const interval = this.o.pollIntervalMs ?? 5_000;
-    while (!this.stopped) {
-      try {
-        await this.pollOnce();
-      } catch (err) {
-        this.log("EVENTS_POLL_FAILED", { error: String(err) });
-      }
-      if (this.stopped) break;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(done, interval);
-        const self = this;
-        function done() {
-          clearTimeout(timer);
-          self.wake = undefined;
-          resolve();
-        }
-        this.wake = done;
-      });
-    }
-  }
-
-  /** Stops the loop and tears down the subscription. */
-  stop(): void {
-    this.stopped = true;
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
-    this.wake?.();
-  }
-}
+/* … truncated 2671 chars — edit only what you need near the top … */

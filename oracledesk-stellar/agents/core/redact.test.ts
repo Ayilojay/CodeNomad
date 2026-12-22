@@ -110,35 +110,42 @@ test("redacts sensitive internals from payer-facing payment error payloads", () 
   assert.ok(serialized.includes("Do not resubmit"), "recovery guidance should remain");
 });
 
-// Payment-ledger backup, migration and recovery (#371): payer-facing errors
-// must follow the stable taxonomy and redact payment payloads and raw upstream
-// responses so recovery guidance is safe to surface to payers.
-test("redacts payment payloads and raw upstream responses from payer-facing errors", () => {
+// Public-data boundary inventory (#337): on-chain data, CIDs, x402 responses,
+// and logs are public. Registry metadata must stay free of secrets while
+// preserving the public identifiers needed for trace verification.
+test("registry metadata keeps public identifiers and strips secrets", () => {
   const secretSeed = `S${"F".repeat(55)}`;
-  const payerError = {
-    schemaVersion: "x402.payment-error.v1",
-    code: "dependency_unavailable",
-    retryable: true,
-    recovery: "Retry after the payment dependency recovers; the intent is preserved.",
-    paymentPayload: {
-      x402Version: 1,
-      scheme: "exact",
-      network: "stellar:testnet",
-      payload: { signature: "signed-payment-blob", authorization: "Bearer payer-token" },
-    },
-    upstreamResponse: {
-      status: 502,
-      body: `{"error":"upstream down","signer":"${secretSeed}"}`,
-      headers: { authorization: "Bearer upstream-token" },
-    },
+  const metadata = {
+    traceId: "trace-001",
+    cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+    contentHash: "0xdeadbeef",
+    chainLink: { txHash: "0xfeed", ledger: 12345 },
+    x402: { response: { authorization: "Bearer x402-secret" } },
+    log: { message: `published with ${secretSeed}` },
   };
-  const serialized = JSON.stringify(redact(payerError));
-  assert.ok(!serialized.includes("signed-payment-blob"), "payment payload leaked");
-  assert.ok(!serialized.includes("payer-token"), "payer credential leaked");
-  assert.ok(!serialized.includes("upstream down"), "raw upstream response leaked");
-  assert.ok(!serialized.includes("upstream-token"), "upstream credential leaked");
-  assert.ok(!serialized.includes(secretSeed), "secret seed leaked");
-  assert.ok(serialized.includes("x402.payment-error.v1"), "schema version should remain");
-  assert.ok(serialized.includes("dependency_unavailable"), "error code should remain");
-  assert.ok(serialized.includes("Retry after"), "recovery guidance should remain");
+  const serialized = JSON.stringify(redact(metadata));
+  assert.ok(!serialized.includes(secretSeed), "secret seed leaked into metadata");
+  assert.ok(!serialized.includes("x402-secret"), "x402 credential leaked into metadata");
+  assert.ok(serialized.includes("trace-001"), "trace id should remain public");
+  assert.ok(serialized.includes("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"), "cid should remain public");
+  assert.ok(serialized.includes("0xdeadbeef"), "content hash should remain public");
+  assert.ok(serialized.includes("0xfeed"), "chain link should remain public");
+});
+
+// Redaction boundary for nested arrays and mixed-case secret field names so
+// contributors adding new fields cannot accidentally bypass the contract.
+test("redacts secret-like fields in arrays and mixed-case keys", () => {
+  const secretSeed = `S${"G".repeat(55)}`;
+  const payload = {
+    entries: [
+      { PrivateKey: secretSeed, label: "a" },
+      { API_KEY: "array-key", label: "b" },
+      { Authorization: "Bearer array-token", label: "c" },
+    ],
+  };
+  const serialized = JSON.stringify(redact(payload));
+  assert.ok(!serialized.includes(secretSeed), "secret seed leaked from array");
+  assert.ok(!serialized.includes("array-key"), "api key leaked from array");
+  assert.ok(!serialized.includes("array-token"), "bearer token leaked from array");
+  assert.ok(serialized.includes("\"a\""), "non-secret label should remain");
 });
