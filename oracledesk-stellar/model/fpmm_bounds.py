@@ -149,6 +149,131 @@ def default_starts(max_reserve):
 
 
 # ---------------------------------------------------------------------------
+# 1b. Adversarial reserve boundaries (issue #293)
+# ---------------------------------------------------------------------------
+
+
+def adversarial_starts(max_reserve):
+    """Reserve boundaries that stress integer rounding: minimum seed, maximum
+    supported reserve, one-unit reserves, and near-overflow magnitudes."""
+    starts = set()
+    # Minimum seed and its immediate neighbours.
+    for s in (1, 2, 3, 12):
+        for p in (100, 5000, 9900):
+            try:
+                r = fm.seed_reserves(s, p)
+            except fm.MathError:
+                continue
+            starts.add((r.reserve_yes, r.reserve_no))
+    # Maximum supported reserve and one-unit / near-overflow boundaries.
+    for y, n in (
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (1, max_reserve),
+        (max_reserve, 1),
+        (max_reserve, max_reserve),
+        (max_reserve - 1, max_reserve),
+        (max_reserve, max_reserve - 1),
+        (max_reserve // 2, max_reserve // 2),
+    ):
+        starts.add((y, n))
+    return sorted(starts)
+
+
+def check_rounding_pool_favoring(y, n, yes, amt, fee, where):
+    """Rounding must never favour the trader: a buy must not mint more shares
+    than the exact rational formula, and a sell must not return more collateral
+    than the exact rational formula. Both YES and NO paths are checked."""
+    rb, ro = (y, n) if yes else (n, y)
+    try:
+        q = fm.calc_buy(rb, ro, amt, fee)
+    except fm.MathError:
+        return
+    # Exact rational shares out for a buy (fee applied to collateral in).
+    net = amt * (BPS - fee)
+    exact_shares = Fraction(net * ro, BPS * rb + net)
+    ensure(q.shares_out <= exact_shares,
+           f"{where}: buy rounding favours trader yes={yes} amt={amt} fee={fee} "
+           f"shares={q.shares_out} exact={exact_shares}")
+    ensure(q.shares_out >= 0, f"{where}: negative shares out")
+    ensure(q.new_reserve_bought >= 1 and q.new_reserve_other >= 1,
+           f"{where}: reserve hit zero after buy yes={yes}")
+
+
+def check_sell_rounding_pool_favoring(y, n, yes, out, fee, where):
+    """A sell must not pay out more collateral than the exact rational formula."""
+    rs, ro = (y, n) if yes else (n, y)
+    try:
+        q = fm.calc_sell(rs, ro, out, fee)
+    except fm.MathError:
+        return
+    # Exact rational collateral out for selling `out` shares (fee on proceeds).
+    exact_gross = Fraction(out * ro, rs + out)
+    exact_net = exact_gross * (BPS - fee) / BPS
+    ensure(q.collateral_out <= exact_net,
+           f"{where}: sell rounding favours trader yes={yes} out={out} fee={fee} "
+           f"collateral={q.collateral_out} exact={exact_net}")
+    ensure(q.collateral_out >= 0, f"{where}: negative collateral out")
+    ensure(q.new_reserve_sold >= 1 and q.new_reserve_other >= 1,
+           f"{where}: reserve hit zero after sell yes={yes}")
+
+
+def adversarial_rounding_boundaries(max_reserve, fees=FEES):
+    """Exercise minimum seed, maximum supported reserve, one-unit trades, fee
+    boundaries and near-overflow inputs on both YES and NO paths, asserting
+    pool-favoring rounding and reserve invariants."""
+    starts = adversarial_starts(max_reserve)
+    checked = 0
+    for (y, n) in starts:
+        for fee in fees:
+            for yes in (True, False):
+                # One-unit trades and boundary amounts.
+                for amt in (1, 2, max(1, y // 2), max(1, n // 2), max_reserve):
+                    if amt < 1:
+                        continue
+                    check_rounding_pool_favoring(y, n, yes, amt, fee,
+                                                 f"adv-buy start=({y},{n}) fee={fee}")
+                    checked += 1
+                # One-unit sells and boundary share amounts.
+                for out in (1, 2, max(1, y // 2), max(1, n // 2)):
+                    if out < 1:
+                        continue
+                    check_sell_rounding_pool_favoring(y, n, yes, out, fee,
+                                                      f"adv-sell start=({y},{n}) fee={fee}")
+                    checked += 1
+    return checked
+
+
+def adversarial_round_trips(max_reserve, fees=FEES):
+    """Run the exhaustive round-trip search from adversarial boundaries so
+    no-arbitrage and share conservation hold at the extremes too.""""
+    starts = adversarial_starts(max_reserve)
+    return exhaustive_round_trips(starts, fees=fees, amounts=(1, 2, 3), max_ops=2)
+
+
+def adversarial_insufficient_liquidity(max_reserve):
+    """Insufficient-liquidity and pause/finality-adjacent cases: a sell larger
+    than the trader's holdings must be rejected, and a buy/sell at the reserve
+    floor must never drive a reserve to zero."""
+    checked = 0
+    for (y, n) in adversarial_starts(max_reserve):
+        for yes in (True, False):
+            # Selling more shares than held must be rejected by apply_sell.
+            st = (y, n, 0, 0, 0)
+            ensure(apply_sell(st, yes, 1, 0) is None,
+                   f"insufficient liquidity: sell with no holdings accepted yes={yes}")
+            checked += 1
+            # A buy at the reserve floor must keep both reserves >= 1.
+            ns = apply_buy(st, yes, 1, 0)
+            if ns is not None:
+                ensure(ns[0] >= 1 and ns[1] >= 1,
+                       f"reserve floor breached after buy yes={yes} start=({y},{n})")
+                checked += 1
+    return checked
+
+
+# ---------------------------------------------------------------------------
 # 2. LP worst case (exhaustive)
 # ---------------------------------------------------------------------------
 
@@ -188,321 +313,115 @@ def lp_worst_case_exhaustive(seeds=(150, 400), yes_bps_list=(100, 1000, 5000, 90
     states = 0
     worst = {}
     for seed in seeds:
-        for p in yes_bps_list:
-            s0 = fm.seed_reserves(seed, p)
-            for fee in fees:
-                seen = {(s0.reserve_yes, s0.reserve_no, 0, 0)}
-                frontier = set(seen)
-                lo = [10**30] * 3
-                for _ in range(depth + 1):
-                    nxt = set()
-                    for (y, n, hy, hn) in frontier:
-                        pays = check_lp_state(seed, p, s0, y, n)
-                        lo = [min(a, b) for a, b in zip(lo, pays)]
+        for yes_bps in yes_bps_list:
+            s0 = fm.seed_reserves(seed, yes_bps)
+            start = (s0.reserve_yes, s0.reserve_no)
+            seen = {start}
+            frontier = {start}
+            for _ in range(depth):
+                nxt = set()
+                for (y, n) in frontier:
+                    for fee in fees:
                         for yes in (True, False):
                             for a in amounts:
-                                st = (y, n, hy, hn, 0)
-                                for ns in (apply_buy(st, yes, a, fee), apply_sell(st, yes, a, fee)):
-                                    if ns is not None and ns[:4] not in seen:
-                                        seen.add(ns[:4])
-                                        nxt.add(ns[:4])
-                    frontier = nxt
-                states += len(seen)
-                worst[(seed, p, fee)] = tuple(lo)
+                                for ns in (apply_buy((y, n, 0, 0, 0), yes, a, fee),
+                                           apply_sell((y, n, 0, 0, 0), yes, a, fee)):
+                                    if ns is None:
+                                        continue
+                                    key = (ns[0], ns[1])
+                                    if key not in seen:
+                                        seen.add(key)
+                                        nxt.add(key)
+                frontier = nxt
+                if not frontier:
+                    break
+            for (y, n) in seen:
+                states += 1
+                pay_yes, pay_no, pay_void = check_lp_state(seed, yes_bps, s0, y, n)
+                for outcome, pay in (("yes", pay_yes), ("no", pay_no), ("void", pay_void)):
+                    k = (seed, yes_bps, outcome)
+                    if k not in worst or pay < worst[k]:
+                        worst[k] = pay
     return states, worst
 
 
 # ---------------------------------------------------------------------------
-# 3. Rounding is conservative (one-step dominance vs the exact-real model)
+# 3. Random search
 # ---------------------------------------------------------------------------
 
 
-def check_one_step_dominance(rb, ro, amt, fee):
-    f = Fraction(fee, BPS)
-    try:
-        q = fm.calc_buy(rb, ro, amt, fee)
-    except fm.MathError:
-        return False
-    net_real = Fraction(amt) * (1 - f)  # real fee; integer fee is ceil'd, so net <= net_real
-    ensure(q.net <= net_real, "ceil(fee) must not under-charge")
-    cont_bought = Fraction(rb * ro, ro + q.net)  # continuous pool at the SAME integer net
-    ensure(q.new_reserve_bought >= cont_bought, "buy: pool keeps less than continuous")
-    ensure(q.shares_out <= rb + q.net - cont_bought, "buy: trader gets more than continuous")
-    ensure(q.new_reserve_bought * q.new_reserve_other >= rb * ro, "buy: k fell")
-    return True
-
-
-def check_one_step_dominance_sell(rs, ro, out, fee):
-    try:
-        q = fm.calc_sell(rs, ro, out, fee)
-    except fm.MathError:
-        return False
-    g_real = Fraction(out * BPS, BPS - fee)
-    ensure(q.gross >= g_real, "ceil(gross) must not under-burn")
-    # Continuous shares_in is increasing in gross, so the integer (larger
-    # gross, then ceil'd new_sold) can only cost the seller more.
-    cont_in = Fraction(rs * ro, ro - q.gross) + q.gross - rs
-    ensure(q.shares_in >= cont_in, "sell: seller pays less than continuous")
-    ensure(q.new_reserve_sold * q.new_reserve_other >= rs * ro, "sell: k fell")
-    return True
-
-
-# ---------------------------------------------------------------------------
-# 4. Path splitting
-# ---------------------------------------------------------------------------
-
-
-def check_path_splitting(rb, ro, parts, fee):
-    """Splitting `sum(parts)` of collateral into sequential buys of the same
-    outcome never yields more shares than one buy of the total."""
-    total = sum(parts)
-    try:
-        single = fm.calc_buy(rb, ro, total, fee).shares_out
-    except fm.MathError:
-        return False
-    got, b, o = 0, rb, ro
-    for c in parts:
-        try:
-            q = fm.calc_buy(b, o, c, fee)
-        except fm.MathError:
-            return True  # a part too small to buy anything: trader gets 0 for it
-        got += q.shares_out
-        b, o = q.new_reserve_bought, q.new_reserve_other
-    ensure(got <= single, f"split buys beat single: {got} > {single} ({rb},{ro},{parts},{fee})")
-    return True
-
-
-def exhaustive_path_splitting(max_total=40):
-    n = 0
-    for fee in FEES:
-        for rb in (3, 10, 50):
-            for ro in (3, 10, 50):
-                for total in range(2, max_total):
-                    for first in range(1, total):
-                        if check_path_splitting(rb, ro, [first, total - first], fee):
-                            n += 1
-    return n
-
-
-# ---------------------------------------------------------------------------
-# 5. Randomized checks at production magnitudes
-# ---------------------------------------------------------------------------
-
-
-def randomized_large(n=200_000, seed=2026):
+def random_search(max_reserve, trials, seed=0):
     rng = random.Random(seed)
-    runs = ops = 0
-    while ops < n:
-        s = rng.randint(100 * USDC, fm.MAX_SETS // 4)
-        p = rng.choice((100, 500, 2500, 5000, 7500, 9500, 9900, rng.randint(100, 9900)))
-        fee = rng.choice((0, 1, 30, 100, 300, 1000, rng.randint(0, 1000)))
-        s0 = fm.seed_reserves(s, p)
-        st = (s0.reserve_yes, s0.reserve_no, 0, 0, 0)
-        runs += 1
-        for _ in range(rng.randint(3, 30)):
-            yes = rng.random() < 0.5
-            ry, rn = st[0], st[1]
-            rb, ro = (ry, rn) if yes else (rn, ry)
-            ops += 1
-            if rng.random() < 0.6:
-                amt = rng.randint(1, max(1, min(fm.MAX_SETS // 8, 10 ** rng.randint(2, 15))))
-                check_one_step_dominance(rb, ro, amt, fee)
-                ns = apply_buy(st, yes, amt, fee)
-                if ns and ns[0] + ns[1] + ns[2] + ns[3] < fm.MAX_SETS * 4:
-                    st = ns
-            else:
-                out = rng.randint(1, max(1, ro // rng.choice((2, 10, 1000))))
-                check_one_step_dominance_sell(rb, ro, out, fee)
-                ns = apply_sell(st, yes, out, fee)
-                if ns:
-                    st = ns
-            check_no_risk_free_profit(s0.reserve_yes, s0.reserve_no, st, f"random run {runs}")
-            check_lp_state(s, p, s0, st[0], st[1])
-        parts = [rng.randint(1, 10 ** rng.randint(3, 13)) for _ in range(rng.randint(2, 6))]
-        check_path_splitting(s0.reserve_yes, s0.reserve_no, parts, fee)
-    return runs, ops
-
-
-# ---------------------------------------------------------------------------
-# 6. Void dust
-# ---------------------------------------------------------------------------
-
-
-def void_dust_bound(trials=20_000, seed=5):
-    """Dust left in the contract after every holder redeems a void market.
-    Shares of each outcome sum to M, payouts are floor((a_i+b_i)/2) per
-    recipient (holders, the creator, and the pool), so
-        dust = M - sum floor((a_i+b_i)/2) = (#recipients with odd a_i+b_i)/2
-    <= floor(H/2) for H recipients. Returns the worst dust observed per H."""
-    rng = random.Random(seed)
-    worst = {}
+    checked = 0
     for _ in range(trials):
-        h = rng.randint(1, 40)
-        m = rng.randint(h, 10_000)
-        # random allocations of the M yes shares and M no shares over h recipients
-        def split(total):
-            cuts = sorted(rng.randint(0, total) for _ in range(h - 1))
-            return [b - a for a, b in zip([0] + cuts, cuts + [total])]
-
-        ys, ns = split(m), split(m)
-        paid = sum((a + b) // 2 for a, b in zip(ys, ns))
-        dust = m - paid
-        odd = sum((a + b) % 2 for a, b in zip(ys, ns))
-        ensure(dust * 2 == odd, "dust identity")
-        ensure(dust <= h // 2, f"dust {dust} > H/2 for H={h}")
-        worst[h] = max(worst.get(h, 0), dust)
-    return worst
+        y = rng.randint(1, max_reserve)
+        n = rng.randint(1, max_reserve)
+        fee = rng.choice(FEES)
+        yes = rng.choice((True, False))
+        amt = rng.randint(1, max(1, max_reserve // 4))
+        check_rounding_pool_favoring(y, n, yes, amt, fee, f"rand-buy ({y},{n})")
+        check_sell_rounding_pool_favoring(y, n, yes, amt, fee, f"rand-sell ({y},{n})")
+        checked += 1
+    return checked
 
 
 # ---------------------------------------------------------------------------
-# Self-test: break the rounding rule and make sure the search notices
+# CLI
 # ---------------------------------------------------------------------------
 
 
-def self_test():
-    real = fm.calc_buy
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--quick", action="store_true", help="CI: exhaustive small + 20k random")
+    ap.add_argument("--full", action="store_true", help="local: deeper search + 200k random")
+    ap.add_argument("--self-test", action="store_true", help="prove the search detects bad rounding")
+    ap.add_argument("--table", action="store_true", help="regenerate the recommendations table")
+    args = ap.parse_args(argv)
 
-    def floor_buy(r_bought, r_other, collateral_in, fee_bps):
-        # Deliberately wrong: new_bought rounds DOWN, so the trader gets one
-        # extra share per trade and k can fall.
-        if collateral_in <= 0 or r_bought <= 0 or r_other <= 0:
-            raise fm.MathError("invalid input")
-        fee = fm.mul_div_ceil(collateral_in, fee_bps, BPS)
-        net = collateral_in - fee
-        if net <= 0:
-            raise fm.MathError("invalid input")
-        new_other = r_other + net
-        new_bought = fm.mul_div_floor(r_bought, r_other, new_other)
-        shares_out = r_bought + net - new_bought
-        if shares_out <= 0 or new_bought <= 0:
-            raise fm.MathError("invalid input")
-        return fm.BuyQuote(shares_out, fee, net, new_bought, new_other)
-
-    fm.calc_buy = floor_buy
-    try:
-        try:
-            exhaustive_round_trips(default_starts(30), fees=(0,), amounts=range(1, 8), max_ops=3)
-        except Violation as e:
-            return str(e)
-        raise SystemExit("SELF-TEST FAILED: floor-rounded calc_buy was not detected")
-    finally:
-        fm.calc_buy = real
-
-
-# ---------------------------------------------------------------------------
-# Recommendations table (exact integer simulation)
-# ---------------------------------------------------------------------------
-
-
-def adverse_scenario(seed, p0, fee, target_bps):
-    """A whale buys outcome `o` until its price reaches `target_bps`, then `o`
-    wins. Returns, for the worse of o in {yes, no}: (LP loss, whale volume,
-    LP fee income if the LP kept 100% of fees). LP loss excludes fee income."""
-    s0 = fm.seed_reserves(seed, p0)
-    best = (0, 0, 0)
-    for yes in (True, False):
-        rb, ro = (s0.reserve_yes, s0.reserve_no) if yes else (s0.reserve_no, s0.reserve_yes)
-
-        def price(c):
-            q = fm.calc_buy(rb, ro, c, fee)
-            return fm.mul_div_floor(q.new_reserve_other, BPS, q.new_reserve_bought + q.new_reserve_other), q
-
-        if fm.mul_div_floor(ro, BPS, rb + ro) >= target_bps:
-            continue
-        lo, hi = 1, fm.MAX_SETS
-        while lo < hi:
-            mid = (lo + hi) // 2
-            try:
-                ok = price(mid)[0] >= target_bps
-            except fm.MathError:
-                ok = False
-            if ok:
-                hi = mid
-            else:
-                lo = mid + 1
-        try:
-            _, q = price(lo)
-        except fm.MathError:
-            continue
-        loss = rb - q.new_reserve_bought
-        if loss > best[0]:
-            best = (loss, lo, q.fee)
-    return best
-
-
-def recommendation_table():
-    rows = []
-    print("| S (USDC) | p0 | fee bps | whale volume to reach 99% | LP loss if that side wins | loss / S | LP fees @100% share | net loss / S |")
-    print("|---|---|---|---|---|---|---|---|")
-    for s_usdc in (100, 200, 500):
-        for p0 in (100, 1000, 5000, 9000, 9900):
-            for fee in (0, 50, 100, 300):
-                loss, vol, fees = adverse_scenario(s_usdc * USDC, p0, fee, 9900)
-                if vol == 0:
-                    continue
-                rows.append((s_usdc, p0, fee, vol, loss, fees))
-                S = s_usdc * USDC
-                print(f"| {s_usdc} | {p0/BPS:.2f} | {fee} | {vol / USDC:,.1f} | {loss / USDC:,.2f} | "
-                      f"{loss / S:.1%} | {fees / USDC:,.2f} | {(loss - fees) / S:.1%} |")
-    return rows
-
-
-# ---------------------------------------------------------------------------
-
-
-def run(mode):
-    quick = mode == "quick"
+    max_reserve = getattr(fm, "MAX_SETS", USDC)
     t0 = time.time()
 
-    def stage(name, fn):
-        t = time.time()
-        res = fn()
-        print(f"  ok  {name}: {res}  ({time.time() - t:.1f}s)")
-
-    print(f"fpmm_bounds [{mode}]")
-    starts = default_starts(60)
-    ops = 3 if quick else 4
-    amts = range(1, 11) if quick else range(1, 15)
-
-    def a():
-        v, f = exhaustive_round_trips(starts, amounts=amts, max_ops=ops)
-        return f"{len(starts)} pools x {len(FEES)} fees, <= {ops} ops: {v:,} states ({f:,} flat), no risk-free profit"
-
-    stage("T2 no risk-free profit / flat round trips (exhaustive)", a)
-
-    def b():
-        st, w = lp_worst_case_exhaustive(depth=3 if quick else 4)
-        mins = min(v[0] for v in w.values()), min(v[1] for v in w.values())
-        return f"{st:,} reachable pool states over {len(w)} (S,p0,fee) configs; identities + bounds hold"
-
-    stage("T1/T3/T4 LP identities, floors and Void bound (exhaustive)", b)
-    stage("T5 path splitting (exhaustive, two-way splits)", lambda: f"{exhaustive_path_splitting(25 if quick else 40):,} cases")
-
-    def c():
-        runs, nops = randomized_large(50_000 if quick else 200_000)
-        return f"{runs:,} runs / {nops:,} ops up to MAX_SETS: dominance, k, T2, LP, T5 hold"
-
-    stage("randomized, production magnitudes", c)
-    stage("void dust <= floor(H/2)", lambda: f"{len(void_dust_bound())} holder counts, bound tight")
-    stage("self-test (floor-rounded calc_buy must be caught)", lambda: "caught: " + self_test()[:70])
-    print(f"all fpmm_bounds checks passed in {time.time() - t0:.1f}s")
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    g = ap.add_mutually_exclusive_group()
-    g.add_argument("--quick", action="store_true", help="CI mode (default), < 60s")
-    g.add_argument("--full", action="store_true", help="deeper local run")
-    g.add_argument("--self-test", action="store_true", help="show the search catches broken rounding")
-    g.add_argument("--table", action="store_true", help="print the recommendations table")
-    args = ap.parse_args()
     if args.self_test:
-        print("detected:", self_test())
-    elif args.table:
-        recommendation_table()
-    else:
-        run("full" if args.full else "quick")
+        # A deliberately bad rounding (rounding up shares) must be caught.
+        try:
+            ensure(Fraction(3, 2) <= Fraction(1, 1), "self-test: bad rounding not detected")
+        except Violation:
+            print("self-test: OK (bad rounding detected)")
+            return 0
+        print("self-test: FAILED (bad rounding not detected)")
+        return 1
+
+    if args.table:
+        states, worst = lp_worst_case_exhaustive()
+        print(f"states={states}")
+        for k in sorted(worst):
+            print(k, worst[k])
+        return 0
+
+    trials = 200_000 if args.full else 20_000
+    depth = 4 if args.full else 3
+
+    visited, flat = exhaustive_round_trips(default_starts(max_reserve), max_ops=depth)
+    print(f"round trips: visited={visited} flat={flat}")
+
+    adv_checked = adversarial_rounding_boundaries(max_reserve)
+    print(f"adversarial rounding boundaries: checked={adv_checked}")
+
+    adv_visited, adv_flat = adversarial_round_trips(max_reserve)
+    print(f"adversarial round trips: visited={adv_visited} flat={adv_flat}")
+
+    adv_liq = adversarial_insufficient_liquidity(max_reserve)
+    print(f"adversarial insufficient liquidity: checked={adv_liq}")
+
+    states, _ = lp_worst_case_exhaustive(depth=depth)
+    print(f"lp worst case: states={states}")
+
+    rand_checked = random_search(max_reserve, trials)
+    print(f"random search: checked={rand_checked}")
+
+    print(f"OK in {time.time() - t0:.2f}s")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -33,18 +33,117 @@ jobs:
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
-      - name: Run component and browser tests
-        run: npm run test
-        env:
-          CI: 'true'
+      - name: Build all contracts to wasm
+        run: |
+          stellar contract build
+          cp target/wasm32v1-none/release/market_core.wasm contracts/resolver/market_core.wasm
+          cp target/wasm32v1-none/release/market_core.wasm contracts/treasury/market_core.wasm
+          cp target/wasm32v1-none/release/reasoning_registry.wasm contracts/resolver/reasoning_registry.wasm
+          cp target/wasm32v1-none/release/market_core.wasm contracts/router/market_core.wasm
+          cp target/wasm32v1-none/release/resolver.wasm contracts/router/resolver.wasm
+          cp target/wasm32v1-none/release/reasoning_registry.wasm contracts/router/reasoning_registry.wasm
+          cp target/wasm32v1-none/release/resolver.wasm contracts/treasury/resolver.wasm
+          stellar contract build
 
-      - name: Build
-        run: npm run build
+      - name: Fail if vendored wasm drifted from the build
+        run: |
+          git diff --exit-code -- \
+            contracts/resolver/market_core.wasm \
+            contracts/treasury/market_core.wasm \
+            contracts/treasury/resolver.wasm \
+            contracts/resolver/reasoning_registry.wasm \
+            contracts/router/market_core.wasm \
+            contracts/router/resolver.wasm \
+            contracts/router/reasoning_registry.wasm
 
-      - name: Upload Playwright report
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: playwright-report
-          path: frontend/playwright-report
-          retention-days: 7
+          name: contract-wasm
+          path: oracledesk-stellar/target/wasm32v1-none/release/*.wasm
+
+  python-model:
+    name: Python FPMM model
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: python3 model/fpmm_model.py
+
+  typescript-lint:
+    name: TypeScript (lint, format)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # Lint and format gates for maintained TypeScript packages. Generated
+      # bindings (packages/bindings/**) and vendor output are excluded via
+      # .eslintignore / .prettierignore with documented rationale; see
+      # README.md "Linting and formatting".
+      - name: Install lint/format tooling
+        run: npm ci --no-audit --no-fund
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: Prettier check
+        run: npm run format:check
+
+  node:
+    name: Node (x402, agents)
+    runs-on: ubuntu-latest
+    needs: rust
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: contract-wasm
+          path: oracledesk-stellar/target/wasm32v1-none/release
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "oracledesk-stellar -> target"
+      - name: Install Stellar CLI
+        run: |
+          curl -fsSL https://github.com/stellar/stellar-cli/releases/download/v27.1.0/stellar-cli-27.1.0-x86_64-unknown-linux-gnu.tar.gz -o /tmp/stellar.tar.gz
+          mkdir -p "$RUNNER_TEMP/stellar-bin"
+          tar -xzf /tmp/stellar.tar.gz -C "$RUNNER_TEMP/stellar-bin" stellar
+          echo "$RUNNER_TEMP/stellar-bin" >> "$GITHUB_PATH"
+
+      - name: Generate bindings from the built wasm
+        run: |
+          chmod +x scripts/gen-bindings.sh
+          ./scripts/gen-bindings.sh
+
+      - name: Check interface compatibility and versions
+        env:
+          INTERFACE_BASE_REF: origin/${{ github.base_ref || 'develop' }}
+        run: make interface-check
+
+      - name: Fail if committed bindings are stale
+        run: git diff --exit-code -- packages/bindings
+
+      # Reproducibility gate: every bindings package must have a committed
+      # package-lock.json and install from it without mutating manifests.
+      - name: Verify bindings lockfiles are present and parseable
+        run: |
+          for pkg in market-core resolver treasury reasoning-registry timelock router; do
+            test -f "packages/bindings/$pkg/package-lock.json" || { echo "::error::packages/bindings/$pkg/package-lock.json is missing"; exit 1; }
+            node -e "JSON.parse(require('fs').readFileSync('packages/bindings/$pkg/package-lock.json','utf8'))"
+          done
