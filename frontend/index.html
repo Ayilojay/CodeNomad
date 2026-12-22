@@ -13,12 +13,13 @@
       <a class="wordmark" href="/" aria-label="CodeNomad home"><span class="mark">C</span> CodeNomad</a>
       <div class="network"><span class="pulse"></span> <span id="network-label">Stellar testnet</span> <span class="divider"></span> <span id="clock">--:--:--</span></div>
       <label class="network-select" for="network-select">Network
-        <select id="network-select" aria-label="Select network">
+        <select id="network-select" aria-label="Select network" aria-describedby="network-status">
           <option value="local">Local</option>
           <option value="testnet" selected>Testnet</option>
           <option value="future" disabled>Future (unavailable)</option>
         </select>
       </label>
+      <span id="network-status" class="network-status" role="status" aria-live="polite" data-state="idle"></span>
       <button class="wallet-button" id="wallet-button" type="button"><span class="wallet-dot"></span> Connect wallet</button>
     </header>
 
