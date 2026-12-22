@@ -265,6 +265,29 @@ jobs:
           path: target/wasm32-unknown-unknown/release/*.wasm
           if-no-files-found: error
 
+  typescript-lint:
+    # TypeScript lint/format gate (issue #417).
+    # Applies to maintained TS packages (agents, x402, SDK, frontend).
+    # Generated/vendor output is excluded via the shared config with
+    # documented rationale; no broad no-explicit-any churn.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint TypeScript packages
+        run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
   budget-tests:
     # Cross-contract resource-budget gate (see budget-tests/README.md).
     # Measures representative and maximum-size end-to-end paths (treasury,
@@ -288,3 +311,134 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+          key: ${{ runner.os }}-cargo-budget-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Download shipped WASM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: contract-wasm
+          path: target/wasm32-unknown-unknown/release
+
+      - name: Run resource-budget tests
+        # --test-threads=1 keeps metering deterministic across test cases.
+        run: cargo test -p budget-tests --locked -- --test-threads=1
+
+  deployment-drift:
+    # Testnet deployment drift gate (issue #415).
+    # Compares checked-in deployment manifests against live contract
+    # metadata and expected code/interface hashes. Reports drift only;
+    # never replaces addresses or submits transactions.
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download shipped WASM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: contract-wasm
+          path: target/wasm32-unknown-unknown/release
+
+      - name: Detect deployment drift
+        env:
+          STELLAR_NETWORK: testnet
+          STELLAR_RPC_URL: ${{ vars.STELLAR_TESTNET_RPC_URL }}
+          DEPLOYMENT_MANIFEST: deployments/testnet.json
+        run: |
+          set -euo pipefail
+          if [ ! -f "$DEPLOYMENT_MANIFEST" ]; then
+            echo "::error::Missing deployment manifest $DEPLOYMENT_MANIFEST; cannot verify testnet state."
+            exit 1
+          fi
+          if [ -z "${STELLAR_RPC_URL:-}" ]; then
+            echo "::error::STELLAR_TESTNET_RPC_URL is not configured; drift check cannot run."
+            exit 1
+          fi
+          # Drift detection is read-only: it compares manifest addresses and
+          # expected code/interface hashes against live contract metadata and
+          # fails the job on mismatch. It never writes addresses or submits
+          # transactions. Recovery is a manual, restartable re-run after the
+          # manifest or deployment is reconciled (see DEPLOYMENT_DRIFT.md).
+          cargo run --locked --bin deployment-drift -- \
+            --manifest "$DEPLOYMENT_MANIFEST" \
+            --network "$STELLAR_NETWORK" \
+            --rpc-url "$STELLAR_RPC_URL" \
+            --wasm-dir target/wasm32-unknown-unknown/release
+
+  runbook-check:
+    # Incident/recovery runbook gate (issue #416).
+    # Ensures the runbook exists and documents the required failure modes and
+    # prerequisites before testnet use. Read-only; never mutates state.
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify incident and recovery runbook
+        run: |
+          set -euo pipefail
+          runbook="docs/INCIDENT_RECOVERY_RUNBOOK.md"
+          if [ ! -f "$runbook" ]; then
+            echo "::error::Missing $runbook; incident recovery runbook is required."
+            exit 1
+          fi
+          missing=0
+          for section in "Containment" "key compromise" "Pausing" "reconciliation" "State corruption" "resumption" "Prerequisites" "Validation"; do
+            if ! grep -qi "$section" "$runbook"; then
+              echo "::error::Runbook missing required section: $section"
+              missing=$((missing + 1))
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::$missing required runbook section(s) missing."
+            exit 1
+          fi
+          echo "Incident and recovery runbook verified."
+
+  release-gate:
+    # Independent review gate for contract releases (see RELEASE_CHECKLIST.md).
+    # A release tag is only permitted when every checklist item has evidence.
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: contract-wasm
+          path: artifacts/contract-wasm
+
+      - name: Verify release checklist evidence
+        run: |
+          set -euo pipefail
+          checklist="RELEASE_CHECKLIST.md"
+          if [ ! -f "$checklist" ]; then
+            echo "::error::Missing $checklist; release tagging is blocked."
+            exit 1
+          fi
+
+          # Every checklist item must be marked as evidenced with [x].
+          # Unchecked items ([ ]) block release tagging.
+          missing=0
+          while IFS= read -r line; do
+            case "$line" in
+              "- [ ]"*)
+                echo "::error::Unresolved checklist item: ${line#- [ ] }"
+                missing=$((missing + 1))
+                ;;
+            esac
+          done < "$checklist"
+
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::$missing checklist item(s) lack evidence; release tagging is blocked."
+            exit 1
+          fi
+
+          # Confirm vendored WASM artifacts are present for the release.
+          if ! ls artifacts/contract-wasm/*.wasm >/dev/null 2>&1; then
+            echo "::error::No vendored WASM artifacts found; release tagging is blocked."
+            exit 1
+          fi
+
+          echo "Release checklist satisfied; tagging permitted."

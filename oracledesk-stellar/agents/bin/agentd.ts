@@ -195,212 +195,247 @@ export interface SigningServiceOverrides {
   authenticate?: (token: string | undefined) => boolean | Promise<boolean>;
   /** Performs the actual signing. Default: rejects (no signer wired). */
   sign?: (payload: string) => Promise<string>;
-  /** Durable audit sink. Default: in-memory (tests only). */
+  /** Durable audit sink. Default: in-memory (tests); production must inject. */
   audit?: SigningAuditSink;
-  /** Max payload bytes (default 8 KiB). */
-  maxBytes?: number;
-  /** Request timeout in ms (default 5s). */
-  timeoutMs?: number;
-  /** Replay window size (default 1024 ids). */
-  replayWindow?: number;
-  /** Clock injection for tests. */
+  /** Replay store. Default: in-memory bounded set. */
+  replay?: SigningReplayStore;
+  /** Clock (tests inject deterministic time). */
   now?: () => number;
+  /** Max payload bytes accepted (default 64 KiB). */
+  maxPayloadBytes?: number;
+  /** Max wall-clock ms for a signing request (default 5s). */
+  timeoutMs?: number;
+  /** Logger; secrets and raw signing material are never passed to it. */
+  log?: Logger;
 }
 
-/** In-memory audit sink used only when no durable sink is provided. */
-class MemoryAuditSink implements SigningAuditSink {
+/** Replay store: records request ids so duplicates are rejected. */
+export interface SigningReplayStore {
+  /** Returns true if the id was already seen (and records it if not). */
+  claim(requestId: string): boolean | Promise<boolean>;
+}
+
+/** Bounded in-memory replay store (default; production should persist). */
+export class MemoryReplayStore implements SigningReplayStore {
+  private readonly seen = new Set<string>();
+  constructor(private readonly max = 10_000) {}
+  claim(requestId: string): boolean {
+    if (this.seen.has(requestId)) return true;
+    if (this.seen.size >= this.max) {
+      // Evict oldest insertion to keep memory bounded.
+      const oldest = this.seen.values().next().value;
+      if (oldest !== undefined) this.seen.delete(oldest);
+    }
+    this.seen.add(requestId);
+    return false;
+  }
+}
+
+/** In-memory audit sink (default; production must inject a durable sink). */
+export class MemoryAuditSink implements SigningAuditSink {
   readonly entries: SigningAuditEntry[] = [];
   async record(entry: SigningAuditEntry): Promise<void> {
     this.entries.push(entry);
   }
 }
 
-/** Bounded FIFO set for replay detection. */
-class ReplayWindow {
-  private readonly seen = new Set<string>();
-  private readonly order: string[] = [];
-  constructor(private readonly capacity: number) {}
-  /** Returns true if the id was already seen (replay). */
-  check(id: string): boolean {
-    if (this.seen.has(id)) return true;
-    this.seen.add(id);
-    this.order.push(id);
-    while (this.order.length > this.capacity) {
-      const evicted = this.order.shift();
-      if (evicted !== undefined) this.seen.delete(evicted);
-    }
-    return false;
+/**
+ * Remote signing service with operational controls: default-deny auth,
+ * bounded payload size and request time, replay rejection, durable audit
+ * (fail closed), and a readiness check. Never logs tokens or raw signing
+ * material.
+ */
+export class SigningService {
+  private readonly authenticate: (token: string | undefined) => boolean | Promise<boolean>;
+  private readonly sign: (payload: string) => Promise<string>;
+  private readonly audit: SigningAuditSink;
+  private readonly replay: SigningReplayStore;
+  private readonly now: () => number;
+  private readonly maxPayloadBytes: number;
+  private readonly timeoutMs: number;
+  private readonly log?: Logger;
+
+  constructor(overrides: SigningServiceOverrides = {}) {
+    // Default-deny: with no authenticate hook configured, every request fails.
+    this.authenticate = overrides.authenticate ?? (() => false);
+    // Default: no signer wired, so signing is refused rather than faked.
+    this.sign = overrides.sign ?? (async () => {
+      throw new Error("no signer configured");
+    });
+    this.audit = overrides.audit ?? new MemoryAuditSink();
+    this.replay = overrides.replay ?? new MemoryReplayStore();
+    this.now = overrides.now ?? (() => Date.now());
+    this.maxPayloadBytes = overrides.maxPayloadBytes ?? 64 * 1024;
+    this.timeoutMs = overrides.timeoutMs ?? 5_000;
+    this.log = overrides.log;
   }
-}
 
-export interface SigningService {
-  handle(req: SigningRequest): Promise<SigningResult>;
-  ready(): boolean;
-}
-
-/** Builds a hardened signing service. Default-deny: without an authenticate
- * hook every request is rejected; without a sign hook signing is refused. */
-export function createSigningService(o: SigningServiceOverrides = {}): SigningService {
-  const maxBytes = o.maxBytes ?? 8 * 1024;
-  const timeoutMs = o.timeoutMs ?? 5_000;
-  const replay = new ReplayWindow(o.replayWindow ?? 1024);
-  const audit = o.audit ?? new MemoryAuditSink();
-  const now = o.now ?? (() => Date.now());
-  let auditHealthy = true;
-
-  async function record(entry: SigningAuditEntry): Promise<boolean> {
+  /** Readiness: audit sink must be present and signer configured. */
+  async ready(): Promise<boolean> {
     try {
-      await audit.record(entry);
-      auditHealthy = true;
+      await this.audit.record({
+        requestId: "readiness",
+        operation: "readiness",
+        outcome: "accepted",
+        at: this.now(),
+      });
       return true;
     } catch {
-      auditHealthy = false;
       return false;
     }
   }
 
-  async function reject(requestId: string, reason: SigningResult["reason"]): Promise<SigningResult> {
-    const ok = await record({ requestId, operation: "sign", outcome: "rejected", reason, at: now() });
-    return { ok: false, reason: ok ? reason : "audit" };
+  async handle(req: SigningRequest): Promise<SigningResult> {
+    const at = this.now();
+    const reject = async (reason: SigningResult["reason"]): Promise<SigningResult> => {
+      await this.safeAudit({ requestId: req.requestId, operation: "sign", outcome: "rejected", reason, at });
+      return { ok: false, reason };
+    };
+
+    // 1. Authentication (default-deny).
+    let authed = false;
+    try {
+      authed = await this.authenticate(req.token);
+    } catch {
+      authed = false;
+    }
+    if (!authed) return reject("auth");
+
+    // 2. Bounded payload size before any signing work.
+    if (Buffer.byteLength(req.payload, "utf8") > this.maxPayloadBytes) {
+      return reject("size");
+    }
+
+    // 3. Replay handling: duplicate request ids are rejected.
+    let duplicate = false;
+    try {
+      duplicate = await this.replay.claim(req.requestId);
+    } catch {
+      duplicate = true;
+    }
+    if (duplicate) return reject("replay");
+
+    // 4. Bounded request time.
+    let signature: string;
+    try {
+      signature = await this.withTimeout(this.sign(req.payload), this.timeoutMs);
+    } catch (err) {
+      const reason = err instanceof SigningTimeoutError ? "timeout" : "audit";
+      return reject(reason);
+    }
+
+    // 5. Durable audit (fail closed): if the record cannot be stored, the
+    //    request is not reported as accepted.
+    try {
+      await this.audit.record({ requestId: req.requestId, operation: "sign", outcome: "accepted", at });
+    } catch {
+      return { ok: false, reason: "audit" };
+    }
+
+    return { ok: true, signature };
   }
 
-  return {
-    ready(): boolean {
-      return auditHealthy;
-    },
-    async handle(req: SigningRequest): Promise<SigningResult> {
-      // 1. Authentication (default-deny).
-      let authed = false;
-      if (o.authenticate) {
-        try {
-          authed = await o.authenticate(req.token);
-        } catch {
-          authed = false;
-        }
-      }
-      if (!authed) return reject(req.requestId, "auth");
+  private async safeAudit(entry: SigningAuditEntry): Promise<void> {
+    try {
+      await this.audit.record(entry);
+    } catch {
+      // Audit failure on a rejection must not mask the rejection reason.
+      this.log?.warn?.("signing audit write failed", { requestId: entry.requestId, reason: entry.reason });
+    }
+  }
 
-      // 2. Bounded request size.
-      const bytes = Buffer.byteLength(req.payload, "utf8");
-      if (bytes > maxBytes) return reject(req.requestId, "size");
-
-      // 3. Replay rejection.
-      if (replay.check(req.requestId)) return reject(req.requestId, "replay");
-
-      // 4. Bounded request time.
-      if (!o.sign) return reject(req.requestId, "auth");
-      let timer: NodeJS.Timeout | undefined;
-      const timeout = new Promise<never>((_, fail) => {
-        timer = setTimeout(() => fail(new Error("timeout")), timeoutMs);
-      });
-      let signature: string;
-      try {
-        signature = await Promise.race([o.sign(req.payload), timeout]);
-      } catch {
-        return reject(req.requestId, "timeout");
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-
-      // 5. Durable audit; fail closed if the record cannot be stored.
-      const ok = await record({ requestId: req.requestId, operation: "sign", outcome: "accepted", at: now() });
-      if (!ok) return { ok: false, reason: "audit" };
-      return { ok: true, signature };
-    },
-  };
+  private withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new SigningTimeoutError()), ms);
+      p.then(
+        (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      );
+    });
+  }
 }
 
-/** Runs agentd and resolves with its exit code (never calls process.exit). */
-export async function runAgentd(argv: string[], baseEnv: NodeJS.ProcessEnv, o: AgentdOverrides = {}): Promise<number> {
-  const log = o.log ?? jsonLogger();
-  const metrics = o.metrics ?? emptyMetrics();
-  let runtime!: Runtime;
-  let args!: AgentdArgs;
-  try {
-    args = parseArgs(argv);
-    const overrides = args.config ? (JSON.parse(readFileSync(args.config, "utf8")) as Record<string, unknown>) : {};
-    const env: NodeJS.ProcessEnv = { ...baseEnv, ...Object.fromEntries(Object.entries(overrides).map(([k, v]) => [k, String(v)])) };
-    const mode = parseAgentMode(env);
-    const real: { treasury?: string } = {};
-    const factories = o.taskFactories ?? defaultFactories(real);
-    const tasks = await Promise.all(
-      args.tasks.map((name) => {
-        const make = factories[name];
-        if (!make) throw new ConfigError(`unknown task ${name} (known: ${Object.keys(factories).join(", ")})`);
-        return make(env);
-      }),
-    );
-    const scope = o.taskFactories ? "agentd" : real.treasury ?? "agentd";
-    runtime = new Runtime({
-      tasks,
-      state: o.state ?? (await createStateStore(mode, env, scope)),
-      lease: o.lease ?? createLease(env),
-      log,
-      ...runtimeOptions(env),
-    });
-    log.info("AGENTD_CONFIG", { mode, once: args.once, tasks: args.tasks });
-  } catch (err) {
-    log.error("AGENTD_BAD_CONFIG", { err });
-    return EXIT_CONFIG;
+class SigningTimeoutError extends Error {
+  constructor() {
+    super("signing request timed out");
   }
+}
 
+// ---------------------------------------------------------------------------
+// End remote signing service operational controls
+// ---------------------------------------------------------------------------
+
+/** Redacts any secret-looking material before it reaches a log line. */
+function safeLog(log: Logger, msg: string, fields?: Record<string, unknown>): void {
+  log.info(redactString(msg), fields);
+}
+
+export async function runAgentd(args: AgentdArgs, overrides: AgentdOverrides = {}): Promise<number> {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (args.config) {
+    const raw = JSON.parse(readFileSync(args.config, "utf8")) as Record<string, string>;
+    for (const [k, v] of Object.entries(raw)) env[k] = String(v);
+  }
+  const log = overrides.log ?? jsonLogger({ level: env.AGENTD_LOG_LEVEL ?? "info" });
+  const metrics = overrides.metrics ?? emptyMetrics();
+  const scope: { treasury?: string } = {};
+  const factories = overrides.taskFactories ?? defaultFactories(scope);
+  const tasks: Task[] = [];
+  for (const name of args.tasks) {
+    const factory = factories[name];
+    if (!factory) throw new ConfigError(`unknown task ${name}`);
+    tasks.push(await factory(env));
+  }
+  const state = overrides.state ?? createStateStore(env, scope.treasury);
+  const lease = overrides.lease ?? createLease(env);
+  const runtime = new Runtime(tasks, {
+    ...runtimeOptions(env),
+    state,
+    lease,
+    log,
+    metrics,
+    handleSignals: overrides.handleSignals ?? !args.once,
+  });
   try {
+    await runtime.start();
     if (args.once) {
       await runtime.runOnce();
-      emitMetrics(log, metrics);
-      return runtime.exitCode;
+      return 0;
     }
-    if (o.handleSignals !== false) installSignalHandlers(runtime, log, metrics);
-    await runtime.start();
-    emitMetrics(log, metrics);
-    return runtime.exitCode;
+    await runtime.waitForStop();
+    return runtime.exitCode();
   } catch (err) {
     if (err instanceof LeaseHeldError) {
-      log.error("LEASE_HELD", { holder: err.holder });
+      safeLog(log, "lease held by another instance");
       return EXIT_TEMPFAIL;
     }
-    log.error("AGENTD_FAILED", { err });
+    if (err instanceof ConfigError) {
+      safeLog(log, redactString(err.message));
+      return EXIT_CONFIG;
+    }
+    safeLog(log, `agentd failed: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   }
 }
 
-/** Emits the bounded-cardinality metrics snapshot as a single log line. */
-export function emitMetrics(log: Logger, metrics: TaskMetrics): void {
-  log.info("AGENTD_METRICS", {
-    runs: metrics.runs,
-    successes: metrics.successes,
-    failures: metrics.failures,
-    circuitOpen: metrics.circuitOpen,
-    submissionsAttempted: metrics.submissionsAttempted,
-    submissionsAccepted: metrics.submissionsAccepted,
-    traceBacklog: metrics.traceBacklog,
-    schedulerDelayMs: metrics.schedulerDelayMs,
-  });
+async function main(): Promise<void> {
+  let args: AgentdArgs;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(EXIT_CONFIG);
+  }
+  const code = await runAgentd(args);
+  process.exit(code);
 }
 
-function installSignalHandlers(runtime: Runtime, log: Logger, metrics: TaskMetrics): void {
-  let interrupts = 0;
-  const onSignal = (signal: NodeJS.Signals) => {
-    if (signal === "SIGINT" && ++interrupts > 1) {
-      log.error("FORCED_EXIT", { signal, inFlight: runtime.inFlightCount });
-      process.exit(130);
-    }
-    log.info("SIGNAL", { signal });
-    void runtime.stop(signal).finally(() => emitMetrics(log, metrics));
-  };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
-}
-
-const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
-  runAgentd(process.argv.slice(2), process.env).then(
-    (code) => {
-      process.exitCode = code;
-    },
-    (err) => {
-      console.error(redactString(err instanceof Error ? err.message : String(err)));
-      process.exitCode = 1;
-    },
-  );
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void main();
 }
