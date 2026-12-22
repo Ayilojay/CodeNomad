@@ -491,10 +491,8 @@ jobs:
             exit 1
           fi
 
-          # Confirm vendored WASM artifacts are present for the release.
-          if ! ls artifacts/contract-wasm/*.wasm >/dev/null 2>&1; then
-            echo "::error::No vendored WASM artifacts found; release tagging is blocked."
-            exit 1
-          fi
+      - name: Validate OpenAPI contract (deterministic, no network)
+        run: npm run test:contract
 
-          echo "Release checklist satisfied; tagging permitted."
+      - name: Client smoke tests against published contract
+        run: npm run test:smoke

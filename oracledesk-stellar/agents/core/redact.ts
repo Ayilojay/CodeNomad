@@ -100,6 +100,18 @@ export function serializeTrace(value: unknown): string {
 }
 
 /**
+ * Serialize an operational log line for chaos/restart diagnostics. Applies the
+ * same redaction boundary as traces so ambiguous-submit and reconciliation
+ * logs never leak secrets, signed envelopes, or raw upstream responses.
+ */
+export function serializeOperationalLog(
+  event: string,
+  fields: Record<string, unknown> = {},
+): string {
+  return JSON.stringify(redact({ event, ...fields }));
+}
+
+/**
  * Signal adapter: normalize provider observations into a canonical record with
  * provenance (source ID + evidence hash) and freshness checks.
  *
@@ -215,7 +227,7 @@ export function normalizeObservation(
  * Normalize a batch of observations, rejecting duplicates (same source ID and
  * evidence hash) within the batch. Returns only accepted observations.
  */
-export function normalizeObservations(
+export function normalizeObservationBatch(
   raws: RawObservation[],
   options: FreshnessOptions,
 ): NormalizedObservation[] {
@@ -223,28 +235,12 @@ export function normalizeObservations(
   const accepted: NormalizedObservation[] = [];
   for (const raw of raws) {
     const normalized = normalizeObservation(raw, options);
-    const key = `${normalized.sourceId}\u0000${normalized.evidenceHash}`;
-    if (seen.has(key)) {
-      throw new ObservationError("duplicate", "duplicate observation detected");
+    const dedupeKey = `${normalized.sourceId}:${normalized.evidenceHash}`;
+    if (seen.has(dedupeKey)) {
+      throw new ObservationError("duplicate", "duplicate observation in batch");
     }
-    seen.add(key);
+    seen.add(dedupeKey);
     accepted.push(normalized);
   }
   return accepted;
 }
-
-/**
- * x402 payer-facing payment error taxonomy.
- *
- * Stable, versioned, machine-readable shape returned to payers. Each code
- * carries a fixed retryability flag and recovery guidance so clients can act
- * deterministically without parsing free-form messages.
- *
- * Guarantees:
- * - `PAYMENT_ERROR_SCHEMA_VERSION` is bumped on any breaking shape change.
- * - `uncertain_settlement` is NEVER retryable and never success-shaped: the
- *   payer must reconcile on-chain state before re-attempting payment.
- * - Sensitive internals (stack traces, internal identifiers, secrets, raw
- *   upstream payloads) are redacted from the pay
-
-/* … truncated 2235 chars — edit only what you need near the top … */

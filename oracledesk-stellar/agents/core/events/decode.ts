@@ -82,6 +82,25 @@ export type OracleDeskEvent = EventMeta &
     | { kind: "ResolutionProposed"; marketId: bigint; outcome: AttestedOutcome; proposedAt: bigint }
     | { kind: "ResolutionFinalized"; marketId: bigint; outcome: AttestedOutcome; finalizedAt: bigint }
     | { kind: "PriceResolution"; marketId: bigint; price: bigint; priceTimestamp: bigint; outcome: Side; fromSnapshot: boolean }
+    /**
+     * A committed historical oracle snapshot (#309). Carries the committed
+     * spec/evidence and the attested outcome so resolution stays replayable
+     * from emitted events alone.
+     */
+    | {
+        kind: "OracleSnapshotCommitted";
+        marketId: bigint;
+        feed: string;
+        price: bigint;
+        priceTimestamp: bigint;
+        /** Ledger close time (unix seconds) at which the snapshot was taken. */
+        sampledAt: bigint;
+        /** Digest of the committed spec/evidence; stable across replays. */
+        specHash: string;
+        /** Evidence reference (e.g. CID) for the committed snapshot. */
+        evidence: string;
+        outcome: AttestedOutcome;
+      }
     | { kind: "TracePublished"; traceId: bigint; marketId: bigint; agent: string; action: string; traceHash: string; ipfsCid: string }
     /**
      * Not a typed variant: `name` is the spec event name when it decoded.
@@ -316,7 +335,50 @@ export class EventDecoder {
         };
       case "market_core.MarketResolved":
         return { ...meta, kind: "MarketResolved", marketId: d.market_id as bigint, outcome: d.outcome == null ? null : side(d.outcome) };
+      case "resolver.OracleSnapshotCommitted":
+        return {
+          ...meta,
+          kind: "OracleSnapshotCommitted",
+          marketId: d.market_id as bigint,
+          feed: d.feed as string,
+          price: d.price as bigint,
+          priceTimestamp: d.price_timestamp as bigint,
+          sampledAt: d.sampled_at as bigint,
+          specHash: d.spec_hash as string,
+          evidence: d.evidence as string,
+          outcome: tag(d.outcome) as AttestedOutcome,
+        };
       case "resolver.ResolutionProposedV2":
+        return { ...meta, kind: "ResolutionProposed", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, proposedAt: d.proposed_at as bigint };
+      case "resolver.ResolutionFinalizedV2":
+        return { ...meta, kind: "ResolutionFinalized", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, finalizedAt: d.finalized_at as bigint };
+      case "resolver.PriceResolution":
+        return {
+          ...meta,
+          kind: "PriceResolution",
+          marketId: d.market_id as bigint,
+          price: d.price as bigint,
+          priceTimestamp: d.price_timestamp as bigint,
+          outcome: side(d.outcome),
+          fromSnapshot: d.from_snapshot as boolean,
+        };
+      case "reasoning_registry.TracePublished":
+        return {
+          ...meta,
+          kind: "TracePublished",
+          traceId: d.trace_id as bigint,
+          marketId: d.market_id as bigint,
+          agent: d.agent as string,
+          action: d.action as string,
+          traceHash: d.trace_hash as string,
+          ipfsCid: d.ipfs_cid as string,
+        };
+      default:
+        // Unknown event variant: retain the decoded name/data plus raw XDR.
+        return { ...meta, kind: "Unknown", name: parsed.name, data: d, raw: rawXdr };
+    }
+  }
+}
         return { ...meta, kind: "ResolutionProposed", marketId: d.market_id as bigint, outcome: tag(d.outcome) as At
 
 /* … truncated 2022 chars — edit only what you need near the top … */

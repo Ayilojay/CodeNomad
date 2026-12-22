@@ -156,7 +156,14 @@ RegisterPrice ==
 
 \* resolver.attest: dedup per (outcome, signer); first quorum proposes; an
 \* Invalid quorum displaces a pending Yes/No proposal (and restarts its
-\* window); a pending Invalid is never displaced.
+\* window); a pending Invalid is never displaced. Simultaneous outcome
+\* quorums are modelled: attestations for every outcome are recorded
+\* independently, so Yes, No and Invalid may all reach quorum; only the
+\* first quorum (or an Invalid quorum displacing a pending Yes/No) creates
+\* a proposal, and the pending proposal's outcome is the one Finalize
+\* consumes. Once the market is closed (state in Terminal, e.g. after a
+\* guardian void) no attestation is accepted, and the recorded votes are
+\* left untouched.
 Attest(s, o) ==
     /\ mode = "signers"
     /\ state \notin Terminal
@@ -180,11 +187,16 @@ Attest(s, o) ==
                     rotSeq, rotAccepted, decidedEpoch, decidedBy >>
 
 \* resolver.cancel_proposal(DisputeUpheld): admin, inside the window, rate
-\* limited. Removes only the proposal; attestations and counts stay. The
-\* contract does not look at ResolutionState here, and neither does this.
+\* limited. Removes only the proposal; attestations and counts stay, so a
+\* fresh proposal can only be created by a *new* attestation that pushes
+\* some outcome over quorum (the retained votes alone never re-propose).
+\* The contract does not look at ResolutionState here, and neither does
+\* this; a terminal market is excluded by the market-core guard on the
+\* cancel path (state in Terminal => no cancel).
 Cancel ==
     /\ AllowGuardian
     /\ mode = "signers"
+    /\ state \notin Terminal
     /\ HasProp
     /\ proposal.age < W
     /\ cancels < MaxCancels
@@ -197,9 +209,13 @@ Cancel ==
                     rotSeq, rotAccepted, decidedEpoch, decidedBy >>
 
 \* resolver.finalize_signers. It does not check ResolutionState itself; a
-\* finalized or voided market fails inside market-core (MarketNotOpen).
+\* finalized or voided market fails inside market-core (MarketNotOpen), so
+\* the transition is only enabled while the market is still Open. The
+\* finalized outcome is the pending proposal's outcome, which must still
+\* hold quorum (a competing outcome quorum does not change it).
 Finalize ==
     /\ mode = "signers"
+    /\ state \notin Terminal
     /\ HasProp
     /\ proposal.age >= W
     /\ Quorum(proposal.outcome)
@@ -214,6 +230,9 @@ Finalize ==
                     cancelled, rotSeq, rotAccepted >>
 
 \* resolver.guardian_void_market with each GuardianReason's on-chain check.
+\* A guardian call after the market has been finalized (or voided) is
+\* rejected by market-core (MarketNotOpen), so the transition is disabled
+\* once state is terminal; the recorded state is not partially changed.
 GuardianVoid ==
     /\ AllowGuardian
     /\ state \notin Terminal
@@ -452,6 +471,29 @@ ProposalTimestampStable ==
 \* pending Yes/No proposal. Intended behaviour; see README.
 NoInvalidDisplacement ==
     [][~(proposal.outcome \in {"Yes", "No"} /\ proposal'.outcome = "Invalid")]_vars
+
+\* A pending Invalid proposal is never displaced by a later outcome quorum
+\* (issue #312): once Invalid is proposed, the proposal stays Invalid until
+\* it is finalized, cancelled or the market is voided.
+InvalidProposalStable ==
+    [][(proposal.outcome = "Invalid" /\ proposal'.outcome \in Outcomes)
+       => proposal'.outcome = "Invalid"]_vars
+
+\* Simultaneous outcome quorums are allowed: Yes, No and Invalid may each
+\* reach quorum, but the finalized outcome is always the pending proposal's
+\* outcome (which had quorum when it was proposed).
+CompetingQuorumsConsistent ==
+    (status \in {"Yes", "No"} /\ decidedBy = "signers") => Quorum(status)
+
+\* Attestations after the market is closed (voided or finalized) are
+\* rejected: the attested map never changes once state is terminal.
+NoAttestAfterTerminal ==
+    [][state \in Terminal => attested' = attested]_vars
+
+\* A guardian void or cancel never happens on a terminal market, and a
+\* terminal market's status never changes (no partial state change).
+NoGuardianAfterTerminal ==
+    [][state \in Terminal => (status' = status /\ state' = state)]_vars
 
 \* Witness property (expected to be violated by resolver_cancel.cfg): a
 \* quorum exists for an outcome but no proposal does, so finalize_signers
