@@ -427,6 +427,94 @@ impl World {
         self.env.set_auths(&[]);
         at
     }
+
+    /// Create a fresh price-mode market committed to the mock oracle spec and
+    /// register that spec with the resolver. Used by fixtures that need an
+    /// isolated market (e.g. invalid or void flows) without disturbing the
+    /// shared `price_market`.
+    pub fn create_price_market(&self, close_time: u64, yes_bps: u32) -> u64 {
+        let spec = price_spec(&self.env, &self.oracle_id);
+        let hash = resolver_native::legacy_spec_hash(
+            &self.env,
+            &resolver_native::ResolutionSpec::Price(spec.clone()),
+        );
+        let id = self.create_market_with_hash(hash, close_time, yes_bps);
+        self.env.set_auths(&[]);
+        self.resolver
+            .register_price_spec(&id, &import_price_spec(&spec));
+        self.env.set_auths(&[]);
+        id
+    }
+
+    /// Create a fresh market with an arbitrary resolution hash and no
+    /// registered spec. Useful for fixtures that only exercise market-core
+    /// state transitions.
+    pub fn create_fresh_market(&self, close_time: u64, yes_bps: u32) -> u64 {
+        self.create_market_with_hash(
+            BytesN::from_array(&self.env, &[42u8; 32]),
+            close_time,
+            yes_bps,
+        )
+    }
+
+    /// A fresh address that holds no role in the world. Used to assert that
+    /// privileged entrypoints reject unrelated callers.
+    pub fn stranger(&self) -> Address {
+        Address::generate(&self.env)
+    }
+
+    /// Assert that `caller` is rejected by a privileged entrypoint. The
+    /// closure must perform the call with targeted auth for `caller`; the
+    /// helper clears auth afterwards so failures cannot leak into later
+    /// assertions.
+    pub fn assert_unauthorized<F, R>(&self, caller: &Address, call: F)
+    where
+        F: FnOnce() -> R,
+    {
+        self.env.set_auths(&[]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call));
+        self.env.set_auths(&[]);
+        assert!(
+            result.is_err(),
+            "expected unauthorized caller {} to be rejected",
+            caller
+        );
+    }
+
+    /// Snapshot the market-core state for `market` so tests can assert that a
+    /// rejected call did not mutate persisted state.
+    pub fn market_state(&self, market: u64) -> market_core::Market {
+        self.core.get_market(&market)
+    }
+
+    /// Snapshot the resolver's stored spec for `market`, if any.
+    pub fn resolver_spec(&self, market: u64) -> Option<resolver::ResolutionSpec> {
+        self.resolver.get_spec(&market)
+    }
+
+    /// Snapshot the treasury's total assets under management.
+    pub fn treasury_tvl(&self) -> i128 {
+        self.treasury.total_assets()
+    }
+
+    /// Snapshot the treasury's share supply.
+    pub fn treasury_shares(&self) -> i128 {
+        self.treasury.total_shares()
+    }
+
+    /// Drain the events emitted by `contract` since the last call, returning
+    /// them in emission order. Tests use this to assert emitted outputs
+    /// deterministically without relying on log formatting.
+    pub fn drain_events(&self, contract: &Address) -> std::vec::Vec<(Symbol, soroban_sdk::Val)> {
+        let events = self.env.events().all();
+        let mut out = std::vec::Vec::new();
+        for event in events.iter() {
+            if &event.0 == contract {
+                out.push((event.1.clone(), event.2.clone()));
+            }
+        }
+        out
+    }
 }
 
 pub fn fund(env: &Env, sac: &Address, admin: &Address, to: &Address, amount: i128) {

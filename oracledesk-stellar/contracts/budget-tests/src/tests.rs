@@ -778,6 +778,252 @@ fn e2e_router_dispatch_sell() -> Metrics {
     })
 }
 
+/// Maximum-size path: treasury-mediated buy of the largest fundable amount.
+fn e2e_treasury_agent_buy_max_amount() -> Metrics {
+    let fx = e2e_fixture();
+    let market_id = e2e_create_market(&fx, "ipfs://e2e");
+    let env = fx.env.clone();
+    measure(&env, || {
+        fx.treasury.agent_buy(
+            &fx.agent,
+            &market_id,
+            &market_core_wasm::Outcome::Yes,
+            &(10_000 * UNIT),
+            &0i128,
+        )
+    })
+}
+
+/// Maximum-size path: router dispatch to a buy of the largest fundable amount.
+fn e2e_router_dispatch_buy_max_amount() -> Metrics {
+    let fx = e2e_fixture();
+    let market_id = e2e_create_market(&fx, "ipfs://e2e");
+    let env = fx.env.clone();
+    measure(&env, || {
+        fx.router.dispatch_buy(
+            &fx.agent,
+            &market_id,
+            &market_core_wasm::Outcome::Yes,
+            &(10_000 * UNIT),
+            &0i128,
+        )
+    })
+}
+
+/// Maximum-size path: router dispatch to a sell of a fully-funded position.
+fn e2e_router_dispatch_sell_max_amount() -> Metrics {
+    let fx = e2e_fixture();
+    let market_id = e2e_create_market(&fx, "ipfs://e2e");
+    fx.router.dispatch_buy(
+        &fx.agent,
+        &market_id,
+        &market_core_wasm::Outcome::Yes,
+        &(10_000 * UNIT),
+        &0i128,
+    );
+    let env = fx.env.clone();
+    measure(&env, || {
+        fx.router.dispatch_sell(
+            &fx.agent,
+            &market_id,
+            &market_core_wasm::Outcome::Yes,
+            &(10_000 * UNIT),
+            &i128::MAX,
+        )
+    })
+}
+
+/// Maximum-size path: resolver-mediated market creation with a 1 KiB URI and
+/// the maximum accepted fee.
+fn e2e_agent_create_market_max_uri_max_fee() -> Metrics {
+    let fx = e2e_fixture();
+    let env = fx.env.clone();
+    let uri = String::from_str(&env, &"u".repeat(MAX_URI_LEN));
+    measure(&env, || {
+        fx.resolver.agent_create_market(
+            &fx.agent,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &BytesN::from_array(&env, &[2u8; 32]),
+            &uri,
+            &market_core_wasm::Category::Crypto,
+            &(BASE_TS + 60_000),
+            &MIN_SEED,
+            &MAX_FEE_BPS,
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end determinism, invalid-input and boundary coverage
+// ---------------------------------------------------------------------------
+
+/// Success path: a resolver-mediated market creation persists the market in
+/// market-core and emits the resolver's trace publication.
+#[test]
+fn e2e_resolver_create_market_persists_state_and_emits_trace() {
+    let fx = e2e_fixture();
+    let uri = String::from_str(&fx.env, "ipfs://e2e");
+    let market_id = fx.resolver.agent_create_market(
+        &fx.agent,
+        &BytesN::from_array(&fx.env, &[1u8; 32]),
+        &BytesN::from_array(&fx.env, &[2u8; 32]),
+        &uri,
+        &market_core_wasm::Category::Crypto,
+        &(BASE_TS + 60_000),
+        &MIN_SEED,
+        &5_000u32,
+    );
+
+    let market = fx.core.get_market(&market_id);
+    assert_eq!(market.creator, fx.agent);
+    assert_eq!(market.uri, uri);
+    assert_eq!(market.reserve_yes, MIN_SEED);
+    assert_eq!(market.reserve_no, MIN_SEED);
+    assert_eq!(market.fee_bps, 5_000u32);
+
+    // The resolver publishes a trace for the created market.
+    let trace_id = fx
+        .resolver
+        .get_trace_id(&market_id)
+        .expect("resolver must record a trace id for the created market");
+    let trace = fx.resolver.get_trace(&trace_id);
+    assert_eq!(trace.market_id, market_id);
+}
+
+/// Invalid input: a resolver-mediated creation with an over-long URI must
+/// surface the upstream market-core error and leave no market persisted.
+#[test]
+fn e2e_resolver_create_market_rejects_overlong_uri() {
+    let fx = e2e_fixture();
+    let uri = String::from_str(&fx.env, &"u".repeat(MAX_URI_LEN + 1));
+    let result = fx.resolver.try_agent_create_market(
+        &fx.agent,
+        &BytesN::from_array(&fx.env, &[1u8; 32]),
+        &BytesN::from_array(&fx.env, &[2u8; 32]),
+        &uri,
+        &market_core_wasm::Category::Crypto,
+        &(BASE_TS + 60_000),
+        &MIN_SEED,
+        &5_000u32,
+    );
+    assert!(result.is_err(), "over-long URI must be rejected");
+    assert_eq!(fx.core.get_market_count(), 0);
+}
+
+/// Invalid input: a treasury-mediated buy with zero amount must fail and
+/// leave the agent's token balance untouched.
+#[test]
+fn e2e_treasury_buy_rejects_zero_amount() {
+    let fx = e2e_fixture();
+    let market_id = e2e_create_market(&fx, "ipfs://e2e");
+    let before = fx.token.balance(&fx.agent);
+    let result = fx.treasury.try_agent_buy(
+        &fx.agent,
+        &market_id,
+        &market_core_wasm::Outcome::Yes,
+        &0i128,
+        &0i128,
+    );
+    assert!(result.is_err(), "zero-amount buy must be rejected");
+    assert_eq!(fx.token.balance(&fx.agent), before);
+    assert_eq!(fx.core.get_market(&market_id).reserve_yes, MIN_SEED);
+}
+
+/// Invalid input: a router dispatch to a non-existent market must fail and
+/// must not move funds.
+#[test]
+fn e2e_router_dispatch_rejects_unknown_market() {
+    let fx = e2e_fixture();
+    let before = fx.token.balance(&fx.agent);
+    let result = fx.router.try_dispatch_buy(
+        &fx.agent,
+        &999u64,
+        &market_core_wasm::Outcome::Yes,
+        &(10 * UNIT),
+        &0i128,
+    );
+    assert!(result.is_err(), "unknown market must be rejected");
+    assert_eq!(fx.token.balance(&fx.agent), before);
+}
+
+/// Boundary: a treasury-mediated buy of exactly the minimum seed succeeds and
+/// persists the position and reserve movement.
+#[test]
+fn e2e_treasury_buy_at_min_seed_boundary() {
+    let fx = e2e_fixture();
+    let market_id = e2e_create_market(&fx, "ipfs://e2e");
+    let before = fx.token.balance(&fx.agent);
+    let shares = fx.treasury.agent_buy(
+        &fx.agent,
+        &market_id,
+        &market_core_wasm::Outcome::Yes,
+        &MIN_SEED,
+        &0i128,
+    );
+    assert!(shares > 0);
+    assert_eq!(fx.token.balance(&fx.agent), before - MIN_SEED);
+    let position = fx
+        .core
+        .get_position(&market_id, &fx.agent, &market_core_wasm::Outcome::Yes);
+    assert_eq!(position.shares, shares);
+    assert!(fx.core.get_market(&market_id).reserve_yes > MIN_SEED);
+}
+
+/// Boundary: a router dispatch to a sell of the entire position succeeds and
+/// removes the position entry.
+#[test]
+fn e2e_router_dispatch_sell_full_position_boundary() {
+    let fx = e2e_fixture();
+    let market_id = e2e_create_market(&fx, "ipfs://e2e");
+    let shares = fx.router.dispatch_buy(
+        &fx.agent,
+        &market_id,
+        &market_core_wasm::Outcome::Yes,
+        &(10 * UNIT),
+        &0i128,
+    );
+    let m = fx.core.get_market(&market_id);
+    let start = market_core::math::collateral_out_for_shares(
+        m.reserve_yes,
+        m.reserve_no,
+        shares,
+        m.fee_bps,
+    )
+    .unwrap();
+    let mut lo = 0i128;
+    let mut hi = start.saturating_mul(3);
+    let mut best = 0i128;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        match market_core::math::calc_sell(m.reserve_yes, m.reserve_no, mid, m.fee_bps) {
+            Ok(q) if q.shares_in <= shares => {
+                best = mid;
+                lo = mid + 1;
+            }
+            _ => {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+    }
+    let collateral_out = best.max(1);
+    let before = fx.token.balance(&fx.agent);
+    fx.router.dispatch_sell(
+        &fx.agent,
+        &market_id,
+        &market_core_wasm::Outcome::Yes,
+        &collateral_out,
+        &i128::MAX,
+    );
+    assert!(fx.token.balance(&fx.agent) > before);
+    let position = fx
+        .core
+        .get_position(&market_id, &fx.agent, &market_core_wasm::Outcome::Yes);
+    assert_eq!(position.shares, 0);
+}
+
 // ---------------------------------------------------------------------------
 // Registry of scenarios
 // ---------------------------------------------------------------------------
@@ -862,6 +1108,22 @@ fn scenarios() -> Vec<Scenario> {
         ("e2e.treasury.agent_sell", e2e_treasury_agent_sell),
         ("e2e.router.dispatch_buy", e2e_router_dispatch_buy),
         ("e2e.router.dispatch_sell", e2e_router_dispatch_sell),
+        (
+            "e2e.treasury.agent_buy.max_amount",
+            e2e_treasury_agent_buy_max_amount,
+        ),
+        (
+            "e2e.router.dispatch_buy.max_amount",
+            e2e_router_dispatch_buy_max_amount,
+        ),
+        (
+            "e2e.router.dispatch_sell.max_amount",
+            e2e_router_dispatch_sell_max_amount,
+        ),
+        (
+            "e2e.resolver.agent_create_market.max_uri_max_fee",
+            e2e_agent_create_market_max_uri_max_fee,
+        ),
     ]
 }
 
@@ -1113,10 +1375,12 @@ mod reviewed {
 #[test]
 fn cross_contract_paths_within_reviewed_budgets() {
     let mut failures = Vec::new();
+    let mut checked = 0usize;
     for (name, run) in scenarios() {
         if !name.starts_with("e2e.") {
             continue;
         }
+        checked += 1;
         let m = run();
         let checks = [
             ("cpu_insns", m.cpu_insns, reviewed::E2E_CPU_INSTRUCTIONS),
@@ -1145,6 +1409,10 @@ fn cross_contract_paths_within_reviewed_budgets() {
             }
         }
     }
+    assert!(
+        checked > 0,
+        "no cross-contract scenarios were measured; the budget check would be vacuous"
+    );
     assert!(
         failures.is_empty(),
         "cross-contract paths exceed reviewed budgets:\n  {}",

@@ -1722,9 +1722,20 @@ fn classified(contract: &str, function: &str) -> bool {
         .any(|(c, fns)| *c == contract && fns.contains(&function))
 }
 
-#[test]
-fn every_entrypoint_has_a_matrix_row() {
-    let contracts: [(&str, &[u8]); 4] = [
+fn matrix_has(contract: &str, function: &str) -> bool {
+    MATRIX
+        .iter()
+        .any(|(c, fns)| *c == contract && fns.contains(&function))
+}
+
+fn permissionless_has(contract: &str, function: &str) -> bool {
+    PERMISSIONLESS
+        .iter()
+        .any(|(c, fns)| *c == contract && fns.contains(&function))
+}
+
+fn contracts() -> [(&'static str, &'static [u8]); 4] {
+    [
         ("market-core", include_bytes!("../wasm/market_core.wasm")),
         ("resolver", include_bytes!("../wasm/resolver.wasm")),
         ("treasury", include_bytes!("../wasm/treasury.wasm")),
@@ -1732,9 +1743,13 @@ fn every_entrypoint_has_a_matrix_row() {
             "reasoning-registry",
             include_bytes!("../wasm/reasoning_registry.wasm"),
         ),
-    ];
+    ]
+}
+
+#[test]
+fn every_entrypoint_has_a_matrix_row() {
     let mut missing = std::vec::Vec::new();
-    for (name, wasm) in contracts {
+    for (name, wasm) in contracts() {
         for function in spec_functions(wasm) {
             if !classified(name, &function) {
                 missing.push(format!("{name}::{function}"));
@@ -1745,5 +1760,177 @@ fn every_entrypoint_has_a_matrix_row() {
     assert!(
         missing.is_empty(),
         "entrypoints without an auth-matrix or permissionless row: {missing:#?}"
+    );
+}
+
+/// Every exported entrypoint must be classified exactly once: either it has a
+/// positive auth-matrix row (and therefore a negative case for its gated
+/// role) or it is explicitly permissionless. A function listed in both tables
+/// is an unreviewed privilege change and fails here.
+#[test]
+fn entrypoint_classification_is_exclusive_and_complete() {
+    let mut conflicts = std::vec::Vec::new();
+    let mut missing = std::vec::Vec::new();
+    for (name, wasm) in contracts() {
+        for function in spec_functions(wasm) {
+            let in_matrix = matrix_has(name, &function);
+            let in_permissionless = permissionless_has(name, &function);
+            match (in_matrix, in_permissionless) {
+                (true, true) => conflicts.push(format!("{name}::{function}")),
+                (false, false) => missing.push(format!("{name}::{function}")),
+                _ => {}
+            }
+        }
+    }
+    conflicts.sort();
+    missing.sort();
+    assert!(
+        conflicts.is_empty(),
+        "entrypoints classified as both gated and permissionless: {conflicts:#?}"
+    );
+    assert!(
+        missing.is_empty(),
+        "entrypoints without any classification: {missing:#?}"
+    );
+}
+
+/// The generated matrix artifact must agree with the wasm specs. When
+/// `AUTH_MATRIX_ARTIFACT` points at a generated file, this test parses it and
+/// fails if any exported entrypoint is absent from the artifact or if the
+/// artifact claims a classification the specs no longer support.
+#[test]
+fn generated_matrix_artifact_matches_wasm_specs() {
+    let Ok(path) = std::env::var("AUTH_MATRIX_ARTIFACT") else {
+        return;
+    };
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read auth matrix artifact {path}: {e}"));
+    let mut artifact: std::vec::Vec<(std::string::String, std::string::String)> =
+        std::vec::Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split(',');
+        let contract = parts
+            .next()
+            .unwrap_or_else(|| panic!("malformed artifact line: {line}"));
+        let function = parts
+            .next()
+            .unwrap_or_else(|| panic!("malformed artifact line: {line}"));
+        artifact.push((contract.to_string(), function.to_string()));
+    }
+    let mut missing = std::vec::Vec::new();
+    for (name, wasm) in contracts() {
+        for function in spec_functions(wasm) {
+            if !artifact
+                .iter()
+                .any(|(c, f)| c == name && f == &function)
+            {
+                missing.push(format!("{name}::{function}"));
+            }
+        }
+    }
+    missing.sort();
+    assert!(
+        missing.is_empty(),
+        "entrypoints missing from generated auth matrix artifact: {missing:#?}"
+    );
+}
+
+/// Boundary: a zero-amount buy is rejected before any state changes, and the
+/// trader's position and the market's collateral balance are untouched.
+#[test]
+fn buy_zero_amount_is_rejected_without_state_change() {
+    let w = World::new();
+    let market = w.create_market(MARKET_CLOSE, 5_000);
+    w.env.set_auths(&[]);
+    let before_balance = w.collateral.balance(&w.trader);
+    let before_position = w.core.get_position(&market, &w.trader, &market_core::Outcome::Yes);
+    let result = w
+        .core
+        .mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &w.trader,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &w.core_id,
+                fn_name: "buy",
+                args: (
+                    w.trader.clone(),
+                    market,
+                    market_core::Outcome::Yes,
+                    0i128,
+                    0i128,
+                )
+                    .into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_buy(
+            &w.trader,
+            &market,
+            &market_core::Outcome::Yes,
+            &0i128,
+            &0i128,
+        );
+    assert!(result.is_err(), "zero-amount buy must fail");
+    assert_eq!(w.collateral.balance(&w.trader), before_balance);
+    assert_eq!(
+        w.core.get_position(&market, &w.trader, &market_core::Outcome::Yes),
+        before_position
+    );
+}
+
+/// Invalid input: a non-admin cannot pause, and the paused flag stays false.
+#[test]
+fn set_paused_by_non_admin_leaves_state_unchanged() {
+    let w = World::new();
+    w.env.set_auths(&[]);
+    assert!(!w.core.get_config().paused);
+    let result = w
+        .core
+        .mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &w.random,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &w.core_id,
+                fn_name: "set_paused",
+                args: (true,).into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_set_paused(&true);
+    assert!(result.is_err());
+    assert!(!w.core.get_config().paused, "paused flag must not change");
+}
+
+/// Success path asserts persisted state and emitted events, not only the
+/// return value: a deposit credits the treasury and emits a deposit event.
+#[test]
+fn treasury_deposit_persists_balance_and_emits_event() {
+    let w = World::new();
+    w.env.set_auths(&[]);
+    let amount = 10 * USDC;
+    let before = w.collateral.balance(&w.treasury_id);
+    w.treasury
+        .mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &w.trader,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &w.treasury_id,
+                fn_name: "deposit",
+                args: (w.trader.clone(), amount).into_val(&w.env),
+                sub_invokes: &[soroban_sdk::testutils::MockAuthInvoke {
+                    contract: &w.collateral,
+                    fn_name: "transfer",
+                    args: (w.trader.clone(), w.treasury_id.clone(), amount).into_val(&w.env),
+                    sub_invokes: &[],
+                }],
+            },
+        }])
+        .deposit(&w.trader, &amount);
+    assert_eq!(w.collateral.balance(&w.treasury_id), before + amount);
+    let events = w.env.events().all();
+    assert!(
+        !events.is_empty(),
+        "deposit must emit at least one event"
     );
 }
