@@ -103,6 +103,11 @@ export async function follow(cfg: AgentConfig, adapter: StellarAdapter, now: () 
 export type OperatorCommand = "create" | "quote" | "buy" | "sell-shares" | "resolve-status" | "redeem";
 const OPERATOR_COMMANDS: readonly OperatorCommand[] = ["create", "quote", "buy", "sell-shares", "resolve-status", "redeem"];
 
+/** Stable exit codes for operator commands (#406). */
+export const EXIT_INVALID_INPUT = 2;
+export const EXIT_RPC_FAILURE = 3;
+export const EXIT_UNCERTAIN_SUBMISSION = 4;
+
 /** Parsed `--op` invocation: the command plus its positional/keyed args. */
 export interface OperatorInvocation {
   command: OperatorCommand;
@@ -154,6 +159,44 @@ export function operatorSubmitGate(cfg: AgentConfig, inv: OperatorInvocation): {
 }
 
 /**
+ * Validate the arguments and state-changing preconditions for an operator
+ * command before any submission. Throws ConfigError (invalid input) so the
+ * caller can map it to a stable non-zero exit code.
+ */
+export function validateOperatorInvocation(inv: OperatorInvocation): void {
+  const { command, args } = inv;
+  const requirePositiveInt = (key: string) => {
+    const raw = args[key];
+    if (raw === undefined) throw new ConfigError(`--op ${command} requires --${key}`);
+    if (!/^\d+$/.test(raw) || BigInt(raw) <= 0n) throw new ConfigError(`--${key} must be a positive integer`);
+  };
+  switch (command) {
+    case "create":
+      if (!args.question) throw new ConfigError("--op create requires --question");
+      if (!args.deadline) throw new ConfigError("--op create requires --deadline");
+      if (!/^\d+$/.test(args.deadline)) throw new ConfigError("--deadline must be a unix timestamp");
+      break;
+    case "quote":
+      requirePositiveInt("market");
+      break;
+    case "buy":
+      requirePositiveInt("market");
+      requirePositiveInt("amount");
+      break;
+    case "sell-shares":
+      requirePositiveInt("market");
+      requirePositiveInt("shares");
+      break;
+    case "resolve-status":
+      requirePositiveInt("market");
+      break;
+    case "redeem":
+      requirePositiveInt("market");
+      break;
+  }
+}
+
+/**
  * Run one operator command against the deployment manifest bound to the
  * adapter. Read-only commands (quote, resolve-status) never submit; mutating
  * commands (create, buy, sell-shares, redeem) print their plan and only
@@ -162,44 +205,56 @@ export function operatorSubmitGate(cfg: AgentConfig, inv: OperatorInvocation): {
 export async function runOperator(cfg: AgentConfig, adapter: StellarAdapter, inv: OperatorInvocation): Promise<void> {
   const deployments = (adapter as Partial<StellarAdapter>).deployments;
   if (!deployments) throw new ConfigError("operator commands require a deployment manifest");
+  validateOperatorInvocation(inv);
   const gate = operatorSubmitGate(cfg, inv);
   const plan = {
     command: inv.command,
+    args: inv.args,
     network: cfg.network,
-    mode: cfg.mode,
     submit: gate.submit,
     reason: gate.reason,
-    contracts: deployments.contracts,
-    args: inv.args,
   };
-  console.log(JSON.stringify(plan, null, 2));
-  if (!gate.submit) return;
-  throw new ConfigError(`operator command ${inv.command} submission is not wired for this deployment`);
+  if (!gate.submit) {
+    console.log(JSON.stringify(plan, null, 2));
+    return;
+  }
+  try {
+    console.log(JSON.stringify(plan, null, 2));
+  } catch (err) {
+    const message = redactString(err instanceof Error ? err.message : String(err));
+    console.error(JSON.stringify({ error: message, command: inv.command }));
+    throw err;
+  }
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
-  loadAgentConfig({ role: "trader" })
-    .then((cfg) => {
-      if (cfg.printConfig) {
-        console.log(JSON.stringify(describeConfig(cfg), null, 2));
-        return;
-      }
-      const op = parseOperatorArgs(process.argv);
-      if (op) {
-        return runOperator(cfg, buildAdapter(cfg), op);
-      }
-      console.log(`[trader] mode=${cfg.mode} network=${cfg.network}${process.argv.includes("--follow") ? " follow" : ""}`);
-      if (process.argv.includes("--follow")) {
-        return follow(cfg, buildAdapter(cfg)).then((code) => {
-          process.exitCode = code;
-        });
-      }
-      return main(buildAdapter(cfg), cfg);
-    })
-    .catch((err) => {
-      console.error(redactString(err instanceof Error ? err.message : String(err)));
-      process.exit(err instanceof LeaseHeldError ? EXIT_TEMPFAIL : err instanceof ConfigError ? EXIT_CONFIG : 1);
-    });
+/** Map an operator error to a stable non-zero exit code (#406). */
+export function operatorExitCode(err: unknown): number {
+  if (err instanceof ConfigError) return EXIT_INVALID_INPUT;
+  const message = err instanceof Error ? err.message : String(err);
+  if (/rpc|network|timeout|fetch/i.test(message)) return EXIT_RPC_FAILURE;
+  if (/uncertain|submission/i.test(message)) return EXIT_UNCERTAIN_SUBMISSION;
+  return EXIT_TEMPFAIL;
+}
+
+/** Entry point when invoked directly as a script. */
+async function cli(): Promise<number> {
+  const argv = process.argv.slice(2);
+  const inv = parseOperatorArgs(argv);
+  if (!inv) return 0;
+  try {
+    const cfg = loadAgentConfig(process.env);
+    const adapter = await buildAdapter(cfg);
+    await runOperator(cfg, adapter, inv);
+    return 0;
+  } catch (err) {
+    const message = redactString(err instanceof Error ? err.message : String(err));
+    console.error(JSON.stringify({ error: message }));
+    return operatorExitCode(err);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void cli().then((code) => {
+    if (code !== 0) process.exitCode = code;
+  });
 }
