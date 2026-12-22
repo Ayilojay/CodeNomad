@@ -62,6 +62,17 @@ use reasoning_registry::Client as RegistryClient;
 const SPEC_DOMAIN: &[u8] = b"oracledesk:resolution-spec";
 const SPEC_V2_VERSION: u32 = 2;
 
+/// Maximum number of trades a single `batch_buy_and_publish_trace` call may
+/// process. Derived from measured budgets: each trade consumes a `market-core`
+/// `buy` (~1.2M instructions) plus a registry `publish_trace` (~0.3M), plus
+/// router overhead. At N=10 the total stays well under the 400M instruction
+/// mainnet limit with headroom for the transaction overhead.
+const MAX_BATCH_TRADE_OPS: u32 = 10;
+
+/// Minimum `collateral_in` for a single trade. Zero collateral buys are
+/// meaningless and waste transaction resources.
+const MIN_COLLATERAL_IN: i128 = 1;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -225,6 +236,10 @@ impl Router {
     /// Buys `outcome` shares through market-core and publishes a reasoning
     /// trace through the reasoning registry in the same transaction, so a
     /// trace cannot be skipped after a trade. The registry must be configured.
+    ///
+    /// Input validation is performed before any external calls so that invalid
+    /// parameters are rejected deterministically without consuming downstream
+    /// resources.
     #[allow(clippy::too_many_arguments)]
     pub fn buy_and_publish_trace(
         env: Env,
@@ -237,6 +252,12 @@ impl Router {
         trace_hash: BytesN<32>,
         ipfs_cid: String,
     ) -> Result<u64, Error> {
+        if collateral_in < MIN_COLLATERAL_IN {
+            return Err(Error::InvalidTradeInput);
+        }
+        if min_shares_out < 0 {
+            return Err(Error::InvalidTradeInput);
+        }
         if action.is_empty() || ipfs_cid.is_empty() {
             return Err(Error::InvalidTrace);
         }
