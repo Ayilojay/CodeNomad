@@ -179,6 +179,66 @@ export function trade(market: bigint, collateral: bigint, ledger: number, extra:
 }
 
 /**
+ * Deterministic clock fixture (#357): lets chaos tests advance time without
+ * sleeping, so delayed finality and retry backoff are reproducible.
+ */
+export class FakeClock {
+  private nowMs: number;
+  constructor(startMs = CLOSE_TIME_0 * 1000) {
+    this.nowMs = startMs;
+  }
+  now(): number {
+    return this.nowMs;
+  }
+  advance(ms: number): number {
+    this.nowMs += ms;
+    return this.nowMs;
+  }
+  /** Advances by one ledger close interval (5s), matching FakeEventsRpc. */
+  advanceLedger(ledgers = 1): number {
+    return this.advance(ledgers * 5_000);
+  }
+}
+
+/**
+ * Ambiguous submit outcome (#357): a submit adapter that can be told to
+ * return an uncertain result (timeout / lost response) so tests can assert
+ * that persisted intents are reconciled on restart and never blindly
+ * re-submitted, and that retries cannot duplicate economic actions.
+ */
+export type SubmitOutcome =
+  | { status: "accepted"; txHash: string }
+  | { status: "rejected"; reason: string }
+  | { status: "ambiguous"; reason: string };
+
+export interface SubmitAdapter {
+  submit(intentId: string, payload: unknown): Promise<SubmitOutcome>;
+}
+
+export class FakeSubmitAdapter implements SubmitAdapter {
+  readonly calls: { intentId: string; payload: unknown }[] = [];
+  /** Number of upcoming submits that resolve as ambiguous (lost response). */
+  ambiguousNextSubmits = 0;
+  /** Number of upcoming submits that fail with a transient RPC error. */
+  failNextSubmits = 0;
+  private seq = 0;
+
+  async submit(intentId: string, payload: unknown): Promise<SubmitOutcome> {
+    this.calls.push({ intentId, payload });
+    if (this.failNextSubmits > 0) {
+      this.failNextSubmits -= 1;
+      throw { code: -32000, message: "chaos: submit partition" };
+    }
+    if (this.ambiguousNextSubmits > 0) {
+      this.ambiguousNextSubmits -= 1;
+      return { status: "ambiguous", reason: "chaos: lost submit response" };
+    }
+    this.seq += 1;
+    return { status: "accepted", txHash: Buffer.alloc(32, this.seq % 256).toString("hex") };
+  }
+}
+
+/**
  * Versioned fixtures (#93): deterministic raw XDR events for every supported
  * interface version, plus unknown-variant events that must retain raw XDR.
  *
@@ -186,72 +246,6 @@ export function trade(market: bigint, collateral: bigint, ledger: number, extra:
  * decoder against byte-exact payloads rather than re-encoding through the
  * current spec. `interfaceVersion` documents which contract interface the
  * fixture was captured from; `known` is false for variants the decoder must
- * pass through undecoded (raw XDR retained, never fabricated).
- */
-export interface EventFixture {
-  /** Contract interface version this fixture was captured from. */
-  interfaceVersion: number;
-  /** Whether the current decoder is expected to produce a typed event. */
-  known: boolean;
-  /** Human-readable description for test names. */
-  description: string;
-  event: StoredEvent;
-}
+ * pass through undecoded (raw XDR retained, n
 
-/** Interface versions the indexer currently supports decoding. */
-export const SUPPORTED_INTERFACE_VERSIONS = [1, 2] as const;
-
-/**
- * Builds a versioned fixture from the current binding spec. `interfaceVersion`
- * tags which interface the payload corresponds to; `known` marks whether the
- * decoder should type it. Unknown fixtures use a symbol topic the decoder does
- * not recognize so raw XDR retention is exercised.
- */
-export function versionedFixture(
-  interfaceVersion: number,
-  known: boolean,
-  description: string,
-  event: StoredEvent,
-): EventFixture {
-  return { interfaceVersion, known, description, event };
-}
-
-/**
- * A raw event whose topic prefix is not in any supported spec, simulating a
- * future/unknown contract variant. The decoder must retain the raw XDR.
- */
-export function unknownVariantEvent(contract: ContractName, ledger: number): StoredEvent {
-  return {
-    contract,
-    ledger,
-    raw: {
-      topic: [xdr.ScVal.scvSymbol("future_event_v9"), xdr.ScVal.scvU32(9)],
-      value: xdr.ScVal.scvMap([
-        new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol("payload"), val: xdr.ScVal.scvBytes(Buffer.from("opaque", "utf8")) }),
-      ]),
-    },
-  };
-}
-
-/**
- * Deterministic fixtures for every supported interface version. Each entry is
- * a known Trade event encoded from the binding spec, tagged with the interface
- * version it represents, so tests can assert typed decoding per version.
- */
-export async function versionedFixtures(): Promise<EventFixture[]> {
-  const rpc = await FakeEventsRpc.create();
-  const spec = rpc.spec("market_core");
-  const fixtures: EventFixture[] = [];
-  for (const version of SUPPORTED_INTERFACE_VERSIONS) {
-    const ledger = 100 + version;
-    const { topic, value } = encodeEvent(spec, "Trade", trade(1n, 100n, ledger).values!);
-    fixtures.push(
-      versionedFixture(version, true, `market_core Trade (interface v${version})`, {
-        contract: "market_core",
-        ledger,
-        raw: { topic, value },
-      }),
-    );
-  }
-  return fixtures;
-}
+/* … truncated 2368 chars — edit only what you need near the top … */

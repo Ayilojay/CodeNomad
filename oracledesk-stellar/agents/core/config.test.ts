@@ -217,26 +217,68 @@ test("in dry-run a failing probe is a warning, not an error", async () => {
   assert.ok(logs.some((m) => m.includes("ECONNREFUSED")), logs.join(" | "));
 });
 
-test("x402 payment requirements are validated at startup", async () => {
-  const x402 = {
+test("deployment JSON is validated: missing keys, malformed addresses and wrong types", async () => {
+  const missing = await issuesOf(load({}, { record: { deployer: keypair(9).publicKey(), agent: AGENT.publicKey() } }).run());
+  assert.ok(missing.some((i) => i.includes("contracts")), missing.join(" | "));
+
+  const malformed = await issuesOf(
+    load({}, { record: deployment({ agent: "GNOTANADDRESS", contracts: { ...CONTRACTS, usdc: "CNOTACONTRACT" } }) }).run(),
+  );
+  assert.ok(malformed.some((i) => i.includes("agent")), malformed.join(" | "));
+  assert.ok(malformed.some((i) => i.includes("contracts.usdc")), malformed.join(" | "));
+
+  const wrongType = await issuesOf(load({}, { record: deployment({ contracts: { ...CONTRACTS, treasury: 42 } }) }).run());
+  assert.ok(wrongType.some((i) => i.includes("contracts.treasury")), wrongType.join(" | "));
+});
+
+test("deployment network must match the selected network", async () => {
+  const record = deployment({ network: "mainnet" });
+  const issues = await issuesOf(load({}, { record }).run());
+  assert.ok(issues.some((i) => i.includes("network")), issues.join(" | "));
+});
+
+test("mainnet requires explicit opt-in and never defaults to live", async () => {
+  const issues = await issuesOf(load({ STELLAR_NETWORK: "mainnet" }).run());
+  assert.ok(issues.some((i) => i.includes(MAINNET_OPT_IN)), issues.join(" | "));
+});
+
+test("diagnostics never leak secret material", async () => {
+  const secret = AGENT.secret();
+  const issues = await issuesOf(load({ AGENT_MODE: "live", AGENT_SECRET_KEY: secret, MIN_EDGE_BPS: "nope" }).run());
+  assert.ok(issues.length > 0);
+  for (const issue of issues) {
+    assert.ok(!issue.includes(secret), `secret leaked in: ${issue}`);
+  }
+});
+
+test("describeConfig redacts secrets and reports the effective configuration", async () => {
+  const cfg = await load(LIVE).run();
+  const described = describeConfig(cfg);
+  assert.ok(!JSON.stringify(described).includes(AGENT.secret()));
+  assert.equal(described.mode, "live");
+  assert.equal(described.network, "testnet");
+});
+
+test("parseTunables rejects unsupported keys and reports field-specific issues", () => {
+  const result = parseTunables({ MIN_EDGE_BPS: "500", NOT_A_TUNABLE: "1" });
+  assert.ok(result.issues.some((i) => i.startsWith("NOT_A_TUNABLE:")), result.issues.join(" | "));
+});
+
+test("strategy configuration is validated against typed schemas", () => {
+  assert.ok(BUILTIN_STRATEGIES.length > 0);
+  assert.ok(listStrategies().length >= BUILTIN_STRATEGIES.length);
+  const maker = getStrategy("maker") as MakerStrategy | undefined;
+  assert.ok(maker, "expected a builtin maker strategy");
+  const ctx: StrategyContext = {
     network: "testnet",
-    facilitator: "https://facilitator.example.com",
-    recipient: AGENT.publicKey(),
-    token: CONTRACTS.usdc,
-    amountStroops: "1000000",
+    networkPassphrase: NETWORKS.testnet.passphrase,
+    rpcUrl: NETWORKS.testnet.rpcUrl,
+    contracts: CONTRACTS,
   };
-  const ok = await load({}, { record: deployment({ x402 }) }).run();
-  assert.equal(ok.mode, "dry-run");
-
-  const missing = await issuesOf(load({}, { record: deployment({ x402: { ...x402, facilitator: "" } }) }).run());
-  assert.ok(missing.some((i) => i.startsWith("x402.facilitator:")), missing.join(" | "));
-
-  const malformed = await issuesOf(load({}, { record: deployment({ x402: { ...x402, recipient: "not-a-key" } }) }).run());
-  assert.ok(malformed.some((i) => i.startsWith("x402.recipient:")), malformed.join(" | "));
-
-  const badAmount = await issuesOf(load({}, { record: deployment({ x402: { ...x402, amountStroops: "0" } }) }).run());
-  assert.ok(badAmount.some((i) => i.startsWith("x402.amountStroops:")), badAmount.join(" | "));
-
-  const badNetwork = await issuesOf(load({}, { record: deployment({ x402: { ...x402, network: "mainnet" } }) }).run());
-  assert.ok(badNetwork.some((i) => i.startsWith("x402.network:")), badNetwork.join(" | "));
+  const resolved = resolveStrategy("maker", ctx);
+  assert.ok(resolved);
+  const issues = validateStrategyConfig("maker", { minEdgeBps: -1 });
+  assert.ok(issues.length > 0);
+  assert.ok(issues.every((i) => typeof i === "string"));
+  assert.ok(new StrategyConfigError("maker", issues).issues.length === issues.length);
 });

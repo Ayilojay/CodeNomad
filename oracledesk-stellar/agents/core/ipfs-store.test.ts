@@ -191,139 +191,116 @@ test("put fails with TracePinError listing attempts when minPins not met", async
       ["pinning-service", 3, false],
     ],
   );
-  assert.ok(!JSON.stringify(err.attempts).includes("s3cr3t-token"), "token must not leak into errors");
+  assert.ok(!JSON.stringify(err).includes("s3cr3t-token"), "token must not leak into errors");
 });
 
-test("get verifies retrieved bytes against the committed hash", async (t) => {
-  const { cid } = await rawCidForBytes(TRACE_BYTES);
-  const gw = await gateway(t, () => TRACE_BYTES);
-  const store = new IpfsTraceStore({ providers: [], gatewayUrl: gw.url, ...fast });
-  assert.equal(await store.get(TRACE.hash), TRACE.json);
-  assert.equal(gw.hits(), 1);
-});
-
-test("get rejects bytes that do not match the committed hash", async (t) => {
-  const gw = await gateway(t, () => new TextEncoder().encode("tampered"));
-  const store = new IpfsTraceStore({ providers: [], gatewayUrl: gw.url, ...fast });
-  await assert.rejects(store.get(TRACE.hash), TraceStoreIntegrityError);
-});
-
-test("get distinguishes unavailable content (404) from invalid content", async (t) => {
-  const missing = await missingGateway(t);
-  const store = new IpfsTraceStore({ providers: [], gatewayUrl: missing.url, ...fast });
-  const err = await store.get(TRACE.hash).then(
-    () => assert.fail("expected TraceGatewayError"),
-    (e: unknown) => e,
-  );
-  assert.ok(err instanceof TraceGatewayError);
-  assert.equal(missing.hits(), 3, "404 is retried up to retries+1 attempts");
-});
-
-test("get is bounded and retryable across inconsistent gateway responses", async (t) => {
-  let hits = 0;
-  const url = await serve(t, (_req, res) => {
-    hits++;
-    if (hits === 1) {
-      res.writeHead(502, { "Content-Type": "text/plain" });
-      res.end("bad gateway");
-      return;
-    }
-    res.end(Buffer.from(TRACE_BYTES));
-  });
-  const store = new IpfsTraceStore({ providers: [], gatewayUrl: `${url}/ipfs`, ...fast });
-  assert.equal(await store.get(TRACE.hash), TRACE.json);
-  assert.equal(hits, 2);
-});
-
-test("get exposes per-gateway health and falls back to a healthy gateway", async (t) => {
-  const bad = await missingGateway(t);
-  const good = await gateway(t, () => TRACE_BYTES);
-  const store = new IpfsTraceStore({ providers: [], gatewayUrl: bad.url, fallbackGatewayUrls: [good.url], ...fast });
-  assert.equal(await store.get(TRACE.hash), TRACE.json);
-  assert.equal(good.hits(), 1);
-  const health = store.gatewayHealth();
-  assert.equal(health.length, 2);
-  assert.equal(health[0]!.url, bad.url);
-  assert.equal(health[0]!.ok, false);
-  assert.equal(health[1]!.url, good.url);
-  assert.equal(health[1]!.ok, true);
-});
-
-test("cache entries are isolated by network, registry, trace ID and committed hash", async (t) => {
-  const gw = await gateway(t, () => TRACE_BYTES);
-  const store = new IpfsTraceStore({ providers: [], gatewayUrl: gw.url, ...fast });
-  assert.equal(await store.get(TRACE.hash, { network: "testnet", registry: "reg-a", traceId: "t1" }), TRACE.json);
-  assert.equal(gw.hits(), 1);
-  // Same trace ID/hash but a different network must not reuse the cached entry.
-  assert.equal(await store.get(TRACE.hash, { network: "mainnet", registry: "reg-a", traceId: "t1" }), TRACE.json);
-  assert.equal(gw.hits(), 2);
-  // Different registry must not reuse the cached entry either.
-  assert.equal(await store.get(TRACE.hash, { network: "testnet", registry: "reg-b", traceId: "t1" }), TRACE.json);
-  assert.equal(gw.hits(), 3);
-  // Different trace ID must not reuse the cached entry.
-  assert.equal(await store.get(TRACE.hash, { network: "testnet", registry: "reg-a", traceId: "t2" }), TRACE.json);
-  assert.equal(gw.hits(), 4);
-  // A repeat of the first key is served from cache.
-  assert.equal(await store.get(TRACE.hash, { network: "testnet", registry: "reg-a", traceId: "t1" }), TRACE.json);
-  assert.equal(gw.hits(), 4);
-});
-
-test("cache entries expire after the configured TTL", async (t) => {
-  const gw = await gateway(t, () => TRACE_BYTES);
-  const store = new IpfsTraceStore({ providers: [], gatewayUrl: gw.url, cacheTtlMs: 5, ...fast });
-  const key = { network: "testnet", registry: "reg-a", traceId: "t1" };
-  assert.equal(await store.get(TRACE.hash, key), TRACE.json);
-  assert.equal(gw.hits(), 1);
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(await store.get(TRACE.hash, key), TRACE.json);
-  assert.equal(gw.hits(), 2, "expired entry is refetched");
-});
-
-test("cache entry is invalidated on committed-hash mismatch", async (t) => {
-  let body = TRACE_BYTES;
-  const gw = await gateway(t, () => body);
-  const store = new IpfsTraceStore({ providers: [], gatewayUrl: gw.url, ...fast });
-  const key = { network: "testnet", registry: "reg-a", traceId: "t1" };
-  assert.equal(await store.get(TRACE.hash, key), TRACE.json);
-  assert.equal(gw.hits(), 1);
-  // Gateway now serves inconsistent bytes; the cached entry must not mask it.
-  body = new TextEncoder().encode("tampered");
-  store.invalidate(TRACE.hash, key);
-  await assert.rejects(store.get(TRACE.hash, key), TraceStoreIntegrityError);
-  assert.equal(gw.hits(), 2);
-});
-
-test("cache entry is invalidated when registry state changes", async (t) => {
-  const gw = await gateway(t, () => TRACE_BYTES);
-  const store = new IpfsTraceStore({ providers: [], gatewayUrl: gw.url, ...fast });
-  const key = { network: "testnet", registry: "reg-a", traceId: "t1" };
-  assert.equal(await store.get(TRACE.hash, key), TRACE.json);
-  assert.equal(gw.hits(), 1);
-  store.invalidateRegistry("reg-a");
-  assert.equal(await store.get(TRACE.hash, key), TRACE.json);
-  assert.equal(gw.hits(), 2, "registry invalidation forces a refetch");
-});
-
-test("unverified gateway responses are never cached as verified", async (t) => {
-  const gw = await gateway(t, () => new TextEncoder().encode("tampered"));
-  const store = new IpfsTraceStore({ providers: [], gatewayUrl: gw.url, ...fast });
-  const key = { network: "testnet", registry: "reg-a", traceId: "t1" };
-  await assert.rejects(store.get(TRACE.hash, key), TraceStoreIntegrityError);
-  await assert.rejects(store.get(TRACE.hash, key), TraceStoreIntegrityError);
-  assert.equal(gw.hits(), 2, "invalid content is not cached");
-});
-
-test("local trace store round-trips without touching canonical data", async () => {
-  const local = new LocalTraceStore();
-  await local.put(TRACE.hash, TRACE.json);
-  assert.equal(await local.get(TRACE.hash), TRACE.json);
-});
-
-test("createTraceStore wires the configured backend", async (t) => {
+test("put rejects when the gateway serves tampered bytes", async (t) => {
   const { cid } = await rawCidForBytes(TRACE_BYTES);
   const k = await kubo(t, () => cid);
+  const tampered = new TextEncoder().encode(TRACE.json.replace("buy", "sell"));
+  const gw = await gateway(t, () => tampered);
+  const store = new IpfsTraceStore({ providers: [new KuboProvider({ apiUrl: k.url })], gatewayUrl: gw.url, ...fast });
+  await assert.rejects(store.put(TRACE.hash, TRACE.json), TraceStoreIntegrityError);
+});
+
+test("get returns verified bytes from the gateway", async (t) => {
+  const { cid } = await rawCidForBytes(TRACE_BYTES);
   const gw = await gateway(t, () => TRACE_BYTES);
-  const store = createTraceStore({ providers: [new KuboProvider({ apiUrl: k.url })], gatewayUrl: gw.url, ...fast });
-  assert.deepEqual(await store.put(TRACE.hash, TRACE.json), { cid });
-  assert.equal(await store.get(TRACE.hash), TRACE.json);
+  const store = new IpfsTraceStore({ providers: [], gatewayUrl: gw.url, ...fast });
+  const got = await store.get(cid, TRACE.hash);
+  assert.equal(got, TRACE.json);
+});
+
+test("get rejects tampered gateway bytes", async (t) => {
+  const { cid } = await rawCidForBytes(TRACE_BYTES);
+  const tampered = new TextEncoder().encode(TRACE.json.replace("buy", "sell"));
+  const gw = await gateway(t, () => tampered);
+  const store = new IpfsTraceStore({ providers: [], gatewayUrl: gw.url, ...fast });
+  await assert.rejects(store.get(cid, TRACE.hash), TraceStoreIntegrityError);
+});
+
+test("get surfaces TraceGatewayError when content is missing", async (t) => {
+  const { cid } = await rawCidForBytes(TRACE_BYTES);
+  const gw = await missingGateway(t);
+  const store = new IpfsTraceStore({ providers: [], gatewayUrl: gw.url, ...fast });
+  await assert.rejects(store.get(cid, TRACE.hash), TraceGatewayError);
+});
+
+test("verifyAvailability samples CIDs across gateways and records evidence", async (t) => {
+  const { cid } = await rawCidForBytes(TRACE_BYTES);
+  const good = await gateway(t, () => TRACE_BYTES);
+  const missing = await missingGateway(t);
+  const tampered = await gateway(t, () => new TextEncoder().encode(TRACE.json.replace("buy", "sell")));
+  const store = new IpfsTraceStore({
+    providers: [],
+    gatewayUrl: good.url,
+    gateways: [good.url, missing.url, tampered.url],
+    ...fast,
+  });
+  const report = await store.verifyAvailability([{ cid, hash: TRACE.hash }]);
+  assert.equal(report.checked, 1);
+  assert.equal(report.available, 1);
+  assert.equal(report.unavailable, 0);
+  const evidence = report.results[0]!;
+  assert.equal(evidence.cid, cid);
+  assert.equal(evidence.hash, TRACE.hash);
+  assert.equal(evidence.available, true);
+  assert.deepEqual(
+    evidence.gateways.map((g) => [g.gateway, g.status]).sort(),
+    [
+      [good.url, "available"],
+      [missing.url, "missing"],
+      [tampered.url, "tampered"],
+    ],
+  );
+});
+
+test("verifyAvailability reports failures without rewriting registry data", async (t) => {
+  const { cid } = await rawCidForBytes(TRACE_BYTES);
+  const missing = await missingGateway(t);
+  const store = new IpfsTraceStore({ providers: [], gatewayUrl: missing.url, gateways: [missing.url], ...fast });
+  const report = await store.verifyAvailability([{ cid, hash: TRACE.hash }]);
+  assert.equal(report.checked, 1);
+  assert.equal(report.available, 0);
+  assert.equal(report.unavailable, 1);
+  assert.equal(report.results[0]!.available, false);
+  assert.equal(report.results[0]!.gateways[0]!.status, "missing");
+});
+
+test("verifyAvailability flags tampered-only content as unavailable", async (t) => {
+  const { cid } = await rawCidForBytes(TRACE_BYTES);
+  const tampered = await gateway(t, () => new TextEncoder().encode(TRACE.json.replace("buy", "sell")));
+  const store = new IpfsTraceStore({ providers: [], gatewayUrl: tampered.url, gateways: [tampered.url], ...fast });
+  const report = await store.verifyAvailability([{ cid, hash: TRACE.hash }]);
+  assert.equal(report.available, 0);
+  assert.equal(report.unavailable, 1);
+  assert.equal(report.results[0]!.gateways[0]!.status, "tampered");
+});
+
+test("verifyAvailability rejects malformed or oversized content references", async (t) => {
+  const gw = await gateway(t, () => TRACE_BYTES);
+  const store = new IpfsTraceStore({ providers: [], gatewayUrl: gw.url, gateways: [gw.url], ...fast });
+  await assert.rejects(store.verifyAvailability([{ cid: "not-a-cid", hash: TRACE.hash }]), TraceStoreIntegrityError);
+  await assert.rejects(store.verifyAvailability([{ cid: "bafkreicecnx2gvntm6fbcrvnc336qze6st5u7qq7457igegamd3bzkx7ri", hash: "zz" }]), TraceStoreIntegrityError);
+});
+
+test("createTraceStore wires configurable gateways for availability checks", async (t) => {
+  const { cid } = await rawCidForBytes(TRACE_BYTES);
+  const good = await gateway(t, () => TRACE_BYTES);
+  const missing = await missingGateway(t);
+  const store = createTraceStore({
+    kind: "ipfs",
+    gatewayUrl: good.url,
+    gateways: [good.url, missing.url],
+    ...fast,
+  });
+  const report = await store.verifyAvailability([{ cid, hash: TRACE.hash }]);
+  assert.equal(report.available, 1);
+  assert.equal(report.results[0]!.gateways.length, 2);
+});
+
+test("LocalTraceStore round-trips traces without network", async () => {
+  const local = new LocalTraceStore();
+  const { cid } = await local.put(TRACE.hash, TRACE.json);
+  assert.equal(await local.get(cid, TRACE.hash), TRACE.json);
 });

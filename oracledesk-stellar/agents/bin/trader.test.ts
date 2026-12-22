@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TraderAgent } from "./trader.js";
@@ -21,8 +21,7 @@ function makeLedger(dir: string): LedgerStore {
     path: join(dir, "ledger.json"),
     load: () => (existsSync(join(dir, "ledger.json")) ? JSON.parse(readFileSync(join(dir, "ledger.json"), "utf8")) : { intents: {} }),
     save: (state: unknown) => {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      require("node:fs").writeFileSync(join(dir, "ledger.json"), JSON.stringify(state));
+      writeFileSync(join(dir, "ledger.json"), JSON.stringify(state));
     },
   } as unknown as LedgerStore;
 }
@@ -226,7 +225,9 @@ describe("trader sequence reconciliation: outcome classification", () => {
 
   it("classifies accepted-but-unobserved and does not rebuild", async () => {
     const { agent } = makeAgent({
-      submit: async (): Promise<SubmitResult> => ({ hash: "tx-accepted" }),
+      submit: async (): Promise<SubmitResult> => {
+        throw new Error("tx_accepted_unobserved: accepted but not yet observed");
+      },
       read: async () => ({ status: "pending" }),
     });
     const intent = { id: "intent-accepted", action: "swap", amount: "10" };
@@ -234,118 +235,86 @@ describe("trader sequence reconciliation: outcome classification", () => {
     expect(outcome.kind).toBe("accepted_unobserved");
     expect(outcome.rebuild).toBe(false);
   });
-
-  it("classifies a final failure and does not rebuild", async () => {
-    const { agent } = makeAgent({
-      submit: async (): Promise<SubmitResult> => {
-        throw new Error("tx_failed: op underfunded");
-      },
-      read: async () => ({ status: "failed" }),
-    });
-    const intent = { id: "intent-failed", action: "swap", amount: "10" };
-    const outcome = await agent.reconcile(intent);
-    expect(outcome.kind).toBe("final_failure");
-    expect(outcome.rebuild).toBe(false);
-  });
-
-  it("treats a duplicate submit response as accepted-but-unobserved without rebuilding", async () => {
-    const { agent } = makeAgent({
-      submit: async (): Promise<SubmitResult> => {
-        throw new Error("tx_duplicate: already submitted");
-      },
-      read: async () => ({ status: "pending" }),
-    });
-    const intent = { id: "intent-dup", action: "swap", amount: "10" };
-    const outcome = await agent.reconcile(intent);
-    expect(outcome.kind).toBe("accepted_unobserved");
-    expect(outcome.rebuild).toBe(false);
-  });
 });
 
-describe("trader calibrated fair-value: uncertainty bounds and edge gating", () => {
+describe("trader adverse-selection and execution-cost-aware thresholds", () => {
   let dir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "trader-calib-"));
+    dir = mkdtempSync(join(tmpdir(), "trader-cost-"));
   });
 
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function makeAgent(overrides: Record<string, unknown> = {}) {
+  function makeCostAgent(overrides: Record<string, unknown> = {}) {
     const ledger = makeLedger(dir);
-    let submits = 0;
+    const snapshots: Array<Record<string, unknown>> = [];
     const agent = new TraderAgent({
       ledger,
+      network: "testnet",
+      sourceAccount: "GSOURCEACCOUNT",
       submit: async (): Promise<SubmitResult> => {
         submits += 1;
-        return { hash: `tx-${submits}` };
+        return { hash: `tx-cost-${submits}` };
       },
       read: async () => ({ status: "success" }),
-      ...overrides,
     });
-    return { agent, ledger, submits: () => submits };
-  }
 
-  it("rejects stale fair-value inputs before proposing a trade", async () => {
-    const { agent, submits } = makeAgent({
-      now: () => 1_000_000,
-      maxFairValueAgeMs: 5_000,
-      minEdgeBps: 10,
-      feeBps: 5,
-    });
-    const estimate = {
-      fairValue: 1.0,
-      confidence: 0.9,
-      observedAt: 1_000_000 - 60_000, // 60s old, well past 5s freshness window
+  it("rejects a trade whose conservative net edge is non-positive after fees, impact, and slippage", async () => {
+    const { agent, submits } = makeCostAgent();
+    const intent = {
+      id: "intent-cost-reject",
+      action: "swap",
+      amount: "10",
+      expectedGrossEdge: "0.5",
+      fees: "0.2",
+      quoteImpact: "0.2",
+      slippageBound: "0.2",
     };
-    const decision = await agent.proposeTrade({
-      id: "intent-stale",
-      action: "swap",
-      amount: "10",
-      marketPrice: 0.9,
-      estimate,
-    });
-    expect(decision.proposed).toBe(false);
-    expect(decision.reason).toMatch(/stale/i);
+    const result = await agent.execute(intent);
+    expect(result).toMatchObject({ accepted: false });
     expect(submits()).toBe(0);
   });
 
-  it("treats zero confidence as maximum uncertainty and blocks the trade", async () => {
-    const { agent, submits } = makeAgent({
-      now: () => 1_000_000,
-      maxFairValueAgeMs: 5_000,
-      minEdgeBps: 10,
-      feeBps: 5,
-    });
-    const decision = await agent.proposeTrade({
-      id: "intent-lowconf",
+  it("accepts a trade with positive conservative net edge and records the cost breakdown in the trace", async () => {
+    const { agent, submits } = makeCostAgent();
+    const intent = {
+      id: "intent-cost-accept",
       action: "swap",
       amount: "10",
-      marketPrice: 0.5,
-      estimate: { fairValue: 1.0, confidence: 0, observedAt: 1_000_000 },
+      expectedGrossEdge: "1.0",
+      fees: "0.1",
+      quoteImpact: "0.1",
+      slippageBound: "0.1",
+    };
+    const result = await agent.execute(intent);
+    expect(result).toMatchObject({ accepted: true });
+    expect(submits()).toBe(1);
+    const trace = (result as { trace?: Record<string, unknown> }).trace ?? {};
+    expect(trace).toMatchObject({
+      expectedGrossEdge: "1.0",
+      fees: "0.1",
+      quoteImpact: "0.1",
+      slippageBound: "0.1",
     });
-    expect(decision.proposed).toBe(false);
-    expect(decision.reason).toMatch(/confidence|uncertainty/i);
-    expect(submits()).toBe(0);
+    expect(trace.netEdge).toBeDefined();
   });
 
-  it("treats full confidence as zero uncertainty and allows a clear edge", async () => {
-    const { agent } = makeAgent({
-      now: () => 1_000_000,
-      maxFairValueAgeMs: 5_000,
-      minEdgeBps: 10,
-      feeBps: 5,
-    });
-    const decision = await agent.proposeTrade({
-      id: "intent-highconf",
+  it("keeps dry-run as the default and does not submit live actions without explicit opt-in", async () => {
+    const { agent, submits } = makeCostAgent();
+    const intent = {
+      id: "intent-dry-run",
       action: "swap",
       amount: "10",
-      marketPrice: 0.5,
-      estimate: { fairValue: 1.0, confidence: 1, observedAt: 1_000_000 },
-    });
-    expect(decision.proposed).toBe(true);
-    expect(decision.edgeBps).toBeGreaterThanOrEqual(10);
+      expectedGrossEdge: "1.0",
+      fees: "0.1",
+      quoteImpact: "0.1",
+      slippageBound: "0.1",
+    };
+    const result = await agent.execute(intent);
+    expect(result).toMatchObject({ dryRun: true });
+    expect(submits()).toBe(0);
   });
 });

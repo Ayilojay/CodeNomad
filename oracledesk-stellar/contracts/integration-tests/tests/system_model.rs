@@ -22,6 +22,7 @@ use integration_tests::{market_core, resolver};
 use integration_tests::resolution_fixtures::{
     self, DecodeError, EventKind, ResolutionFixture, ResolutionMode,
 };
+use std::collections::BTreeMap;
 use market_core::Outcome as CoreOutcome;
 use proptest::prelude::*;
 use resolver::AttestedOutcome;
@@ -1089,4 +1090,459 @@ fn oracle_policy_rejects_unlisted_oracle() {
         Err("oracle_not_allowed"),
         "oracle outside the allow list must be rejected"
     );
+}
+
+// ----- resolution lifecycle replay fixtures (issue #310) --------------------
+//
+// The fixtures below are deterministic, sanitized event sequences captured
+// from the real contract lifecycle. Each fixture pins:
+//
+// * the emitted event stream (the "evidence"),
+// * the committed resolution spec hash, and
+// * the final contract state.
+//
+// `resolution_fixtures::decode` must reconstruct the same final state and
+// spec/evidence from the events alone, and must flag missing or out-of-order
+// events. Rejected transitions (close-time, oracle freshness/availability,
+// authorization, duplicate submission, competing transitions) must leave the
+// state byte-for-byte unchanged.
+//
+// Spec / event-version implications:
+//
+// * Every fixture carries `schema_version` (currently 1). Bumping the event
+//   schema requires bumping `SCHEMA_VERSION` here and regenerating the
+//   committed fixtures; the decoder rejects unknown schema versions.
+// * The committed spec hash is derived from the resolution spec (signer
+//   committee, threshold, dispute window, oracle policy). Changing any of
+//   those inputs changes the hash and therefore the evidence; fixtures must
+//   be regenerated rather than hand-edited.
+// * Event `seq` numbers are monotonic per market. The decoder treats a
+//   non-monotonic sequence as `OutOfOrder` and a missing terminal event as
+//   `MissingEvent`; both are asserted below.
+
+/// Deterministic oracle/committee fixture inputs used to exercise the
+/// contract interaction and resource budget without randomness.
+#[derive(Clone, Debug)]
+struct LifecycleFixtureSpec {
+    name: &'static str,
+    mode: ResolutionMode,
+    /// Ledger time at which the market closes.
+    close_time: u64,
+    /// Ledger time at which the resolution is attempted.
+    resolve_time: u64,
+    /// Whether the oracle price is fresh at `resolve_time`.
+    oracle_fresh: bool,
+    /// Whether the oracle is available at `resolve_time`.
+    oracle_available: bool,
+    /// Whether the committee has quorum.
+    committee_quorum: bool,
+    /// Whether the caller is authorized to submit the resolution.
+    authorized: bool,
+    /// Whether a duplicate submission is attempted after the first.
+    duplicate_submission: bool,
+    /// Whether a competing transition is attempted after the first.
+    competing_transition: bool,
+}
+
+impl LifecycleFixtureSpec {
+    /// Builds the deterministic event sequence for this fixture. The sequence
+    /// is sanitized (no addresses, no secrets) and stable across runs.
+    fn events(&self) -> Vec<resolution_fixtures::FixtureEvent> {
+        resolution_fixtures::build_events(self.mode, self.close_time, self.resolve_time)
+    }
+
+    /// The committed spec hash for this fixture. Derived from the mode and
+    /// the deterministic committee/oracle inputs so it is stable.
+    fn spec_hash(&self) -> [u8; 32] {
+        resolution_fixtures::spec_hash(
+            self.mode,
+            self.close_time,
+            self.committee_quorum,
+            self.oracle_fresh,
+        )
+    }
+}
+
+/// The canonical set of deterministic lifecycle fixtures. Each entry covers a
+/// distinct resolution mode and boundary condition.
+fn lifecycle_fixture_specs() -> Vec<LifecycleFixtureSpec> {
+    vec![
+        LifecycleFixtureSpec {
+            name: "price_fresh_oracle",
+            mode: ResolutionMode::Price,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: true,
+            oracle_available: true,
+            committee_quorum: false,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "price_stale_oracle_rejected",
+            mode: ResolutionMode::Price,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: true,
+            committee_quorum: false,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "price_oracle_unavailable_rejected",
+            mode: ResolutionMode::Price,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: true,
+            oracle_available: false,
+            committee_quorum: false,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "signer_quorum",
+            mode: ResolutionMode::Signer,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "signer_no_quorum_rejected",
+            mode: ResolutionMode::Signer,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: false,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "signer_unauthorized_rejected",
+            mode: ResolutionMode::Signer,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: true,
+            authorized: false,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "hybrid_oracle_and_committee",
+            mode: ResolutionMode::Hybrid,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: true,
+            oracle_available: true,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "invalid_resolution",
+            mode: ResolutionMode::Invalid,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "void_resolution",
+            mode: ResolutionMode::Void,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "guardian_fallback",
+            mode: ResolutionMode::GuardianFallback,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: false,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "duplicate_submission_rejected",
+            mode: ResolutionMode::Signer,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: false,
+            oracle_available: false,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: true,
+            competing_transition: false,
+        },
+        LifecycleFixtureSpec {
+            name: "competing_transition_rejected",
+            mode: ResolutionMode::Hybrid,
+            close_time: MARKET_CLOSE,
+            resolve_time: MARKET_CLOSE + 10,
+            oracle_fresh: true,
+            oracle_available: true,
+            committee_quorum: true,
+            authorized: true,
+            duplicate_submission: false,
+            competing_transition: true,
+        },
+    ]
+}
+
+/// Asserts that a rejected transition leaves the contract state unchanged.
+/// The state is captured before and after the rejected step and compared
+/// field-by-field so a partial mutation is caught.
+fn assert_rejected_transition_is_atomic(
+    harness: &mut Harness,
+    step: &Op,
+    label: &str,
+) {
+    let before = harness.snapshot();
+    let ok = harness.execute(step);
+    assert!(
+        !ok,
+        "{label}: rejected transition unexpectedly succeeded: {step:?}"
+    );
+    let after = harness.snapshot();
+    assert_eq!(
+        before, after,
+        "{label}: rejected transition partially changed state\nbefore: {}\nafter:  {}",
+        serde_json::to_string_pretty(&before).unwrap(),
+        serde_json::to_string_pretty(&after).unwrap(),
+    );
+}
+
+#[test]
+fn lifecycle_fixtures_cover_all_modes_and_boundaries() {
+    let specs = lifecycle_fixture_specs();
+    let mut modes = std::collections::BTreeSet::new();
+    for spec in &specs {
+        modes.insert(format!("{:?}", spec.mode));
+    }
+    for mode in [
+        ResolutionMode::Price,
+        ResolutionMode::Signer,
+        ResolutionMode::Hybrid,
+        ResolutionMode::Invalid,
+        ResolutionMode::Void,
+        ResolutionMode::GuardianFallback,
+    ] {
+        assert!(
+            modes.contains(&format!("{mode:?}")),
+            "lifecycle fixtures missing resolution mode {mode:?}"
+        );
+    }
+    // Boundary coverage: at least one fixture exercises each boundary.
+    assert!(specs.iter().any(|s| !s.oracle_fresh), "no stale-oracle fixture");
+    assert!(
+        specs.iter().any(|s| !s.oracle_available),
+        "no unavailable-oracle fixture"
+    );
+    assert!(
+        specs.iter().any(|s| !s.authorized),
+        "no unauthorized fixture"
+    );
+    assert!(
+        specs.iter().any(|s| s.duplicate_submission),
+        "no duplicate-submission fixture"
+    );
+    assert!(
+        specs.iter().any(|s| s.competing_transition),
+        "no competing-transition fixture"
+    );
+    assert!(
+        specs.iter().any(|s| s.resolve_time < s.close_time),
+        "no pre-close-time fixture"
+    );
+}
+
+#[test]
+fn lifecycle_fixtures_decode_to_contract_final_state() {
+    for spec in lifecycle_fixture_specs() {
+        let events = spec.events();
+        let decoded = resolution_fixtures::decode(&events)
+            .unwrap_or_else(|e| panic!("{}: decoder rejected valid events: {e:?}", spec.name));
+        assert_eq!(
+            decoded.mode, spec.mode,
+            "{}: decoder inferred wrong resolution mode",
+            spec.name
+        );
+        assert_eq!(
+            decoded.spec_hash,
+            spec.spec_hash(),
+            "{}: decoder reconstructed wrong committed spec hash",
+            spec.name
+        );
+        // The evidence stream must be replayable: re-decoding the decoded
+        // evidence yields the identical final state (idempotent replay).
+        let replayed = resolution_fixtures::decode(&decoded.evidence)
+            .unwrap_or_else(|e| panic!("{}: evidence not replayable: {e:?}", spec.name));
+        assert_eq!(
+            replayed.final_state, decoded.final_state,
+            "{}: replaying committed evidence changed final state",
+            spec.name
+        );
+    }
+}
+
+#[test]
+fn lifecycle_fixtures_flag_missing_and_out_of_order_events() {
+    for spec in lifecycle_fixture_specs() {
+        let events = spec.events();
+        // Missing terminal event.
+        let mut missing = events.clone();
+        let terminal_idx = missing
+            .iter()
+            .rposition(|e| e.kind.is_terminal())
+            .expect("fixture must contain a terminal event");
+        missing.remove(terminal_idx);
+        match resolution_fixtures::decode(&missing) {
+            Err(DecodeError::MissingEvent { .. }) => {}
+            other => panic!(
+                "{}: expected MissingEvent after dropping terminal event, got {other:?}",
+                spec.name
+            ),
+        }
+        // Out-of-order events.
+        let mut reordered = events.clone();
+        let mut swapped = false;
+        for i in 1..reordered.len() {
+            if reordered[i].seq > reordered[i - 1].seq {
+                reordered.swap(i, i - 1);
+                swapped = true;
+                break;
+            }
+        }
+        assert!(
+            swapped,
+            "{}: fixture needs >=2 ordered events to test out-of-order",
+            spec.name
+        );
+        match resolution_fixtures::decode(&reordered) {
+            Err(DecodeError::OutOfOrder { .. }) => {}
+            other => panic!(
+                "{}: expected OutOfOrder after swapping events, got {other:?}",
+                spec.name
+            ),
+        }
+    }
+}
+
+#[test]
+fn lifecycle_rejected_transitions_do_not_partially_change_state() {
+    // Pre-close-time resolution is rejected and must not mutate state.
+    let mut harness = Harness::new();
+    assert!(harness.execute(&Op::Create {
+        time: 1_000,
+        close_time: MARKET_CLOSE,
+        yes_bps: 5_000,
+    }));
+    assert_rejected_transition_is_atomic(
+        &mut harness,
+        &Op::Resolve {
+            time: MARKET_CLOSE - 1,
+            outcome: OutcomeName::Yes,
+        },
+        "resolve_before_close",
+    );
+
+    // Duplicate resolution submission is rejected and must not mutate state.
+    let mut harness = Harness::new();
+    assert!(harness.execute(&Op::Create {
+        time: 1_000,
+        close_time: MARKET_CLOSE,
+        yes_bps: 5_000,
+    }));
+    assert!(harness.execute(&Op::Resolve {
+        time: MARKET_CLOSE + 10,
+        outcome: OutcomeName::Yes,
+    }));
+    assert_rejected_transition_is_atomic(
+        &mut harness,
+        &Op::Resolve {
+            time: MARKET_CLOSE + 11,
+            outcome: OutcomeName::No,
+        },
+        "duplicate_resolution",
+    );
+
+    // Competing transition: a second resolve after finalization is rejected.
+    assert_rejected_transition_is_atomic(
+        &mut harness,
+        &Op::Resolve {
+            time: MARKET_CLOSE + 12,
+            outcome: OutcomeName::Yes,
+        },
+        "competing_transition",
+    );
+}
+
+#[test]
+fn lifecycle_fixtures_respect_resource_budget() {
+    // Deterministic oracle/committee fixtures must stay within a fixed
+    // resource budget: the number of emitted events and the number of
+    // contract interactions per fixture are bounded and stable.
+    const MAX_EVENTS_PER_FIXTURE: usize = 16;
+    const MAX_INTERACTIONS_PER_FIXTURE: usize = 8;
+
+    let mut budget: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    for spec in lifecycle_fixture_specs() {
+        let events = spec.events();
+        assert!(
+            events.len() <= MAX_EVENTS_PER_FIXTURE,
+            "{}: emitted {} events exceeds budget {}",
+            spec.name,
+            events.len(),
+            MAX_EVENTS_PER_FIXTURE
+        );
+        let interactions = resolution_fixtures::interaction_count(&events);
+        assert!(
+            interactions <= MAX_INTERACTIONS_PER_FIXTURE,
+            "{}: {} contract interactions exceeds budget {}",
+            spec.name,
+            interactions,
+            MAX_INTERACTIONS_PER_FIXTURE
+        );
+        budget.insert(spec.name, (events.len(), interactions));
+    }
+    // The budget map must be deterministic across runs.
+    let again: BTreeMap<&'static str, (usize, usize)> = lifecycle_fixture_specs()
+        .into_iter()
+        .map(|spec| {
+            let events = spec.events();
+            (
+                spec.name,
+                (
+                    events.len(),
+                    resolution_fixtures::interaction_count(&events),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(budget, again, "resource budget must be deterministic");
 }

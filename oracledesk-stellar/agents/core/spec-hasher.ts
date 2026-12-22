@@ -39,6 +39,82 @@ export interface SpecHasher {
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
+/**
+ * Resolution spec versions understood by this module.
+ *
+ * Version selection rules (mirrored by the Rust reference in
+ * `scripts/spec-hash`):
+ *
+ *  - A spec that carries an explicit `version` field is hashed under exactly
+ *    that version; unknown versions are rejected, never coerced.
+ *  - A spec without a `version` field is treated as legacy version 1. This is
+ *    the only implicit selection allowed, and it is lossless because v1 is the
+ *    original encoding.
+ *  - Conversion between versions is only permitted when it is lossless and
+ *    unambiguous. Any conversion that would drop, reorder or reinterpret a
+ *    field is rejected rather than silently hashed.
+ */
+export const SUPPORTED_SPEC_VERSIONS = [1] as const;
+export type SpecVersion = (typeof SUPPORTED_SPEC_VERSIONS)[number];
+
+/** The spec version assumed when a spec omits `version`. */
+export const LEGACY_SPEC_VERSION: SpecVersion = 1;
+
+/** The spec version emitted by {@link canonicalizeSpecVersion}. */
+export const CURRENT_SPEC_VERSION: SpecVersion = 1;
+
+/** A spec tagged with the version it must be hashed under. */
+export type VersionedSpec = SpecJson & { version?: unknown };
+
+/**
+ * Resolves the version a spec must be hashed under, applying the selection
+ * rules documented on {@link SUPPORTED_SPEC_VERSIONS}. Rejects unknown or
+ * malformed versions instead of falling back to a default.
+ */
+export function selectSpecVersion(spec: VersionedSpec): SpecVersion {
+  const raw = (spec as Record<string, unknown>).version;
+  if (raw === undefined) return LEGACY_SPEC_VERSION;
+  if (typeof raw !== "number" || !Number.isInteger(raw)) {
+    throw new Error(`spec version: expected an integer version, got ${JSON.stringify(raw)}`);
+  }
+  if (!SUPPORTED_SPEC_VERSIONS.includes(raw as SpecVersion)) {
+    throw new Error(
+      `spec version: unsupported version ${raw}; supported: ${SUPPORTED_SPEC_VERSIONS.join(", ")}`,
+    );
+  }
+  return raw as SpecVersion;
+}
+
+/**
+ * Converts `spec` to `target` version, or throws when the conversion would be
+ * lossy or ambiguous. Only identity conversions are currently defined; adding
+ * a new version requires an explicit, lossless rule here and in the Rust
+ * reference.
+ */
+export function convertSpecVersion(spec: VersionedSpec, target: SpecVersion): VersionedSpec {
+  if (!SUPPORTED_SPEC_VERSIONS.includes(target)) {
+    throw new Error(
+      `spec version: unsupported target version ${JSON.stringify(target)}; ` +
+        `supported: ${SUPPORTED_SPEC_VERSIONS.join(", ")}`,
+    );
+  }
+  const from = selectSpecVersion(spec);
+  if (from === target) return spec;
+  throw new Error(
+    `spec version: lossy conversion from v${from} to v${target} is not allowed; ` +
+      `hash the spec under its original version instead`,
+  );
+}
+
+/**
+ * Returns a copy of `spec` tagged with its resolved version so that the
+ * commitment is computed over an explicit, unambiguous version field.
+ */
+export function canonicalizeSpecVersion(spec: VersionedSpec): VersionedSpec {
+  const version = selectSpecVersion(spec);
+  return { ...spec, version };
+}
+
 /** Schema versions of the canonical trace payload this module understands. */
 export const SUPPORTED_TRACE_SCHEMA_VERSIONS = [1] as const;
 export type TraceSchemaVersion = (typeof SUPPORTED_TRACE_SCHEMA_VERSIONS)[number];
@@ -170,6 +246,9 @@ export class CliSpecHasher implements SpecHasher {
   }
 
   async hash(spec: SpecJson): Promise<string> {
+    // Reject unsupported versions before shelling out so the CLI and the
+    // library agree on which specs are hashable at all.
+    selectSpecVersion(spec as VersionedSpec);
     const args = toSpecHashArgs(spec);
     const [file, argv] = this.opts.bin
       ? [this.opts.bin, args]
@@ -211,6 +290,14 @@ export async function loadLibrarySpecHasher(moduleName = "@oracledesk/resolution
   if (!fn) return undefined;
   return {
     async hash(spec) {
+      // The library only understands the current spec version; refuse to hand
+      // it a spec whose version would be silently reinterpreted.
+      const version = selectSpecVersion(spec as VersionedSpec);
+      if (version !== CURRENT_SPEC_VERSION) {
+        throw new Error(
+          `spec version: library hasher supports v${CURRENT_SPEC_VERSION} only, got v${version}`,
+        );
+      }
       const out = await fn(canonicalizeSpec(spec));
       const hex = typeof out === "string" ? out.toLowerCase() : Buffer.from(out).toString("hex");
       if (!HEX64.test(hex)) throw new Error(`resolution-spec returned a malformed hash: ${hex}`);
