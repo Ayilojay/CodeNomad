@@ -2,21 +2,16 @@
 name = "market-core"
 version = "0.1.0"
 edition = "2021"
-publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
-doctest = false
 
 [dependencies]
-oracledesk-types = { path = "../oracledesk-types" }
-soroban-sdk = "27.0.6"
+soroban-sdk = { workspace = true }
 
 [dev-dependencies]
-ed25519-dalek = "2"
-soroban-sdk = { version = "27.0.6", features = ["testutils"] }
+soroban-sdk = { workspace = true, features = ["testutils"] }
+proptest = "1"
 
-# `cfg(kani)` is only set by `cargo kani`; declaring it here keeps
-# `cargo clippy -D warnings` quiet about the proof module.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+[features]
+testutils = ["soroban-sdk/testutils"]

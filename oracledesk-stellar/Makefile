@@ -158,6 +158,17 @@ ADMIN_ROTATION_CONTRACT ?=
 admin-rotation-smoke: build
 	./scripts/admin-rotation-smoke.sh $(if $(ADMIN_ROTATION_CONTRACT),--contract $(ADMIN_ROTATION_CONTRACT),)
 
+# Multisig admin-rotation runbook validation (issue #339). Runs the full
+# least-privilege rotation procedure documented in
+# docs/runbooks/admin-rotation.md against a hermetic localnet: signer
+# verification, pending-transfer monitoring, delay/quorum edges, cancellation,
+# expiry, replay and unauthorized-execution checks, plus atomic/restartable
+# state transitions and manifest/event evidence for independent verification.
+# Requires `make build` first.
+ADMIN_ROTATION_RUNBOOK_CONTRACT ?=
+admin-rotation-runbook: build
+	./scripts/admin-rotation-smoke.sh --runbook $(if $(ADMIN_ROTATION_RUNBOOK_CONTRACT),--contract $(ADMIN_ROTATION_RUNBOOK_CONTRACT),)
+
 seed-market:
 	./scripts/seed-market.sh
 

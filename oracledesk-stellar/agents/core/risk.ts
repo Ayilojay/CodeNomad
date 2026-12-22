@@ -131,243 +131,117 @@ export function computeEvidenceHash(payload: unknown): string {
   return createHash("sha256").update(serialized).digest("hex");
 }
 
+export interface MarketClosureWindow {
+  /** Ledger sequence at which the market closes for trading. */
+  closeLedger: number;
+  /** Optional grace period (in ledgers) after close during which settlement is allowed. */
+  settlementGraceLedgers?: number;
+}
+
+export type MarketPhase = "open" | "closing" | "closed" | "settled";
+
+export interface MarketClosureState {
+  phase: MarketPhase;
+  /** True when new trades may be submitted. */
+  tradingAllowed: boolean;
+  /** True when the market is at or past its close ledger. */
+  closed: boolean;
+  /** Ledgers remaining until close (0 once closed). */
+  ledgersToClose: number;
+}
+
 /**
- * Stable strategy plugin contract. Strategies are pure, deterministic functions
- * of a market snapshot and agent configuration: given identical inputs they
- * must return byte-identical decisions. They never submit transactions; the
- * runtime remains responsible for dry-run/live gating and quote/slippage checks.
+ * Evaluate a market's lifecycle phase against the current ledger. Deterministic
+ * so close-time races (same-ledger price movement, delayed events) can be
+ * simulated without wall-clock dependence.
  */
-export type StrategyRole = "maker" | "trader";
+export function evaluateMarketClosure(
+  window: MarketClosureWindow,
+  currentLedger: number,
+): MarketClosureState {
+  const grace = Math.max(0, window.settlementGraceLedgers ?? 0);
+  const ledgersToClose = Math.max(0, window.closeLedger - currentLedger);
 
-export interface StrategyMarketSnapshot {
-  marketId: string;
-  /** Mid price in token units. */
-  midPrice: number;
-  /** Best bid price, if available. */
-  bestBid?: number;
-  /** Best ask price, if available. */
-  bestAsk?: number;
-  /** Available liquidity in token units. */
-  liquidity: bigint;
-  /** Observed signal value (e.g. normalized oracle signal). */
-  signal: number;
-  /** Timestamp of the snapshot in milliseconds. */
-  timestamp: number;
-}
-
-export interface StrategyAgentConfig {
-  agentId: string;
-  role: StrategyRole;
-  /** Fixed seed so repeated runs produce byte-stable decisions. */
-  seed: string;
-  /** Maximum notional the agent may commit per decision. */
-  maxNotional: bigint;
-  /** Maximum acceptable slippage in basis points. */
-  maxSlippageBps: number;
-  /** Maximum acceptable execution cost (fee) in basis points. */
-  maxFeeBps: number;
-  /** Maximum drawdown tolerated before the strategy stops quoting. */
-  maxDrawdownBps: number;
-  /** Maximum net exposure tolerated before the strategy stops quoting. */
-  maxExposure: bigint;
-  /** Strategy-specific parameters, validated at startup. */
-  params: Record<string, number>;
-}
-
-export type StrategyAction = "buy" | "sell" | "hold";
-
-export interface StrategyDecision {
-  action: StrategyAction;
-  /** Notional to trade in token units (0 for hold). */
-  notional: bigint;
-  /** Limit price for the decision, if applicable. */
-  price?: number;
-  /** Human-readable reason for the decision. */
-  reason: string;
-  /** Risk dimensions evaluated for this decision. */
-  risk: StrategyRiskReport;
-}
-
-export interface StrategyRiskReport {
-  drawdownBps: number;
-  exposure: bigint;
-  slippageBps: number;
-  capitalLimit: bigint;
-  executionCostBps: number;
-  withinLimits: boolean;
-}
-
-export interface StrategyPlugin {
-  readonly id: string;
-  readonly role: StrategyRole;
-  /** Validate startup configuration; throws on invalid parameters. */
-  validateConfig(config: StrategyAgentConfig): void;
-  /** Produce a deterministic decision for the given snapshot. */
-  decide(snapshot: StrategyMarketSnapshot, config: StrategyAgentConfig): StrategyDecision;
-}
-
-export class StrategyConfigError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "StrategyConfigError";
+  if (currentLedger < window.closeLedger) {
+    return {
+      phase: ledgersToClose <= 1 ? "closing" : "open",
+      tradingAllowed: true,
+      closed: false,
+      ledgersToClose,
+    };
   }
-}
 
-function assertConfigBasics(config: StrategyAgentConfig): void {
-  if (!config.agentId || config.agentId.trim() === "") {
-    throw new StrategyConfigError("agentId must be a non-empty string");
+  if (currentLedger < window.closeLedger + grace) {
+    return {
+      phase: "closed",
+      tradingAllowed: false,
+      closed: true,
+      ledgersToClose: 0,
+    };
   }
-  if (!config.seed || config.seed.trim() === "") {
-    throw new StrategyConfigError("seed must be a non-empty string");
-  }
-  if (config.maxNotional <= 0n) {
-    throw new StrategyConfigError("maxNotional must be positive");
-  }
-  if (!Number.isFinite(config.maxSlippageBps) || config.maxSlippageBps < 0) {
-    throw new StrategyConfigError("maxSlippageBps must be a non-negative number");
-  }
-  if (!Number.isFinite(config.maxFeeBps) || config.maxFeeBps < 0) {
-    throw new StrategyConfigError("maxFeeBps must be a non-negative number");
-  }
-  if (!Number.isFinite(config.maxDrawdownBps) || config.maxDrawdownBps < 0) {
-    throw new StrategyConfigError("maxDrawdownBps must be a non-negative number");
-  }
-  if (config.maxExposure < 0n) {
-    throw new StrategyConfigError("maxExposure must be non-negative");
-  }
-}
 
-function computeSlippageBps(snapshot: StrategyMarketSnapshot): number {
-  if (snapshot.bestBid === undefined || snapshot.bestAsk === undefined) return 0;
-  if (snapshot.midPrice <= 0) return 0;
-  const spread = snapshot.bestAsk - snapshot.bestBid;
-  if (spread <= 0) return 0;
-  return Math.round((spread / snapshot.midPrice) * 10_000);
-}
-
-function buildRiskReport(
-  snapshot: StrategyMarketSnapshot,
-  config: StrategyAgentConfig,
-  notional: bigint,
-  drawdownBps: number,
-): StrategyRiskReport {
-  const slippageBps = computeSlippageBps(snapshot);
-  const executionCostBps = config.maxFeeBps;
-  const withinLimits =
-    drawdownBps <= config.maxDrawdownBps &&
-    notional <= config.maxNotional &&
-    notional <= config.maxExposure &&
-    slippageBps <= config.maxSlippageBps &&
-    executionCostBps <= config.maxFeeBps;
   return {
-    drawdownBps,
-    exposure: notional,
-    slippageBps,
-    capitalLimit: config.maxNotional,
-    executionCostBps,
-    withinLimits,
+    phase: "settled",
+    tradingAllowed: false,
+    closed: true,
+    ledgersToClose: 0,
   };
 }
 
-/**
- * Deterministic maker strategy: quotes a passive buy when the signal is
- * favorable and liquidity is sufficient, otherwise holds. Never exceeds the
- * configured capital, exposure, slippage, or fee limits.
- */
-export const deterministicMakerStrategy: StrategyPlugin = {
-  id: "deterministic-maker",
-  role: "maker",
-  validateConfig(config: StrategyAgentConfig): void {
-    assertConfigBasics(config);
-    if (config.role !== "maker") {
-      throw new StrategyConfigError("deterministic-maker requires role 'maker'");
-    }
-    const threshold = config.params.threshold;
-    if (threshold === undefined || !Number.isFinite(threshold)) {
-      throw new StrategyConfigError("params.threshold must be a finite number");
-    }
-  },
-  decide(snapshot: StrategyMarketSnapshot, config: StrategyAgentConfig): StrategyDecision {
-    const threshold = config.params.threshold;
-    const favorable = snapshot.signal >= threshold;
-    const liquidityOk = snapshot.liquidity >= config.maxNotional;
-    const drawdownBps = 0;
-    const notional = favorable && liquidityOk ? config.maxNotional : 0n;
-    const risk = buildRiskReport(snapshot, config, notional, drawdownBps);
-    if (!favorable) {
-      return { action: "hold", notional: 0n, reason: "signal below threshold", risk };
-    }
-    if (!liquidityOk) {
-      return { action: "hold", notional: 0n, reason: "insufficient liquidity", risk };
-    }
-    if (!risk.withinLimits) {
-      return { action: "hold", notional: 0n, reason: "risk limits exceeded", risk };
-    }
-    return {
-      action: "buy",
-      notional,
-      price: snapshot.bestBid ?? snapshot.midPrice,
-      reason: "favorable signal with sufficient liquidity",
-      risk,
-    };
-  },
-};
+export interface BoundedRetryOptions {
+  /** Maximum number of attempts, including the first. */
+  maxAttempts: number;
+  /** Base delay in milliseconds for exponential backoff. */
+  baseDelayMs: number;
+  /** Upper bound on any single backoff delay. */
+  maxDelayMs?: number;
+  /** Optional clock injection for deterministic tests. */
+  now?: () => number;
+  /** Optional sleep injection for deterministic tests. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface BoundedRetryResult<T> {
+  ok: boolean;
+  value?: T;
+  error?: unknown;
+  attempts: number;
+  /** Total backoff time waited across retries, in milliseconds. */
+  waitedMs: number;
+}
 
 /**
- * Deterministic trader strategy: takes a directional position when the signal
- * is favorable and adverse conditions (liquidity, slippage, fees) are within
- * limits, otherwise holds.
+ * Run an operation with a strictly bounded number of retries and capped
+ * exponential backoff. Never retries more than `maxAttempts` times, so a
+ * transient RPC outage cannot spin unboundedly.
  */
-export const deterministicTraderStrategy: StrategyPlugin = {
-  id: "deterministic-trader",
-  role: "trader",
-  validateConfig(config: StrategyAgentConfig): void {
-    assertConfigBasics(config);
-    if (config.role !== "trader") {
-      throw new StrategyConfigError("deterministic-trader requires role 'trader'");
-    }
-    const threshold = config.params.threshold;
-    if (threshold === undefined || !Number.isFinite(threshold)) {
-      throw new StrategyConfigError("params.threshold must be a finite number");
-    }
-  },
-  decide(snapshot: StrategyMarketSnapshot, config: StrategyAgentConfig): StrategyDecision {
-    const threshold = config.params.threshold;
-    const favorable = snapshot.signal >= threshold;
-    const liquidityOk = snapshot.liquidity >= config.maxNotional;
-    const drawdownBps = 0;
-    const notional = favorable && liquidityOk ? config.maxNotional : 0n;
-    const risk = buildRiskReport(snapshot, config, notional, drawdownBps);
-    if (!favorable) {
-      return { action: "hold", notional: 0n, reason: "signal below threshold", risk };
-    }
-    if (!liquidityOk) {
-      return { action: "hold", notional: 0n, reason: "insufficient liquidity", risk };
-    }
-    if (!risk.withinLimits) {
-      return { action: "hold", notional: 0n, reason: "risk limits exceeded", risk };
-    }
-    return {
-      action: "buy",
-      notional,
-      price: snapshot.bestAsk ?? snapshot.midPrice,
-      reason: "favorable signal within risk limits",
-      risk,
-    };
-  },
-};
+export async function runWithBoundedRetry<T>(
+  operation: (attempt: number) => Promise<T>,
+  options: BoundedRetryOptions,
+): Promise<BoundedRetryResult<T>> {
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts));
+  const maxDelayMs = options.maxDelayMs ?? options.baseDelayMs * 2 ** (maxAttempts - 1);
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = options.now ?? (() => Date.now());
 
-export const BUILTIN_STRATEGIES: Record<string, StrategyPlugin> = {
-  [deterministicMakerStrategy.id]: deterministicMakerStrategy,
-  [deterministicTraderStrategy.id]: deterministicTraderStrategy,
-};
+  let waitedMs = 0;
+  let lastError: unknown;
 
-export function resolveStrategy(id: string): StrategyPlugin {
-  const strategy = BUILTIN_STRATEGIES[id];
-  if (!strategy) {
-    throw new StrategyConfigError(`unknown strategy '${id}'`);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const value = await operation(attempt);
+      return { ok: true, value, attempts: attempt, waitedMs };
+    } catch (error) {
+      lastError = error;
+      if (attempt === maxAttempts) break;
+      const delay = Math.min(maxDelayMs, options.baseDelayMs * 2 ** (attempt - 1));
+      const startedAt = now();
+      await sleep(delay);
+      waitedMs += Math.max(0, now() - startedAt);
+    }
   }
-  return strategy;
+
+  return { ok: false, error: lastError, attempts: maxAttempts, waitedMs };
 }
 
 export interface AgentRiskState {
@@ -489,13 +363,13 @@ export function evaluateTreasuryStress(
 
   let capitalAtRisk = 0n;
   let totalLoss = 0n;
-  const results: DeploymentStressResult[] = [];
+  const perDeployment: DeploymentStressResult[] = [];
 
   for (const deployment of relevant) {
-    capitalAtRisk += deployment.notional;
     const loss = toBigIntFraction(deployment.notional, drawdown);
+    capitalAtRisk += deployment.notional;
     totalLoss += loss;
-    results.push({
+    perDeployment.push({
       deploymentId: deployment.id,
       marketId: deployment.marketId,
       loss,
@@ -505,7 +379,8 @@ export function evaluateTreasuryStress(
 
   let remainingLiquidity = scenario.sharedLiquidity > 0n ? scenario.sharedLiquidity : 0n;
   let uncoveredLoss = 0n;
-  for (const result of results) {
+
+  for (const result of perDeployment) {
     const absorbed = result.loss <= remainingLiquidity ? result.loss : remainingLiquidity;
     remainingLiquidity -= absorbed;
     result.uncoveredLoss = result.loss - absorbed;
@@ -517,14 +392,14 @@ export function evaluateTreasuryStress(
     capitalAtRisk,
     totalLoss,
     uncoveredLoss,
-    deployments: results,
+    deployments: perDeployment,
     onChainControls: [
       "maxTrade",
       "maxMarket",
       "maxDaily",
       "maxNetExposure",
-      "quoteSlippageCheck",
+      "treasuryBalance",
     ],
-    offChainControls: ["strategyRiskReport", "dryRunDefault"],
+    offChainControls: ["signalFreshness", "boundedRetry", "marketClosurePhase"],
   };
 }

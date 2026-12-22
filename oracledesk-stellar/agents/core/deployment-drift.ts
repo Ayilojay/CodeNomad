@@ -59,6 +59,339 @@ export function loadManifest(
   return result.data as ValidatedDeployments;
 }
 
+// ─── Timelock-admin deployment mode (#338) ────────────────────────────────────
+
+/**
+ * Deployment admin mode.  `eoa` keeps the historical behaviour where the
+ * deployer account is the contract admin.  `timelock` requires an explicit
+ * operator flow: the deployer proposes the timelock as admin, the timelock
+ * accepts, and the resulting authority is verified and recorded in a
+ * machine-readable manifest so the handover can be independently audited and
+ * resumed after a restart.
+ */
+export type AdminMode = "eoa" | "timelock";
+
+export interface TimelockConfig {
+  /** Address of the timelock contract that will become admin. */
+  timelockAddress: string;
+  /** Minimum delay (ledgers) before a queued proposal can be executed. */
+  delayLedgers: number;
+  /** Minimum number of approvals required before execution. */
+  quorum: number;
+  /** Addresses allowed to propose/approve/execute timelock actions. */
+  proposers: string[];
+  /** Addresses allowed to accept admin handovers. */
+  acceptors: string[];
+}
+
+export type HandoverStatus =
+  | "proposed"
+  | "accepted"
+  | "cancelled"
+  | "expired"
+  | "executed";
+
+export interface HandoverRecord {
+  contract: keyof ValidatedDeployments["contracts"];
+  contractAddress: string;
+  /** Deterministic proposal id derived from contract + timelock + nonce. */
+  proposalId: string;
+  proposer: string;
+  acceptor: string;
+  status: HandoverStatus;
+  /** Ledger at which the proposal was created. */
+  proposedAtLedger: number;
+  /** Ledger after which the proposal can no longer be executed. */
+  expiresAtLedger: number;
+  /** Ledger at which the handover was accepted, when applicable. */
+  acceptedAtLedger?: number;
+  /** Ledger at which the handover was executed, when applicable. */
+  executedAtLedger?: number;
+  /** Approvals collected so far (addresses). */
+  approvals: string[];
+  /** Reason recorded for cancellation/expiry, when applicable. */
+  reason?: string;
+}
+
+export interface TimelockManifest {
+  mode: AdminMode;
+  network: string;
+  timelock: TimelockConfig;
+  /** Per-contract accepted admin, verified after deployment. */
+  acceptedAdmins: Partial<
+    Record<keyof ValidatedDeployments["contracts"], string>
+  >;
+  handovers: HandoverRecord[];
+  /** ISO-8601 timestamp of the last manifest update. */
+  updatedAt: string;
+}
+
+export class TimelockModeError extends Error {
+  constructor(public readonly reason: string) {
+    super(`timelock-admin mode error: ${reason}`);
+    this.name = "TimelockModeError";
+  }
+}
+
+/**
+ * Deterministic proposal id: sha256 over contract address, timelock address
+ * and a monotonically increasing nonce.  Stable across restarts so a resumed
+ * operator flow can look up the same proposal.
+ */
+export function deriveProposalId(
+  contractAddress: string,
+  timelockAddress: string,
+  nonce: number,
+): string {
+  return createHash("sha256")
+    .update(`${contractAddress}:${timelockAddress}:${nonce}`)
+    .digest("hex");
+}
+
+/**
+ * Validates the timelock configuration before any handover is attempted.
+ * Returns a list of problems; empty means the config is usable.
+ */
+export function validateTimelockConfig(config: TimelockConfig): string[] {
+  const problems: string[] = [];
+  if (!StrKey.isValidContract(config.timelockAddress)) {
+    problems.push(
+      `timelockAddress is not a valid contract id: ${config.timelockAddress}`,
+    );
+  }
+  if (!Number.isInteger(config.delayLedgers) || config.delayLedgers < 0) {
+    problems.push(`delayLedgers must be a non-negative integer`);
+  }
+  if (!Number.isInteger(config.quorum) || config.quorum < 1) {
+    problems.push(`quorum must be a positive integer`);
+  }
+  if (config.proposers.length === 0) {
+    problems.push(`at least one proposer is required`);
+  }
+  if (config.acceptors.length === 0) {
+    problems.push(`at least one acceptor is required`);
+  }
+  if (config.quorum > config.proposers.length) {
+    problems.push(
+      `quorum (${config.quorum}) exceeds proposer count (${config.proposers.length})`,
+    );
+  }
+  return problems;
+}
+
+/**
+ * Checks whether `actor` is allowed to perform a timelock action.  Role
+ * boundaries are enforced explicitly so unauthorized execution is rejected
+ * before any state transition.
+ */
+export function assertRole(
+  config: TimelockConfig,
+  actor: string,
+  role: "proposer" | "acceptor",
+): void {
+  const allowed = role === "proposer" ? config.proposers : config.acceptors;
+  if (!allowed.includes(actor)) {
+    throw new TimelockModeError(
+      `actor ${actor} is not an authorized ${role}`,
+    );
+  }
+}
+
+/**
+ * Creates a new handover proposal.  Deterministic and idempotent: re-running
+ * with the same nonce returns the existing proposal rather than duplicating.
+ */
+export function proposeHandover(
+  manifest: TimelockManifest,
+  contract: keyof ValidatedDeployments["contracts"],
+  contractAddress: string,
+  proposer: string,
+  nonce: number,
+  currentLedger: number,
+): HandoverRecord {
+  assertRole(manifest.timelock, proposer, "proposer");
+  const proposalId = deriveProposalId(
+    contractAddress,
+    manifest.timelock.timelockAddress,
+    nonce,
+  );
+  const existing = manifest.handovers.find((h) => h.proposalId === proposalId);
+  if (existing) return existing;
+  const record: HandoverRecord = {
+    contract,
+    contractAddress,
+    proposalId,
+    proposer,
+    acceptor: manifest.timelock.timelockAddress,
+    status: "proposed",
+    proposedAtLedger: currentLedger,
+    expiresAtLedger: currentLedger + manifest.timelock.delayLedgers,
+    approvals: [proposer],
+  };
+  manifest.handovers.push(record);
+  manifest.updatedAt = new Date().toISOString();
+  return record;
+}
+
+/**
+ * Records an approval from a proposer.  Rejects replays (duplicate approvals)
+ * and approvals after the proposal has left the `proposed` state.
+ */
+export function approveHandover(
+  manifest: TimelockManifest,
+  proposalId: string,
+  approver: string,
+): HandoverRecord {
+  assertRole(manifest.timelock, approver, "proposer");
+  const record = manifest.handovers.find((h) => h.proposalId === proposalId);
+  if (!record) {
+    throw new TimelockModeError(`unknown proposal ${proposalId}`);
+  }
+  if (record.status !== "proposed") {
+    throw new TimelockModeError(
+      `cannot approve proposal in status ${record.status}`,
+    );
+  }
+  if (record.approvals.includes(approver)) {
+    throw new TimelockModeError(`replay: ${approver} already approved`);
+  }
+  record.approvals.push(approver);
+  manifest.updatedAt = new Date().toISOString();
+  return record;
+}
+
+/**
+ * Accepts the admin handover on behalf of the timelock.  Enforces delay and
+ * quorum edges, expiry, and role boundaries.
+ */
+export function acceptHandover(
+  manifest: TimelockManifest,
+  proposalId: string,
+  acceptor: string,
+  currentLedger: number,
+): HandoverRecord {
+  assertRole(manifest.timelock, acceptor, "acceptor");
+  const record = manifest.handovers.find((h) => h.proposalId === proposalId);
+  if (!record) {
+    throw new TimelockModeError(`unknown proposal ${proposalId}`);
+  }
+  if (record.status !== "proposed") {
+    throw new TimelockModeError(
+      `cannot accept proposal in status ${record.status}`,
+    );
+  }
+  if (currentLedger < record.proposedAtLedger + manifest.timelock.delayLedgers) {
+    throw new TimelockModeError(
+      `delay not elapsed: need ledger ${record.proposedAtLedger + manifest.timelock.delayLedgers}, got ${currentLedger}`,
+    );
+  }
+  if (currentLedger > record.expiresAtLedger) {
+    record.status = "expired";
+    record.reason = `expired at ledger ${record.expiresAtLedger}`;
+    manifest.updatedAt = new Date().toISOString();
+    throw new TimelockModeError(record.reason);
+  }
+  if (record.approvals.length < manifest.timelock.quorum) {
+    throw new TimelockModeError(
+      `quorum not met: need ${manifest.timelock.quorum}, have ${record.approvals.length}`,
+    );
+  }
+  record.status = "accepted";
+  record.acceptedAtLedger = currentLedger;
+  manifest.updatedAt = new Date().toISOString();
+  return record;
+}
+
+/**
+ * Executes an accepted handover, recording the verified accepted admin.
+ * Rejects replay (already executed) and unauthorized actors.
+ */
+export function executeHandover(
+  manifest: TimelockManifest,
+  proposalId: string,
+  executor: string,
+  currentLedger: number,
+): HandoverRecord {
+  assertRole(manifest.timelock, executor, "acceptor");
+  const record = manifest.handovers.find((h) => h.proposalId === proposalId);
+  if (!record) {
+    throw new TimelockModeError(`unknown proposal ${proposalId}`);
+  }
+  if (record.status === "executed") {
+    throw new TimelockModeError(`replay: proposal ${proposalId} already executed`);
+  }
+  if (record.status !== "accepted") {
+    throw new TimelockModeError(
+      `cannot execute proposal in status ${record.status}`,
+    );
+  }
+  if (currentLedger > record.expiresAtLedger) {
+    record.status = "expired";
+    record.reason = `expired at ledger ${record.expiresAtLedger}`;
+    manifest.updatedAt = new Date().toISOString();
+    throw new TimelockModeError(record.reason);
+  }
+  record.status = "executed";
+  record.executedAtLedger = currentLedger;
+  manifest.acceptedAdmins[record.contract] = manifest.timelock.timelockAddress;
+  manifest.updatedAt = new Date().toISOString();
+  return record;
+}
+
+/**
+ * Cancels a pending proposal.  Only proposers may cancel, and only while the
+ * proposal has not been executed.
+ */
+export function cancelHandover(
+  manifest: TimelockManifest,
+  proposalId: string,
+  actor: string,
+  reason: string,
+): HandoverRecord {
+  assertRole(manifest.timelock, actor, "proposer");
+  const record = manifest.handovers.find((h) => h.proposalId === proposalId);
+  if (!record) {
+    throw new TimelockModeError(`unknown proposal ${proposalId}`);
+  }
+  if (record.status === "executed") {
+    throw new TimelockModeError(`cannot cancel executed proposal ${proposalId}`);
+  }
+  record.status = "cancelled";
+  record.reason = reason;
+  manifest.updatedAt = new Date().toISOString();
+  return record;
+}
+
+/**
+ * Verifies that each contract's accepted admin matches the timelock address.
+ * Returns a list of mismatches; empty means every contract is timelock-admin.
+ */
+export function verifyAcceptedAdmins(
+  manifest: TimelockManifest,
+  contracts: ValidatedDeployments["contracts"],
+): string[] {
+  const problems: string[] = [];
+  for (const name of Object.keys(contracts) as Array<
+    keyof ValidatedDeployments["contracts"]
+  >) {
+    const accepted = manifest.acceptedAdmins[name];
+    if (accepted !== manifest.timelock.timelockAddress) {
+      problems.push(
+        `contract ${name} accepted admin is ${accepted ?? "(none)"}, expected timelock ${manifest.timelock.timelockAddress}`,
+      );
+    }
+  }
+  return problems;
+}
+
+/**
+ * Serializes the timelock manifest to a stable, machine-readable JSON string
+ * so operators can independently verify proposals and completed handovers.
+ */
+export function serializeTimelockManifest(manifest: TimelockManifest): string {
+  return JSON.stringify(manifest, null, 2);
+}
+
 // ─── Live contract probing ────────────────────────────────────────────────────
 
 export interface LiveContractInfo {
@@ -239,147 +572,6 @@ export interface DriftCheckOptions {
  * Checks every contract in `manifest.contracts` against the network.
  * Returns a full `DriftReport`; never throws.
  *
- * The network passphrase is not re-verified here (that is `loadAgentConfig`'s
- * responsibility).  This function focuses on address and WASM hash drift.
- */
-export async function checkDeploymentDrift(
-  opts: DriftCheckOptions,
-): Promise<DriftReport> {
-  const {
-    rpcUrl,
-    manifest,
-    manifestPath,
-    expectedHashes = {},
-    probeTimeoutMs = 10_000,
-    now = () => new Date(),
-  } = opts;
-  const probe = opts.probe ?? rpcContractProbe(probeTimeoutMs);
-  const network = manifest.network ?? "testnet";
+ * The network passphrase is not re-verified here (that is `l
 
-  // 1. Validate all addresses before touching the network.
-  const invalidAddresses: string[] = [];
-  for (const [name, address] of Object.entries(manifest.contracts)) {
-    if (!StrKey.isValidContract(address)) {
-      invalidAddresses.push(
-        `contracts.${name} has invalid address: ${JSON.stringify(address)}`,
-      );
-    }
-  }
-
-  const checkedAt = now().toISOString();
-  const contracts: ContractDriftEntry[] = [];
-  let latestLedger = 0;
-
-  // 2. Skip network probes when any address is invalid — the RPC call would
-  //    fail anyway and the error message would obscure the real problem.
-  if (invalidAddresses.length > 0) {
-    for (const [name, address] of Object.entries(manifest.contracts)) {
-      contracts.push({
-        name: name as keyof ValidatedDeployments["contracts"],
-        address,
-        status: { tag: "probe-error", reason: "address validation failed; network probe skipped" },
-      });
-    }
-  } else {
-    // 3. Probe each contract.  Run concurrently: if one RPC call hangs it
-    //    should not hold up the others.
-    const results = await Promise.all(
-      (
-        Object.entries(manifest.contracts) as [
-          keyof ValidatedDeployments["contracts"],
-          string,
-        ][]
-      ).map(async ([name, address]) => {
-        const { outcome, latestLedger: ll } = await probe.probe(
-          rpcUrl,
-          address,
-        );
-        return { name, address, outcome, latestLedger: ll };
-      }),
-    );
-
-    for (const { name, address, outcome, latestLedger: ll } of results) {
-      if (ll > latestLedger) latestLedger = ll;
-      let status: ContractDriftStatus;
-      if (outcome.tag === "ok") {
-        const expected = expectedHashes[name];
-        if (
-          expected !== undefined &&
-          outcome.info.wasmHash !== expected.toLowerCase()
-        ) {
-          status = {
-            tag: "wasm-drift",
-            liveHash: outcome.info.wasmHash,
-            expectedHash: expected.toLowerCase(),
-            liveUntilLedger: outcome.info.liveUntilLedger,
-          };
-        } else {
-          status = {
-            tag: "live",
-            wasmHash: outcome.info.wasmHash,
-            liveUntilLedger: outcome.info.liveUntilLedger,
-          };
-        }
-      } else if (outcome.tag === "missing") {
-        status = { tag: "missing" };
-      } else if (outcome.tag === "archived") {
-        status = { tag: "archived", liveUntilLedger: outcome.liveUntilLedger };
-      } else {
-        // outcome.tag === "error"
-        status = { tag: "probe-error", reason: outcome.reason };
-      }
-      contracts.push({ name, address, status });
-    }
-  }
-
-  // 4. Collect problems from every contract entry.
-  const problems: string[] = [];
-  for (const entry of contracts) {
-    const loc = `contracts.${entry.name} (${entry.address})`;
-    switch (entry.status.tag) {
-      case "live":
-        // No problem.
-        break;
-      case "missing":
-        problems.push(
-          `${loc}: not found on ${network} — manifest may be stale or the network was reset`,
-        );
-        break;
-      case "archived":
-        problems.push(
-          `${loc}: archived (liveUntilLedger=${entry.status.liveUntilLedger}) — restore with: stellar contract restore --id ${entry.address} --network ${network}`,
-        );
-        break;
-      case "wasm-drift":
-        problems.push(
-          `${loc}: WASM hash mismatch — live=${entry.status.liveHash} expected=${entry.status.expectedHash}`,
-        );
-        break;
-      case "probe-error":
-        problems.push(`${loc}: probe failed — ${entry.status.reason}`);
-        break;
-    }
-  }
-
-  for (const msg of invalidAddresses) {
-    problems.push(msg);
-  }
-
-  return {
-    manifestPath,
-    rpcUrl,
-    network,
-    checkedAt,
-    latestLedger,
-    contracts,
-    clean: problems.length === 0,
-    problems,
-    invalidAddresses,
-  };
-}
-
-// ─── Utility: sha256 of a Buffer (used by tests and fixtures) ─────────────────
-
-export function sha256Hex(data: Buffer): string {
-  return createHash("sha256").update(data).digest("hex");
-}
+/* … truncated 4510 chars — edit only what you need near the top … */

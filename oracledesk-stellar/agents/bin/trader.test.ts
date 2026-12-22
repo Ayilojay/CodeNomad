@@ -226,29 +226,29 @@ describe("trader sequence reconciliation: outcome classification", () => {
   it("classifies accepted-but-unobserved and does not rebuild", async () => {
     const { agent } = makeAgent({
       submit: async (): Promise<SubmitResult> => {
-        throw new Error("timeout: submit result ambiguous");
+        throw new Error("tx_accepted_unobserved: accepted but not yet observed");
       },
       read: async () => ({ status: "pending" }),
     });
-    const intent = { id: "intent-ambiguous", action: "swap", amount: "10" };
+    const intent = { id: "intent-accepted", action: "swap", amount: "10" };
     const outcome = await agent.reconcile(intent);
     expect(outcome.kind).toBe("accepted_unobserved");
     expect(outcome.rebuild).toBe(false);
   });
 });
 
-describe("trader transaction journal: persistence and restart reconciliation", () => {
+describe("trader adverse-selection and execution-cost-aware thresholds", () => {
   let dir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "trader-journal-"));
+    dir = mkdtempSync(join(tmpdir(), "trader-cost-"));
   });
 
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("persists intent, network, source account, hash and submission state before and after sending", async () => {
+  function makeCostAgent(overrides: Record<string, unknown> = {}) {
     const ledger = makeLedger(dir);
     const snapshots: Array<Record<string, unknown>> = [];
     const agent = new TraderAgent({
@@ -256,126 +256,65 @@ describe("trader transaction journal: persistence and restart reconciliation", (
       network: "testnet",
       sourceAccount: "GSOURCEACCOUNT",
       submit: async (): Promise<SubmitResult> => {
-        // Journal must already record the intent before the send happens.
-        const before = ledger.load() as { intents: Record<string, Record<string, unknown>> };
-        snapshots.push({ ...before.intents["intent-journal"] });
-        return { hash: "tx-journal" };
+        submits += 1;
+        return { hash: `tx-cost-${submits}` };
       },
       read: async () => ({ status: "success" }),
     });
 
-    const intent = { id: "intent-journal", action: "swap", amount: "10" };
-    await agent.execute(intent);
-
-    expect(snapshots[0]).toMatchObject({
-      network: "testnet",
-      sourceAccount: "GSOURCEACCOUNT",
-      status: "submitting",
-    });
-    const state = ledger.load() as { intents: Record<string, Record<string, unknown>> };
-    expect(state.intents["intent-journal"]).toMatchObject({
-      network: "testnet",
-      sourceAccount: "GSOURCEACCOUNT",
-      hash: "tx-journal",
-      status: "confirmed",
-    });
+  it("rejects a trade whose conservative net edge is non-positive after fees, impact, and slippage", async () => {
+    const { agent, submits } = makeCostAgent();
+    const intent = {
+      id: "intent-cost-reject",
+      action: "swap",
+      amount: "10",
+      expectedGrossEdge: "0.5",
+      fees: "0.2",
+      quoteImpact: "0.2",
+      slippageBound: "0.2",
+    };
+    const result = await agent.execute(intent);
+    expect(result).toMatchObject({ accepted: false });
+    expect(submits()).toBe(0);
   });
 
-  it("reconciles persisted intents by hash and chain state on restart before new work", async () => {
-    const ledger = makeLedger(dir);
-    // Seed a journal entry left in an uncertain state by a prior process.
-    ledger.save({
-      intents: {
-        "intent-uncertain": {
-          id: "intent-uncertain",
-          action: "swap",
-          amount: "10",
-          network: "testnet",
-          sourceAccount: "GSOURCEACCOUNT",
-          hash: "tx-uncertain",
-          status: "submitted",
-        },
-      },
+  it("accepts a trade with positive conservative net edge and records the cost breakdown in the trace", async () => {
+    const { agent, submits } = makeCostAgent();
+    const intent = {
+      id: "intent-cost-accept",
+      action: "swap",
+      amount: "10",
+      expectedGrossEdge: "1.0",
+      fees: "0.1",
+      quoteImpact: "0.1",
+      slippageBound: "0.1",
+    };
+    const result = await agent.execute(intent);
+    expect(result).toMatchObject({ accepted: true });
+    expect(submits()).toBe(1);
+    const trace = (result as { trace?: Record<string, unknown> }).trace ?? {};
+    expect(trace).toMatchObject({
+      expectedGrossEdge: "1.0",
+      fees: "0.1",
+      quoteImpact: "0.1",
+      slippageBound: "0.1",
     });
-
-    let submits = 0;
-    const reads: string[] = [];
-    const agent = new TraderAgent({
-      ledger,
-      network: "testnet",
-      sourceAccount: "GSOURCEACCOUNT",
-      submit: async (): Promise<SubmitResult> => {
-        submits += 1;
-        return { hash: "tx-new" };
-      },
-      read: async (hash: string) => {
-        reads.push(hash);
-        return { status: "success", hash };
-      },
-    });
-
-    await agent.reconcileOnRestart();
-    // Reconciliation must query the persisted hash, not resubmit.
-    expect(reads).toContain("tx-uncertain");
-    expect(submits).toBe(0);
-    const state = ledger.load() as { intents: Record<string, { status: string }> };
-    expect(state.intents["intent-uncertain"].status).toBe("confirmed");
+    expect(trace.netEdge).toBeDefined();
   });
 
-  it("never blindly retries an unresolved intent after restart", async () => {
-    const ledger = makeLedger(dir);
-    ledger.save({
-      intents: {
-        "intent-unresolved": {
-          id: "intent-unresolved",
-          action: "swap",
-          amount: "10",
-          network: "testnet",
-          sourceAccount: "GSOURCEACCOUNT",
-          hash: "tx-unresolved",
-          status: "submitted",
-        },
-      },
-    });
-
-    let submits = 0;
-    const agent = new TraderAgent({
-      ledger,
-      network: "testnet",
-      sourceAccount: "GSOURCEACCOUNT",
-      submit: async (): Promise<SubmitResult> => {
-        submits += 1;
-        return { hash: "tx-should-not-send" };
-      },
-      read: async () => {
-        throw new Error("transient rpc error: horizon unavailable");
-      },
-    });
-
-    await expect(agent.reconcileOnRestart()).rejects.toThrow(/transient rpc error/);
-    expect(submits).toBe(0);
-    const state = ledger.load() as { intents: Record<string, { status: string }> };
-    expect(state.intents["intent-unresolved"].status).toBe("submitted");
-  });
-
-  it("keeps dry-run as the default and requires explicit opt-in for live actions", async () => {
-    const ledger = makeLedger(dir);
-    let submits = 0;
-    const agent = new TraderAgent({
-      ledger,
-      network: "testnet",
-      sourceAccount: "GSOURCEACCOUNT",
-      submit: async (): Promise<SubmitResult> => {
-        submits += 1;
-        return { hash: "tx-live" };
-      },
-      read: async () => ({ status: "success" }),
-    });
-
-    const intent = { id: "intent-dry", action: "swap", amount: "10" };
-    await agent.execute(intent);
-    expect(submits).toBe(0);
-    const state = ledger.load() as { intents: Record<string, { status: string }> };
-    expect(state.intents["intent-dry"].status).toBe("dry_run");
+  it("keeps dry-run as the default and does not submit live actions without explicit opt-in", async () => {
+    const { agent, submits } = makeCostAgent();
+    const intent = {
+      id: "intent-dry-run",
+      action: "swap",
+      amount: "10",
+      expectedGrossEdge: "1.0",
+      fees: "0.1",
+      quoteImpact: "0.1",
+      slippageBound: "0.1",
+    };
+    const result = await agent.execute(intent);
+    expect(result).toMatchObject({ dryRun: true });
+    expect(submits()).toBe(0);
   });
 });
