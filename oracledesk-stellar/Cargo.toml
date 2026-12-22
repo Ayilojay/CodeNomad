@@ -8,6 +8,7 @@ members = [
     "contracts/timelock",
     "contracts/router",
     "contracts/integration-tests",
+    "sdk",
 ]
 resolver = "2"
 
