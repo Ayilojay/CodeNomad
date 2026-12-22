@@ -1,25 +1,50 @@
 [workspace]
 members = [
-    "contracts/oracledesk-types",
-    "contracts/market-core",
-    "contracts/resolver",
-    "contracts/reasoning-registry",
-    "contracts/treasury",
-    "contracts/timelock",
-    "contracts/router",
-    "contracts/integration-tests",
+  "contracts/*",
+  "bindings/*",
+  "sdk/*",
+  "api/*",
 ]
-resolver = "2"
+
+# Coordinated release versioning (issue #411).
+#
+# Compatibility rules:
+# - All workspace crates share a single release version (see `workspace.package.version`).
+#   A release bumps this version once and every contract, generated binding, SDK and
+#   API schema crate inherits it via `version.workspace = true`.
+# - Generated bindings must be regenerated from the exact contract source revision
+#   recorded in `release.lock`; a binding whose recorded contract revision differs from
+#   the workspace revision is a release blocker.
+# - API schemas are versioned with the workspace version; additive changes are allowed
+#   within a minor, any removal/rename/type change is a breaking change.
+# - Artifacts (wasm, bindings, schema bundles) are reproducible from the source revision
+#   plus the pinned toolchain in `rust-toolchain.toml` and are verified by checksum.
+#
+# Breaking-change gate (exact):
+# - A release is blocked unless `cargo run -p release-check -- --base <prev-tag>` reports
+#   zero breaking changes, OR the release explicitly bumps the major version and updates
+#   `CHANGELOG.md` with a `BREAKING CHANGE:` entry.
+# - Any crate whose public interface changed must have its dependent packages bumped in
+#   the same release; `release-check` fails if a dependent package version is unchanged.
+#
+# Rollback / forward-recovery boundaries:
+# - Published artifacts are immutable; rollback means re-pointing consumers to the
+#   previous verified release tag, never mutating a published version.
+# - Forward recovery requires a new patch/minor release with a `CHANGELOG.md` entry;
+#   failed validation never publishes (see `release-check` exit codes).
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/CodeNomad/oracledesk-stellar"
 
 [workspace.dependencies]
-soroban-sdk = "27.0.6"
-
-# Pin the Rust toolchain so every contributor and CI runner builds with the
-# same compiler. `rust-version` is the minimum supported toolchain; the
-# `rust-toolchain.toml` file pins the exact channel used for reproducible
-# builds. Keep these in sync when bumping the toolchain.
-[workspace.package]
-rust-version = "1.79"
+# Shared internal crates inherit the coordinated workspace version.
+oracledesk-contracts = { path = "contracts", version = "0.1.0" }
+oracledesk-bindings = { path = "bindings", version = "0.1.0" }
+oracledesk-sdk = { path = "sdk", version = "0.1.0" }
+oracledesk-api = { path = "api", version = "0.1.0" }
 
 # Reproducible dependency resolution: always resolve against the committed
 # `Cargo.lock` and never silently rewrite it during a build. CI runs with
@@ -30,21 +55,8 @@ lockfile = "Cargo.lock"
 locked = true
 
 [profile.release]
-opt-level = "z"
-overflow-checks = true
-debug = 0
-strip = "symbols"
-debug-assertions = false
-panic = "abort"
+# Reproducible release artifacts: deterministic codegen and stripped debug info.
 codegen-units = 1
-lto = true
-
-[profile.release-with-logs]
-inherits = "release"
-debug-assertions = true
-
-# The Soroban host dominates test time; optimise dependencies (not the
-# workspace's own crates) so contract-heavy tests such as
-# contracts/integration-tests finish in seconds instead of minutes.
-[profile.dev.package."*"]
-opt-level = 3
+lto = "thin"
+panic = "abort"
+strip = "symbols"

@@ -71,6 +71,8 @@ jobs:
   typescript-lint:
     name: TypeScript (lint, format)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,6 +98,8 @@ jobs:
     name: Node (x402, agents)
     runs-on: ubuntu-latest
     needs: rust
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
