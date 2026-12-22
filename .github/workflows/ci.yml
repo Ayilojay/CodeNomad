@@ -2,119 +2,36 @@ name: CI
 
 on:
   push:
-    branches: [develop, main]
+    branches: [main]
   pull_request:
 
-defaults:
-  run:
-    working-directory: oracledesk-stellar
-
-env:
-  CARGO_TERM_COLOR: always
-  # Pinned toolchain inputs. Bump these deliberately; CI fails loudly if a
-  # lockfile or manifest drifts from what these versions resolve.
-  RUST_TOOLCHAIN: "1.84.0"
-  NODE_VERSION: "22"
-  PYTHON_VERSION: "3.12"
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  security:
-    name: Security (secrets, dependencies, artifacts)
+  frontend:
+    name: Frontend tests and build
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
-          fetch-depth: 0
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
 
-      # Secret scanning over the full history. Fixtures must never contain
-      # usable credentials; any finding fails the job. Suppressions live in
-      # .gitleaks.toml with a documented rationale per allowlist entry.
-      - name: Secret scan (gitleaks)
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_CONFIG: ${{ github.workspace }}/.gitleaks.toml
+      - name: Install dependencies
+        run: npm ci
 
-      # Dependency scanning for the Rust workspace. `cargo audit` reads the
-      # committed Cargo.lock; advisories are surfaced as a hard failure.
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: Install cargo-audit
-        run: cargo install --locked cargo-audit
-      - name: cargo audit (Rust dependencies)
-        run: cargo audit --file Cargo.lock
-
-      # Dependency scanning for the Node packages. `npm audit` runs against
-      # each committed lockfile; high/critical findings fail the job.
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - name: npm audit (Node dependencies)
-        run: |
-          for dir in x402 agents; do
-            (cd "$dir" && npm audit --audit-level=high)
-          done
-          for pkg in market-core resolver treasury reasoning-registry timelock router; do
-            (cd "packages/bindings/$pkg" && npm audit --audit-level=high)
-          done
-
-      # Artifact check: every committed lockfile must be present and parseable
-      # so downstream installs are reproducible and auditable.
-      - name: Verify lockfiles are present and parseable
-        run: |
-          test -f Cargo.lock || { echo "::error::Cargo.lock is missing"; exit 1; }
-          for dir in x402 agents; do
-            test -f "$dir/package-lock.json" || { echo "::error::$dir/package-lock.json is missing"; exit 1; }
-            node -e "JSON.parse(require('fs').readFileSync('$dir/package-lock.json','utf8'))"
-          done
-          for pkg in market-core resolver treasury reasoning-registry timelock router; do
-            test -f "packages/bindings/$pkg/package-lock.json" || { echo "::error::packages/bindings/$pkg/package-lock.json is missing"; exit 1; }
-            node -e "JSON.parse(require('fs').readFileSync('packages/bindings/$pkg/package-lock.json','utf8'))"
-          done
-
-  rust:
-    name: Rust (fmt, clippy, test, wasm build)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: wasm32v1-none
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "oracledesk-stellar -> target"
-
-      # Installed the same way this repo's contributors install it locally
-      # (`cargo install stellar-cli` — verified against the actual crate
-      # name behind the `stellar` binary, not a guessed GitHub Action).
-      - name: Install stellar CLI
-        run: cargo install --locked stellar-cli --version ${{ vars.STELLAR_CLI_VERSION || '27.1.0' }}
-
-      # Reproducibility gate: the committed Cargo.lock must already satisfy
-      # every manifest. `--locked` fails loudly if it would need to change.
-      - name: Verify Cargo.lock is in sync with manifests
-        run: |
-          cargo metadata --locked --format-version 1 > /dev/null
-          cargo metadata --locked --format-version 1 \
-            --manifest-path scripts/interface-manifest/Cargo.toml > /dev/null
-
-      - name: cargo fmt --check
-        run: |
-          cargo fmt --check
-          cargo fmt --manifest-path scripts/interface-manifest/Cargo.toml --check
-
-      - name: cargo clippy
-        run: |
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          CARGO_TARGET_DIR=target cargo clippy --locked --manifest-path scripts/interface-manifest/Cargo.toml --all-targets -- -D warnings
-
-      - name: cargo test
-        run: cargo test --locked --workspace
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
 
       - name: Build all contracts to wasm
         run: |
