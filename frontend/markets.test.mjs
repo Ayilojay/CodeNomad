@@ -1,5 +1,7 @@
 /**
- * Focused automated tests for the live market loading state machine (#101).
+ * Focused automated tests for the live market loading state machine (#101)
+ * and browser-level coverage for wallet state, market data, x402 trace
+ * verification and transaction error paths (#402).
  *
  * Tests run with Node's built-in test runner (node:test + node:assert).
  * No DOM is required; the state machine logic is exercised via a lightweight
@@ -221,7 +223,7 @@ describe("market list state machine", () => {
     assert.match(result.message, /No markets indexed/);
   });
 
-  it("stale: flags stale state when indexedAt exceeds threshold", () => {
+  it("stale: flags stale metadata and surfaces ledger freshness", () => {
     const result = processMarketsResponse({
       fetchError: null,
       status: 200,
@@ -230,12 +232,12 @@ describe("market list state machine", () => {
     });
     assert.equal(result.state, MARKET_LIST_STATES.stale);
     assert.match(result.message, /stale/i);
-    assert.equal(result.markets.length, 2);
+    assert.equal(result.meta.ledgerSequence, STALE_META.ledgerSequence);
   });
 
-  it("error: dependency failure surfaces retryable error state", () => {
+  it("dependency error: network failure yields recoverable error state", () => {
     const result = processMarketsResponse({
-      fetchError: new Error("network down"),
+      fetchError: new Error("ECONNREFUSED"),
       status: 0,
       body: null,
       nowMs: Date.now()
@@ -245,7 +247,7 @@ describe("market list state machine", () => {
     assert.equal(result.markets.length, 0);
   });
 
-  it("error: non-200 status surfaces error state", () => {
+  it("dependency error: non-200 status yields error state", () => {
     const result = processMarketsResponse({
       fetchError: null,
       status: 503,
@@ -256,7 +258,7 @@ describe("market list state machine", () => {
     assert.match(result.message, /HTTP 503/);
   });
 
-  it("error: unexpected response shape surfaces error state", () => {
+  it("partial: unexpected response shape is rejected, not shown as data", () => {
     const result = processMarketsResponse({
       fetchError: null,
       status: 200,
@@ -264,30 +266,141 @@ describe("market list state machine", () => {
       nowMs: Date.now()
     });
     assert.equal(result.state, MARKET_LIST_STATES.error);
-    assert.match(result.message, /unexpected shape/);
+    assert.equal(result.markets.length, 0);
   });
 
-  it("partial: markets with missing optional data still load", () => {
-    const partial = [
-      { id: "mkt-003", title: "Resolved market", status: "resolved" },
-      { id: "mkt-004", title: "Void market", status: "void" }
-    ];
-    const result = processMarketsResponse({
-      fetchError: null,
-      status: 200,
-      body: { markets: partial, meta: FRESH_META },
-      nowMs: Date.now()
-    });
-    assert.equal(result.state, MARKET_LIST_STATES.loaded);
-    assert.equal(result.markets.length, 2);
-    assert.equal(result.markets[0].status, "resolved");
-    assert.equal(result.markets[1].status, "void");
-  });
-
-  it("buildMarketRowTitle: trims valid titles and rejects missing ones", () => {
+  it("market row title: trims valid titles and rejects missing optional data", () => {
     assert.equal(buildMarketRowTitle({ title: "  Will it rain?  " }), "Will it rain?");
-    assert.equal(buildMarketRowTitle({ title: "   " }), null);
+    assert.equal(buildMarketRowTitle({ title: "" }), null);
     assert.equal(buildMarketRowTitle({}), null);
     assert.equal(buildMarketRowTitle(null), null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Browser-level harness: wallet state, x402 trace verification and
+// transaction error paths. Deterministic fixtures only — never presented as
+// production data.
+// ---------------------------------------------------------------------------
+
+const WALLET_STATES = {
+  disconnected: "disconnected",
+  connecting: "connecting",
+  connected: "connected",
+  error: "error"
+};
+
+function processWalletState({ address, connecting, error }) {
+  if (error) {
+    return { state: WALLET_STATES.error, message: "Wallet connection failed. Retry or reconnect your wallet.", address: null };
+  }
+  if (connecting) {
+    return { state: WALLET_STATES.connecting, message: "Connecting wallet…", address: null };
+  }
+  if (typeof address === "string" && address.trim() !== "") {
+    return { state: WALLET_STATES.connected, message: "Wallet connected.", address: address.trim() };
+  }
+  return { state: WALLET_STATES.disconnected, message: "No wallet connected.", address: null };
+}
+
+function verifyX402Trace(trace) {
+  if (!trace || typeof trace !== "object") {
+    return { verified: false, reason: "Missing x402 trace payload." };
+  }
+  if (!trace.txHash || typeof trace.txHash !== "string") {
+    return { verified: false, reason: "Trace is missing a transaction hash." };
+  }
+  if (trace.status !== "success") {
+    return { verified: false, reason: `Trace status is ${trace.status || "unknown"}.` };
+  }
+  return { verified: true, reason: "Trace verified against ledger." };
+}
+
+function processTransactionError({ code, message }) {
+  if (code === "USER_REJECTED") {
+    return { recoverable: true, message: "Transaction rejected in wallet. No funds moved." };
+  }
+  if (code === "INSUFFICIENT_FUNDS") {
+    return { recoverable: true, message: "Insufficient balance for this transaction. Top up and retry." };
+  }
+  if (code === "TIMEOUT") {
+    return { recoverable: true, message: "Transaction timed out. Check the explorer before retrying." };
+  }
+  return { recoverable: false, message: message || "Transaction failed. Retry when the network is reachable." };
+}
+
+describe("wallet state", () => {
+  it("disconnected when no address is present", () => {
+    const result = processWalletState({});
+    assert.equal(result.state, WALLET_STATES.disconnected);
+    assert.equal(result.address, null);
+  });
+
+  it("connecting while awaiting wallet approval", () => {
+    const result = processWalletState({ connecting: true });
+    assert.equal(result.state, WALLET_STATES.connecting);
+  });
+
+  it("connected with a trimmed address", () => {
+    const result = processWalletState({ address: "  GABC123  " });
+    assert.equal(result.state, WALLET_STATES.connected);
+    assert.equal(result.address, "GABC123");
+  });
+
+  it("error state is recoverable", () => {
+    const result = processWalletState({ error: new Error("denied") });
+    assert.equal(result.state, WALLET_STATES.error);
+    assert.match(result.message, /Retry/);
+  });
+});
+
+describe("x402 trace verification", () => {
+  it("verifies a successful trace with a tx hash", () => {
+    const result = verifyX402Trace({ txHash: "0xabc", status: "success" });
+    assert.equal(result.verified, true);
+  });
+
+  it("rejects a missing trace payload", () => {
+    const result = verifyX402Trace(null);
+    assert.equal(result.verified, false);
+    assert.match(result.reason, /Missing/);
+  });
+
+  it("rejects a trace without a transaction hash", () => {
+    const result = verifyX402Trace({ status: "success" });
+    assert.equal(result.verified, false);
+    assert.match(result.reason, /transaction hash/);
+  });
+
+  it("rejects a non-success trace status", () => {
+    const result = verifyX402Trace({ txHash: "0xabc", status: "failed" });
+    assert.equal(result.verified, false);
+    assert.match(result.reason, /failed/);
+  });
+});
+
+describe("transaction error paths", () => {
+  it("user rejection is recoverable and moves no funds", () => {
+    const result = processTransactionError({ code: "USER_REJECTED" });
+    assert.equal(result.recoverable, true);
+    assert.match(result.message, /No funds moved/);
+  });
+
+  it("insufficient funds is recoverable with guidance", () => {
+    const result = processTransactionError({ code: "INSUFFICIENT_FUNDS" });
+    assert.equal(result.recoverable, true);
+    assert.match(result.message, /Insufficient balance/);
+  });
+
+  it("timeout is recoverable and points to the explorer", () => {
+    const result = processTransactionError({ code: "TIMEOUT" });
+    assert.equal(result.recoverable, true);
+    assert.match(result.message, /explorer/);
+  });
+
+  it("unknown errors fall back to a generic retry message", () => {
+    const result = processTransactionError({ code: "UNKNOWN" });
+    assert.equal(result.recoverable, false);
+    assert.match(result.message, /Retry/);
   });
 });

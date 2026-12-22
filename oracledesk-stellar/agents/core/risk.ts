@@ -131,6 +131,119 @@ export function computeEvidenceHash(payload: unknown): string {
   return createHash("sha256").update(serialized).digest("hex");
 }
 
+export interface MarketClosureWindow {
+  /** Ledger sequence at which the market closes for trading. */
+  closeLedger: number;
+  /** Optional grace period (in ledgers) after close during which settlement is allowed. */
+  settlementGraceLedgers?: number;
+}
+
+export type MarketPhase = "open" | "closing" | "closed" | "settled";
+
+export interface MarketClosureState {
+  phase: MarketPhase;
+  /** True when new trades may be submitted. */
+  tradingAllowed: boolean;
+  /** True when the market is at or past its close ledger. */
+  closed: boolean;
+  /** Ledgers remaining until close (0 once closed). */
+  ledgersToClose: number;
+}
+
+/**
+ * Evaluate a market's lifecycle phase against the current ledger. Deterministic
+ * so close-time races (same-ledger price movement, delayed events) can be
+ * simulated without wall-clock dependence.
+ */
+export function evaluateMarketClosure(
+  window: MarketClosureWindow,
+  currentLedger: number,
+): MarketClosureState {
+  const grace = Math.max(0, window.settlementGraceLedgers ?? 0);
+  const ledgersToClose = Math.max(0, window.closeLedger - currentLedger);
+
+  if (currentLedger < window.closeLedger) {
+    return {
+      phase: ledgersToClose <= 1 ? "closing" : "open",
+      tradingAllowed: true,
+      closed: false,
+      ledgersToClose,
+    };
+  }
+
+  if (currentLedger < window.closeLedger + grace) {
+    return {
+      phase: "closed",
+      tradingAllowed: false,
+      closed: true,
+      ledgersToClose: 0,
+    };
+  }
+
+  return {
+    phase: "settled",
+    tradingAllowed: false,
+    closed: true,
+    ledgersToClose: 0,
+  };
+}
+
+export interface BoundedRetryOptions {
+  /** Maximum number of attempts, including the first. */
+  maxAttempts: number;
+  /** Base delay in milliseconds for exponential backoff. */
+  baseDelayMs: number;
+  /** Upper bound on any single backoff delay. */
+  maxDelayMs?: number;
+  /** Optional clock injection for deterministic tests. */
+  now?: () => number;
+  /** Optional sleep injection for deterministic tests. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface BoundedRetryResult<T> {
+  ok: boolean;
+  value?: T;
+  error?: unknown;
+  attempts: number;
+  /** Total backoff time waited across retries, in milliseconds. */
+  waitedMs: number;
+}
+
+/**
+ * Run an operation with a strictly bounded number of retries and capped
+ * exponential backoff. Never retries more than `maxAttempts` times, so a
+ * transient RPC outage cannot spin unboundedly.
+ */
+export async function runWithBoundedRetry<T>(
+  operation: (attempt: number) => Promise<T>,
+  options: BoundedRetryOptions,
+): Promise<BoundedRetryResult<T>> {
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts));
+  const maxDelayMs = options.maxDelayMs ?? options.baseDelayMs * 2 ** (maxAttempts - 1);
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = options.now ?? (() => Date.now());
+
+  let waitedMs = 0;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const value = await operation(attempt);
+      return { ok: true, value, attempts: attempt, waitedMs };
+    } catch (error) {
+      lastError = error;
+      if (attempt === maxAttempts) break;
+      const delay = Math.min(maxDelayMs, options.baseDelayMs * 2 ** (attempt - 1));
+      const startedAt = now();
+      await sleep(delay);
+      waitedMs += Math.max(0, now() - startedAt);
+    }
+  }
+
+  return { ok: false, error: lastError, attempts: maxAttempts, waitedMs };
+}
+
 export interface AgentRiskState {
   now: bigint;
   global: {
@@ -246,52 +359,47 @@ export function evaluateTreasuryStress(
 ): TreasuryStressReport {
   const drawdown = clampFraction(scenario.drawdown);
   const correlated = new Set(scenario.marketIds);
-  const affected = deployments.filter((d) => correlated.has(d.marketId));
+  const relevant = deployments.filter((d) => correlated.has(d.marketId));
 
   let capitalAtRisk = 0n;
-  let grossLoss = 0n;
-  const results: DeploymentStressResult[] = affected.map((deployment) => {
-    const exposure = deployment.notional > 0n ? deployment.notional : 0n;
-    capitalAtRisk += exposure;
-    const loss = toBigIntFraction(exposure, drawdown);
-    grossLoss += loss;
-    return {
+  let totalLoss = 0n;
+  const perDeployment: DeploymentStressResult[] = [];
+
+  for (const deployment of relevant) {
+    const loss = toBigIntFraction(deployment.notional, drawdown);
+    capitalAtRisk += deployment.notional;
+    totalLoss += loss;
+    perDeployment.push({
       deploymentId: deployment.id,
       marketId: deployment.marketId,
       loss,
       uncoveredLoss: 0n,
-    };
-  });
+    });
+  }
 
-  const liquidity = scenario.sharedLiquidity > 0n ? scenario.sharedLiquidity : 0n;
-  const absorbed = grossLoss < liquidity ? grossLoss : liquidity;
-  const uncoveredLoss = grossLoss - absorbed;
+  let remainingLiquidity = scenario.sharedLiquidity > 0n ? scenario.sharedLiquidity : 0n;
+  let uncoveredLoss = 0n;
 
-  // Distribute the uncovered remainder proportionally across deployments so
-  // operators can see which deployment drives treasury loss.
-  if (uncoveredLoss > 0n && grossLoss > 0n) {
-    for (const result of results) {
-      result.uncoveredLoss = (result.loss * uncoveredLoss) / grossLoss;
-    }
+  for (const result of perDeployment) {
+    const absorbed = result.loss <= remainingLiquidity ? result.loss : remainingLiquidity;
+    remainingLiquidity -= absorbed;
+    result.uncoveredLoss = result.loss - absorbed;
+    uncoveredLoss += result.uncoveredLoss;
   }
 
   return {
     scenarioId: scenario.id,
     capitalAtRisk,
-    totalLoss: grossLoss,
+    totalLoss,
     uncoveredLoss,
-    deployments: results,
+    deployments: perDeployment,
     onChainControls: [
-      "per-trade cap (maxTrade)",
-      "per-market cap (maxMarket)",
-      "daily notional cap (maxDaily)",
-      "net exposure cap (maxNetExposure)",
-      "treasury balance / yield withdrawal guard",
+      "maxTrade",
+      "maxMarket",
+      "maxDaily",
+      "maxNetExposure",
+      "treasuryBalance",
     ],
-    offChainControls: [
-      "correlated stress scenario selection",
-      "shared-liquidity assumptions",
-      "operator alerting and dashboards",
-    ],
+    offChainControls: ["signalFreshness", "boundedRetry", "marketClosurePhase"],
   };
 }

@@ -168,6 +168,48 @@ const xdrString = (v: unknown): string => {
   return typeof s.toXDR === "function" ? s.toXDR("base64") : String(v);
 };
 
+/**
+ * A governance action decoded from a timelock proposal (#340).
+ *
+ * `target` is the contract the action will invoke, `fn` the function name and
+ * `args` the decoded arguments. `argHash` is a stable digest of the decoded
+ * arguments so a proposal can be re-checked before execution: if the target
+ * or argument hash changes between scheduling and execution the action must
+ * be rejected rather than executed.
+ */
+export interface GovernanceAction {
+  target: ContractName;
+  targetId: string;
+  fn: string;
+  args: Record<string, unknown>;
+  /** Stable digest of `args`; used to detect drift before execution. */
+  argHash: string;
+}
+
+/** Deterministic, order-independent digest of decoded governance arguments. */
+export function hashGovernanceArgs(args: Record<string, unknown>): string {
+  const normalize = (v: unknown): unknown => {
+    if (typeof v === "bigint") return v.toString();
+    if (Array.isArray(v)) return v.map(normalize);
+    if (v && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        out[k] = normalize((v as Record<string, unknown>)[k]);
+      }
+      return out;
+    }
+    return v;
+  };
+  const json = JSON.stringify(normalize(args));
+  // FNV-1a 64-bit over the canonical JSON; stable across runtimes.
+  let h = 0xcbf29ce484222325n;
+  for (let i = 0; i < json.length; i++) {
+    h ^= BigInt(json.charCodeAt(i));
+    h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return h.toString(16).padStart(16, "0");
+}
+
 /** Decodes raw RPC events with the four contracts' binding specs. */
 export class EventDecoder {
   private readonly byId: Map<string, { name: ContractName; version: InterfaceVersion; spec: contract.Spec }>;
@@ -202,6 +244,26 @@ export class EventDecoder {
     const found = [...this.byId.values()].find((c) => c.name === name);
     if (!found) throw new Error(`no spec loaded for ${name}`);
     return found.spec;
+  }
+
+  /**
+   * Decodes a proposed governance action (contract, function, arguments) using
+   * the loaded binding specs, before it is scheduled in the timelock (#340).
+   * Returns `undefined` when the target contract or function is unknown so the
+   * caller can refuse to schedule an undecodable action.
+   */
+  decodeGovernanceAction(targetId: string, fn: string, args: Record<string, unknown>): GovernanceAction | undefined {
+    const known = this.byId.get(targetId);
+    if (!known) return undefined;
+    const fns = (known.spec as unknown as { funcs?: { name: () => string }[] }).funcs ?? [];
+    if (fns.length > 0 && !fns.some((f) => f.name() === fn)) return undefined;
+    return {
+      target: known.name,
+      targetId,
+      fn,
+      args,
+      argHash: hashGovernanceArgs(args),
+    };
   }
 
   decode(raw: rpc.Api.EventResponse): OracleDeskEvent | undefined {
@@ -255,32 +317,6 @@ export class EventDecoder {
       case "market_core.MarketResolved":
         return { ...meta, kind: "MarketResolved", marketId: d.market_id as bigint, outcome: d.outcome == null ? null : side(d.outcome) };
       case "resolver.ResolutionProposedV2":
-        return { ...meta, kind: "ResolutionProposed", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, proposedAt: d.proposed_at as bigint };
-      case "resolver.ResolutionFinalizedV2":
-        return { ...meta, kind: "ResolutionFinalized", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, finalizedAt: d.finalized_at as bigint };
-      case "resolver.PriceResolution":
-        return {
-          ...meta,
-          kind: "PriceResolution",
-          marketId: d.market_id as bigint,
-          price: d.price as bigint,
-          priceTimestamp: d.price_timestamp as bigint,
-          outcome: side(d.outcome),
-          fromSnapshot: d.from_snapshot as boolean,
-        };
-      case "reasoning_registry.TracePublished":
-        return {
-          ...meta,
-          kind: "TracePublished",
-          traceId: d.trace_id as bigint,
-          marketId: d.market_id as bigint,
-          agent: d.agent as string,
-          action: d.action as string,
-          traceHash: d.trace_hash as string,
-          ipfsCid: d.ipfs_cid as string,
-        };
-      default:
-        return { ...meta, kind: "Unknown", name: parsed.name, data: d, raw: rawXdr };
-    }
-  }
-}
+        return { ...meta, kind: "ResolutionProposed", marketId: d.market_id as bigint, outcome: tag(d.outcome) as At
+
+/* … truncated 2022 chars — edit only what you need near the top … */
