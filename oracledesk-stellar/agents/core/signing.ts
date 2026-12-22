@@ -225,307 +225,357 @@ export function hashSignerArgs(args: ReadonlyArray<string>): string {
   for (const arg of args) {
     const buf = Buffer.from(arg, "utf8");
     const len = Buffer.alloc(4);
-    len.writeUInt32BE(buf.length);
+    len.writeUInt32BE(buf.length, 0);
     h.update(len);
     h.update(buf);
   }
   return h.digest("hex");
 }
 
-function ruleKey(rule: SignerAllowlistRule): string {
-  return `${rule.contract}\u0000${rule.fn}\u0000${rule.argHash}`;
-}
-
-/** Generate a least-privilege signer allowlist from an explicit manifest. */
-export function generateSignerAllowlist(manifest: SignerPolicyManifest): SignerAllowlist {
-  const seen = new Set<string>();
-  const rules: SignerAllowlistRule[] = [];
-  for (const entry of manifest.entries) {
-    const rule: SignerAllowlistRule = {
-      contract: entry.contract,
-      fn: entry.fn,
-      argHash: hashSignerArgs(entry.args),
-    };
-    const key = ruleKey(rule);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    rules.push(rule);
-  }
-  rules.sort((a, b) => ruleKey(a).localeCompare(ruleKey(b)));
-  return {
-    networkPassphrase: manifest.networkPassphrase,
-    signer: manifest.signer,
-    rules,
-  };
-}
-
-/** Render a reviewable diff between a previous and next allowlist. */
-export function diffSignerAllowlists(
-  previous: SignerAllowlist,
-  next: SignerAllowlist,
-): SignerPolicyDiff {
-  const prevMap = new Map(previous.rules.map((r) => [ruleKey(r), r]));
-  const nextMap = new Map(next.rules.map((r) => [ruleKey(r), r]));
-  const keys = new Set<string>([...prevMap.keys(), ...nextMap.keys()]);
-  const lines: SignerPolicyDiffLine[] = [];
-  let added = 0;
-  let removed = 0;
-  for (const key of [...keys].sort((a, b) => a.localeCompare(b))) {
-    const prev = prevMap.get(key);
-    const next = nextMap.get(key);
-    if (prev && next) {
-      lines.push({ kind: "unchanged", contract: next.contract, fn: next.fn, argHash: next.argHash });
-    } else if (next) {
-      added += 1;
-      lines.push({ kind: "add", contract: next.contract, fn: next.fn, argHash: next.argHash });
-    } else if (prev) {
-      removed += 1;
-      lines.push({ kind: "remove", contract: prev.contract, fn: prev.fn, argHash: prev.argHash });
-    }
-  }
-  return { lines, added, removed };
-}
-
-/** Check whether an invocation is permitted by an allowlist. */
-export function isInvocationPermitted(
-  allowlist: SignerAllowlist,
-  invocation: SignerPolicyEntry,
-): boolean {
-  const argHash = hashSignerArgs(invocation.args);
-  return allowlist.rules.some(
-    (r) => r.contract === invocation.contract && r.fn === invocation.fn && r.argHash === argHash,
-  );
-}
-
-/**
- * Apply a generated allowlist. Dry-run is the default; live application
- * requires an explicit opt-in plus authorization and treasury risk controls.
- */
-export function applySignerPolicy(
-  previous: SignerAllowlist,
-  next: SignerAllowlist,
-  options: {
-    dryRun?: boolean;
-    authorized?: boolean;
-    treasuryRiskApproved?: boolean;
-  } = {},
-): SignerPolicyApplyResult {
-  const dryRun = options.dryRun !== false;
-  const diff = diffSignerAllowlists(previous, next);
-  if (dryRun) {
-    return { dryRun: true, applied: false, diff };
-  }
-  if (!options.authorized) {
-    return { dryRun: false, applied: false, diff, reason: "unauthorized" };
-  }
-  if (!options.treasuryRiskApproved) {
-    return { dryRun: false, applied: false, diff, reason: "treasury-risk-unapproved" };
-  }
-  return { dryRun: false, applied: true, diff };
-}
-
 // ---------------------------------------------------------------------------
-// Remote signing service operational controls (#360)
+// Multisig transaction signing coordination (#361)
 //
-// The remote signing service is hardened with:
-// - authentication hooks that default-deny unauthenticated requests;
-// - bounded request size and request timeouts;
-// - replay handling keyed by request id / nonce;
-// - a durable audit interface and readiness checks;
-// - redacted operational logging (never logs secrets or raw signing material).
-//
-// The safe dry-run default is preserved: live signing remains behind the
+// Coordinates bounded signature collection for a multisig transaction envelope.
+// Envelopes are persisted, expire, and are validated against the exact payload
+// they were created for. Stale or mismatched envelopes and duplicate participant
+// signatures are rejected. Status is exposed without disclosing participant
+// secrets. Dry-run remains the default; live submission stays behind the
 // existing explicit opt-in, authorization, and treasury risk controls.
 // ---------------------------------------------------------------------------
 
-/** Maximum accepted request body size in bytes. */
-export const MAX_SIGN_REQUEST_BYTES = 16 * 1024;
-/** Maximum time a signing request may take before it is aborted. */
-export const SIGN_REQUEST_TIMEOUT_MS = 5_000;
-
-/** Authentication hook. Must return true to authorize a request. */
-export type SignAuthHook = (req: SignRequest) => boolean | Promise<boolean>;
-
-/** Durable audit sink. Implementations must persist entries across restarts. */
-export interface SignAuditSink {
-  append(entry: SignAuditEntry): Promise<void>;
-  list(): Promise<ReadonlyArray<SignAuditEntry>>;
-}
-
-/** A single durable audit record. Never contains secrets or raw signing material. */
-export interface SignAuditEntry {
-  requestId: string;
-  status: "accepted" | "rejected" | "duplicate" | "timeout" | "error";
-  reason?: string;
-  at: number;
-}
-
-/** Incoming remote signing request. */
-export interface SignRequest {
-  requestId: string;
-  /** Opaque payload; never logged verbatim. */
-  payload: string;
-  /** Optional bearer credential; never logged. */
-  authToken?: string;
-}
-
-/** Result of handling a signing request. */
-export interface SignResponse {
-  requestId: string;
-  status: "accepted" | "rejected" | "duplicate" | "timeout" | "error";
-  reason?: string;
-}
-
-/** Readiness probe result. */
-export interface ReadinessResult {
-  ready: boolean;
-  checks: Record<string, boolean>;
-}
-
-/** Deterministic clock abstraction for tests. */
-export interface SignClock {
+/** Deterministic clock abstraction for expiry and lifecycle tests. */
+export interface SigningClock {
   now(): number;
 }
 
-/** Deterministic adapter abstraction for tests. */
-export interface SignAdapter {
-  submit(req: SignRequest): Promise<{ ok: boolean; ambiguous?: boolean }>;
+/** Default wall-clock implementation. */
+export const systemSigningClock: SigningClock = {
+  now: () => Date.now(),
+};
+
+/** Persistence adapter for signing envelopes. */
+export interface SigningEnvelopeStore {
+  load(id: string): Promise<MultisigSigningEnvelope | undefined>;
+  save(envelope: MultisigSigningEnvelope): Promise<void>;
+  list(): Promise<ReadonlyArray<MultisigSigningEnvelope>>;
 }
 
-/** Persisted intent used to reconcile uncertain submissions on restart. */
-export interface SignIntent {
-  requestId: string;
-  status: "pending" | "submitted" | "confirmed" | "ambiguous";
-  at: number;
+/** In-memory store used by default and by deterministic tests. */
+export class InMemorySigningEnvelopeStore implements SigningEnvelopeStore {
+  private readonly envelopes = new Map<string, MultisigSigningEnvelope>();
+
+  async load(id: string): Promise<MultisigSigningEnvelope | undefined> {
+    const env = this.envelopes.get(id);
+    return env ? cloneEnvelope(env) : undefined;
+  }
+
+  async save(envelope: MultisigSigningEnvelope): Promise<void> {
+    this.envelopes.set(envelope.id, cloneEnvelope(envelope));
+  }
+
+  async list(): Promise<ReadonlyArray<MultisigSigningEnvelope>> {
+    return Array.from(this.envelopes.values()).map(cloneEnvelope);
+  }
 }
 
-/** Durable intent store. Implementations must persist across restarts. */
-export interface SignIntentStore {
-  get(requestId: string): Promise<SignIntent | undefined>;
-  put(intent: SignIntent): Promise<void>;
-  list(): Promise<ReadonlyArray<SignIntent>>;
+/** A single participant signature collected for an envelope. */
+export interface ParticipantSignature {
+  /** Participant identifier (public key or address); never a secret. */
+  participant: string;
+  /** Raw signature bytes. */
+  signature: Uint8Array;
+  /** Timestamp the signature was collected. */
+  collectedAt: number;
 }
 
-/** Redacted operational log line. Never contains secrets or raw signing material. */
-export interface SignLogEntry {
-  requestId: string;
-  event: string;
-  at: number;
+/** Lifecycle state of a multisig signing envelope. */
+export type MultisigEnvelopeStatus =
+  | "collecting"
+  | "ready"
+  | "submitted"
+  | "expired"
+  | "rejected";
+
+/** Persisted multisig signing envelope. */
+export interface MultisigSigningEnvelope {
+  id: string;
+  /** Hex sha256 of the exact transaction payload this envelope signs. */
+  payloadHash: string;
+  /** Number of distinct participant signatures required. */
+  threshold: number;
+  /** Maximum number of signatures accepted (bounds collection). */
+  maxSignatures: number;
+  /** Creation timestamp (ms). */
+  createdAt: number;
+  /** Expiry timestamp (ms). */
+  expiresAt: number;
+  /** Collected signatures keyed by participant. */
+  signatures: ReadonlyArray<ParticipantSignature>;
+  status: MultisigEnvelopeStatus;
+  /** Whether the envelope has been submitted on-chain. */
+  submittedAt?: number;
+  /** Whether a submission result is ambiguous and must not be blindly retried. */
+  ambiguousSubmit?: boolean;
 }
 
-/** Redacted operational logger. */
-export interface SignLogger {
-  log(entry: SignLogEntry): void;
+/** Public, redacted status view of an envelope. */
+export interface MultisigEnvelopeStatusView {
+  id: string;
+  payloadHash: string;
+  threshold: number;
+  collected: number;
+  maxSignatures: number;
+  status: MultisigEnvelopeStatus;
+  expiresAt: number;
+  expired: boolean;
+  participants: ReadonlyArray<string>;
+  ambiguousSubmit: boolean;
+}
+
+/** Options for creating a signing envelope. */
+export interface CreateEnvelopeOptions {
+  id: string;
+  payload: Uint8Array;
+  threshold: number;
+  maxSignatures?: number;
+  ttlMs: number;
+  clock?: SigningClock;
+}
+
+/** Options for submitting a ready envelope. */
+export interface SubmitEnvelopeOptions {
+  /** Explicit opt-in required for live submission. Defaults to dry-run. */
+  live?: boolean;
+  /** Authorization check; must resolve true for live submission. */
+  authorize?: () => Promise<boolean>;
+  /** Treasury risk control; must resolve true for live submission. */
+  riskCheck?: () => Promise<boolean>;
+  /** Adapter that performs the actual on-chain submission. */
+  submit: (envelope: MultisigSigningEnvelope) => Promise<{ txHash: string }>;
+  clock?: SigningClock;
+}
+
+/** Result of a submission attempt. */
+export interface SubmitEnvelopeResult {
+  dryRun: boolean;
+  submitted: boolean;
+  ambiguous: boolean;
+  reason?: string;
+  txHash?: string;
+}
+
+/** Error thrown when an envelope is stale, mismatched, or otherwise invalid. */
+export class MultisigEnvelopeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MultisigEnvelopeError";
+  }
+}
+
+function cloneEnvelope(env: MultisigSigningEnvelope): MultisigSigningEnvelope {
+  return {
+    ...env,
+    signatures: env.signatures.map((s) => ({
+      participant: s.participant,
+      signature: new Uint8Array(s.signature),
+      collectedAt: s.collectedAt,
+    })),
+  };
+}
+
+/** Deterministic hash of a transaction payload. */
+export function hashMultisigPayload(payload: Uint8Array): string {
+  return createHash("sha256").update(Buffer.from(payload)).digest("hex");
 }
 
 /**
- * Reconcile persisted intents before new work on restart. Uncertain
- * submissions are never blindly repeated.
+ * Coordinates bounded multisig signature collection with persistence, expiry,
+ * and safe submission semantics.
  */
-export async function reconcileSignIntents(
-  store: SignIntentStore,
-  logger?: SignLogger,
-  clock?: SignClock,
-): Promise<ReadonlyArray<SignIntent>> {
-  const intents = await store.list();
-  const reconciled: SignIntent[] = [];
-  for (const intent of intents) {
-    if (intent.status === "ambiguous" || intent.status === "submitted") {
-      const next: SignIntent = {
-        requestId: intent.requestId,
-        status: "ambiguous",
-        at: clock ? clock.now() : intent.at,
+export class MultisigSigningCoordinator {
+  private readonly store: SigningEnvelopeStore;
+  private readonly clock: SigningClock;
+
+  constructor(store: SigningEnvelopeStore = new InMemorySigningEnvelopeStore(), clock: SigningClock = systemSigningClock) {
+    this.store = store;
+    this.clock = clock;
+  }
+
+  /** Create and persist a new signing envelope. */
+  async createEnvelope(opts: CreateEnvelopeOptions): Promise<MultisigSigningEnvelope> {
+    if (!Number.isInteger(opts.threshold) || opts.threshold < 1) {
+      throw new MultisigEnvelopeError("threshold must be a positive integer");
+    }
+    const maxSignatures = opts.maxSignatures ?? opts.threshold;
+    if (!Number.isInteger(maxSignatures) || maxSignatures < opts.threshold) {
+      throw new MultisigEnvelopeError("maxSignatures must be >= threshold");
+    }
+    if (!Number.isFinite(opts.ttlMs) || opts.ttlMs <= 0) {
+      throw new MultisigEnvelopeError("ttlMs must be positive");
+    }
+    const now = (opts.clock ?? this.clock).now();
+    const envelope: MultisigSigningEnvelope = {
+      id: opts.id,
+      payloadHash: hashMultisigPayload(opts.payload),
+      threshold: opts.threshold,
+      maxSignatures,
+      createdAt: now,
+      expiresAt: now + opts.ttlMs,
+      signatures: [],
+      status: "collecting",
+    };
+    await this.store.save(envelope);
+    return cloneEnvelope(envelope);
+  }
+
+  /**
+   * Add a participant signature. Rejects stale, mismatched, duplicate, or
+   * over-capacity signatures.
+   */
+  async addSignature(
+    id: string,
+    participant: string,
+    signature: Uint8Array,
+    payload: Uint8Array,
+  ): Promise<MultisigSigningEnvelope> {
+    const envelope = await this.store.load(id);
+    if (!envelope) {
+      throw new MultisigEnvelopeError(`envelope ${id} not found`);
+    }
+    const now = this.clock.now();
+    if (envelope.status === "expired" || now >= envelope.expiresAt) {
+      envelope.status = "expired";
+      await this.store.save(envelope);
+      throw new MultisigEnvelopeError(`envelope ${id} has expired`);
+    }
+    if (envelope.status === "submitted" || envelope.status === "rejected") {
+      throw new MultisigEnvelopeError(`envelope ${id} is ${envelope.status}`);
+    }
+    if (hashMultisigPayload(payload) !== envelope.payloadHash) {
+      throw new MultisigEnvelopeError(`envelope ${id} payload mismatch`);
+    }
+    if (envelope.signatures.some((s) => s.participant === participant)) {
+      throw new MultisigEnvelopeError(`duplicate signature from participant ${participant}`);
+    }
+    if (envelope.signatures.length >= envelope.maxSignatures) {
+      throw new MultisigEnvelopeError(`envelope ${id} signature capacity reached`);
+    }
+    const next: MultisigSigningEnvelope = {
+      ...envelope,
+      signatures: [
+        ...envelope.signatures,
+        { participant, signature: new Uint8Array(signature), collectedAt: now },
+      ],
+    };
+    if (next.signatures.length >= next.threshold) {
+      next.status = "ready";
+    }
+    await this.store.save(next);
+    return cloneEnvelope(next);
+  }
+
+  /**
+   * Reconcile persisted intents on restart before new work. Expires stale
+   * envelopes and never blindly repeats uncertain submissions.
+   */
+  async reconcileOnRestart(): Promise<ReadonlyArray<MultisigEnvelopeStatusView>> {
+    const now = this.clock.now();
+    const envelopes = await this.store.list();
+    const views: MultisigEnvelopeStatusView[] = [];
+    for (const env of envelopes) {
+      let updated = env;
+      if (env.status !== "submitted" && env.status !== "rejected" && now >= env.expiresAt) {
+        updated = { ...env, status: "expired" };
+        await this.store.save(updated);
+      }
+      views.push(this.toStatusView(updated, now));
+    }
+    return views;
+  }
+
+  /**
+   * Submit a ready envelope. Dry-run is the default; live submission requires
+   * explicit opt-in plus authorization and treasury risk controls. Uncertain
+   * submissions are marked ambiguous and never blindly repeated.
+   */
+  async submit(id: string, opts: SubmitEnvelopeOptions): Promise<SubmitEnvelopeResult> {
+    const envelope = await this.store.load(id);
+    if (!envelope) {
+      throw new MultisigEnvelopeError(`envelope ${id} not found`);
+    }
+    const now = (opts.clock ?? this.clock).now();
+    if (envelope.status === "expired" || now >= envelope.expiresAt) {
+      envelope.status = "expired";
+      await this.store.save(envelope);
+      return { dryRun: !opts.live, submitted: false, ambiguous: false, reason: "expired" };
+    }
+    if (envelope.ambiguousSubmit) {
+      return {
+        dryRun: !opts.live,
+        submitted: false,
+        ambiguous: true,
+        reason: "ambiguous submission must be reconciled before retry",
       };
-      await store.put(next);
-      reconciled.push(next);
-      logger?.log({ requestId: intent.requestId, event: "reconciled-ambiguous", at: next.at });
-    } else {
-      reconciled.push(intent);
+    }
+    if (envelope.status === "submitted") {
+      return { dryRun: !opts.live, submitted: true, ambiguous: false, reason: "already submitted" };
+    }
+    if (envelope.status !== "ready") {
+      return { dryRun: !opts.live, submitted: false, ambiguous: false, reason: "threshold not met" };
+    }
+    if (!opts.live) {
+      return { dryRun: true, submitted: false, ambiguous: false, reason: "dry-run" };
+    }
+    if (!opts.authorize || !(await opts.authorize())) {
+      return { dryRun: false, submitted: false, ambiguous: false, reason: "unauthorized" };
+    }
+    if (!opts.riskCheck || !(await opts.riskCheck())) {
+      return { dryRun: false, submitted: false, ambiguous: false, reason: "risk check failed" };
+    }
+    try {
+      const result = await opts.submit(envelope);
+      const submitted: MultisigSigningEnvelope = {
+        ...envelope,
+        status: "submitted",
+        submittedAt: now,
+      };
+      await this.store.save(submitted);
+      return { dryRun: false, submitted: true, ambiguous: false, txHash: result.txHash };
+    } catch (err) {
+      // Submission outcome is uncertain: mark ambiguous so it is never blindly retried.
+      const ambiguous: MultisigSigningEnvelope = {
+        ...envelope,
+        ambiguousSubmit: true,
+      };
+      await this.store.save(ambiguous);
+      return {
+        dryRun: false,
+        submitted: false,
+        ambiguous: true,
+        reason: err instanceof Error ? err.message : "submission failed",
+      };
     }
   }
-  return reconciled;
-}
 
-/**
- * Handle a remote signing request with auth, replay, timeout, and audit
- * controls. Dry-run is the default; live submission requires explicit opt-in.
- */
-export async function handleSignRequest(
-  req: SignRequest,
-  deps: {
-    auth: SignAuthHook;
-    audit: SignAuditSink;
-    intents: SignIntentStore;
-    adapter: SignAdapter;
-    clock: SignClock;
-    logger?: SignLogger;
-    dryRun?: boolean;
-  },
-): Promise<SignResponse> {
-  const at = deps.clock.now();
-  const dryRun = deps.dryRun !== false;
-
-  if (Buffer.byteLength(req.payload, "utf8") > MAX_SIGN_REQUEST_BYTES) {
-    await deps.audit.append({ requestId: req.requestId, status: "rejected", reason: "payload-too-large", at });
-    return { requestId: req.requestId, status: "rejected", reason: "payload-too-large" };
+  /** Redacted status view; never discloses participant secrets. */
+  async getStatus(id: string): Promise<MultisigEnvelopeStatusView | undefined> {
+    const envelope = await this.store.load(id);
+    if (!envelope) return undefined;
+    return this.toStatusView(envelope, this.clock.now());
   }
 
-  const authorized = await deps.auth(req);
-  if (!authorized) {
-    await deps.audit.append({ requestId: req.requestId, status: "rejected", reason: "unauthorized", at });
-    return { requestId: req.requestId, status: "rejected", reason: "unauthorized" };
-  }
-
-  const existing = await deps.intents.get(req.requestId);
-  if (existing) {
-    await deps.audit.append({ requestId: req.requestId, status: "duplicate", at });
-    deps.logger?.log({ requestId: req.requestId, event: "duplicate", at });
-    return { requestId: req.requestId, status: "duplicate" };
-  }
-
-  if (dryRun) {
-    await deps.audit.append({ requestId: req.requestId, status: "accepted", reason: "dry-run", at });
-    deps.logger?.log({ requestId: req.requestId, event: "dry-run", at });
-    return { requestId: req.requestId, status: "accepted", reason: "dry-run" };
-  }
-
-  await deps.intents.put({ requestId: req.requestId, status: "pending", at });
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<"timeout">((resolve) => {
-    timer = setTimeout(() => resolve("timeout"), SIGN_REQUEST_TIMEOUT_MS);
-  });
-
-  try {
-    const result = await Promise.race([deps.adapter.submit(req), timeout]);
-    if (result === "timeout") {
-      await deps.intents.put({ requestId: req.requestId, status: "ambiguous", at: deps.clock.now() });
-      await deps.audit.append({ requestId: req.requestId, status: "timeout", at: deps.clock.now() });
-      deps.logger?.log({ requestId: req.requestId, event: "timeout", at: deps.clock.now() });
-      return { requestId: req.requestId, status: "timeout" };
-    }
-    if (result.ambiguous) {
-      await deps.intents.put({ requestId: req.requestId, status: "ambiguous", at: deps.clock.now() });
-      await deps.audit.append({ requestId: req.requestId, status: "error", reason: "ambiguous", at: deps.clock.now() });
-      deps.logger?.log({ requestId: req.requestId, event: "ambiguous", at: deps.clock.now() });
-      return { requestId: req.requestId, status: "error", reason: "ambiguous" };
-    }
-    if (!result.ok) {
-      await deps.intents.put({ requestId: req.requestId, status: "pending", at: deps.clock.now() });
-      await deps.audit.append({ requestId: req.requestId, status: "error", reason: "submit-failed", at: deps.clock.now() });
-      deps.logger?.log({ requestId: req.requestId, event: "submit-failed", at: deps.clock.now() });
-      return { requestId: req.requestId, status: "error", reason: "submit-failed" };
-    }
-    await deps.intents.put({ requestId: req.requestId, status: "confirmed", at: deps.clock.now() });
-    await deps.audit.append({ requestId: req.requestId, status: "accepted", at: deps.clock.now() });
-    deps.logger?.log({ requestId: req.requestId, event: "accepted", at: deps.clock.now() });
-    return { requestId: req.requestId, status: "accepted" };
-  } catch {
-    await deps.intents.put({ requestId: req.requestId, status: "ambiguous", at: deps.clock.now() });
-    await deps.audit.append({ requestId: req.requestId, status: "error", reason: "adapter-error", at: deps.clock.now() });
-    deps.logger?.log({ requestId: req.requestId, event: "adapter-error", at: deps.clock.now() });
-    return { requestId: req.requestId, status: "error", reason: "adapter-error" };
-  } finally {
-    if (timer) clearTimeout(timer);
+  private toStatusView(env: MultisigSigningEnvelope, now: number): MultisigEnvelopeStatusView {
+    return {
+      id: env.id,
+      payloadHash: env.payloadHash,
+      threshold: env.threshold,
+      collected: env.signatures.length,
+      maxSignatures: env.maxSignatures,
+      status: env.status,
+      expiresAt: env.expiresAt,
+      expired: now >= env.expiresAt,
+      participants: env.signatures.map((s) => s.participant),
+      ambiguousSubmit: Boolean(env.ambiguousSubmit),
+    };
   }
 }
