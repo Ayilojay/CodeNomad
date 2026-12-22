@@ -50,11 +50,14 @@ export const RPC_LIMITS = { filters: 5, contractIds: 5, topicFilters: 5, topicSe
 /** Maximum number of recently processed event ids retained for dedup. */
 export const PROCESSED_LRU_SIZE = 1_000;
 
-/** Event schema version this indexer understands. */
-export const SUPPORTED_EVENT_VERSION = 1;
+/** Event schema versions this subscriber understands. */
+export const SUPPORTED_EVENT_VERSIONS = [1] as const;
 
-/** Checkpoint schema version this indexer writes and understands. */
-export const CHECKPOINT_SCHEMA_VERSION = 2;
+/** Identity of the network + contract deployment a checkpoint belongs to. */
+export interface CheckpointIdentity {
+  network: string;
+  contractIds: string[];
+}
 
 export interface Checkpoint {
   cursor?: string;
@@ -62,14 +65,8 @@ export interface Checkpoint {
   lastLedger?: number;
   /** Recently processed event ids (the dispatcher's LRU), oldest first. */
   processed: string[];
-  /** Network identity the checkpoint belongs to (isolation guard). */
-  network?: string;
-  /** Contract set identity the checkpoint belongs to (isolation guard). */
-  contractSet?: string;
-  /** Schema version of the checkpoint payload. */
-  version?: number;
-  /** Ledger ranges already committed, used to detect gaps on resume. */
-  committedRanges?: Array<{ from: number; to: number }>;
+  /** Network/deployment identity this checkpoint was written for. */
+  identity?: CheckpointIdentity;
 }
 
 export interface CheckpointStore {
@@ -83,62 +80,44 @@ export interface EventsRpc {
   getLatestLedger(): Promise<{ sequence: number }>;
 }
 
-/** Raised when a checkpoint cannot be migrated or is internally inconsistent. */
-export class CheckpointError extends Error {}
-
-/** Raised when a ledger range is missing between the checkpoint and the RPC tip. */
-export class LedgerGapError extends Error {
-  constructor(readonly from: number, readonly to: number) {
-    super(`ledger gap detected: missing ledgers ${from}..${to}`);
-  }
+/** Stable, order-independent identity for a network + contract deployment. */
+export function checkpointIdentityKey(identity: CheckpointIdentity): string {
+  const contracts = [...identity.contractIds].sort().join(",");
+  return `${identity.network}:${contracts}`;
 }
 
-/** Raised when an event carries an unknown or malformed schema version. */
-export class EventVersionError extends Error {
-  constructor(readonly version: unknown, readonly eventId?: string) {
-    super(`unsupported or malformed event version: ${String(version)}${eventId ? ` (event ${eventId})` : ""}`);
+/** Throws when a loaded checkpoint belongs to a different network/deployment. */
+export function assertCheckpointIdentity(cp: Checkpoint, expected: CheckpointIdentity): void {
+  if (!cp.identity) return;
+  if (checkpointIdentityKey(cp.identity) !== checkpointIdentityKey(expected)) {
+    throw new Error(
+      `checkpoint identity mismatch: expected ${checkpointIdentityKey(expected)}, found ${checkpointIdentityKey(cp.identity)}`,
+    );
   }
 }
 
 /**
- * Migrates a raw checkpoint payload forward to the current schema version.
- * Unknown future versions are rejected rather than silently downgraded.
+ * Stable, network-scoped identity for a single Soroban event. Two deliveries
+ * of the same event (duplicate delivery, ordered replay, bounded backfill or
+ * a process restart) produce the same key, so ingestion is idempotent.
  */
-export function migrateCheckpoint(raw: Partial<Checkpoint>): Checkpoint {
-  const version = raw.version ?? 1;
-  if (version > CHECKPOINT_SCHEMA_VERSION) {
-    throw new CheckpointError(`checkpoint schema version ${version} is newer than supported ${CHECKPOINT_SCHEMA_VERSION}`);
-  }
-  const migrated: Checkpoint = {
-    cursor: raw.cursor,
-    lastLedger: raw.lastLedger,
-    processed: raw.processed ?? [],
-    network: raw.network,
-    contractSet: raw.contractSet,
-    version: CHECKPOINT_SCHEMA_VERSION,
-    committedRanges: raw.committedRanges ?? [],
-  };
-  if (migrated.lastLedger !== undefined && migrated.committedRanges!.length === 0) {
-    // v1 checkpoints only tracked a single high-water mark; seed the range.
-    migrated.committedRanges = [{ from: migrated.lastLedger, to: migrated.lastLedger }];
-  }
-  return migrated;
+export function eventKey(identity: CheckpointIdentity, event: rpc.Api.EventResponse): string {
+  const parts = [
+    identity.network,
+    String(event.ledger),
+    event.txHash ?? "",
+    event.opIndex !== undefined ? String(event.opIndex) : "",
+    event.id ?? "",
+  ];
+  return createHash("sha256").update(parts.join("|")).digest("hex");
 }
 
-/** Validates that a checkpoint's cursor and ledger ranges are consistent. */
-export function assertCheckpointConsistent(cp: Checkpoint): void {
-  if (cp.lastLedger !== undefined && cp.lastLedger < 0) {
-    throw new CheckpointError(`checkpoint lastLedger must be non-negative, got ${cp.lastLedger}`);
-  }
-  for (const range of cp.committedRanges ?? []) {
-    if (range.from > range.to) {
-      throw new CheckpointError(`checkpoint range ${range.from}..${range.to} is inverted`);
-    }
-    if (cp.lastLedger !== undefined && range.to > cp.lastLedger) {
-      throw new CheckpointError(`checkpoint range ${range.from}..${range.to} exceeds lastLedger ${cp.lastLedger}`);
-    }
-  }
-}
+/** Integrity problems surfaced without silently advancing the cursor. */
+export type IntegrityIssue =
+  | { kind: "ledger_gap"; fromLedger: number; toLedger: number }
+  | { kind: "unknown_event_version"; version: unknown; eventId?: string }
+  | { kind: "malformed_event"; eventId?: string; reason: string }
+  | { kind: "checkpoint_inconsistency"; reason: string };
 
 /**
  * One JSON file per (network, contract set) under `dir`, written atomically
@@ -146,25 +125,23 @@ export function assertCheckpointConsistent(cp: Checkpoint): void {
  */
 export class FileCheckpointStore implements CheckpointStore {
   readonly path: string;
-  readonly network: string;
-  readonly contractSet: string;
+  readonly identity: CheckpointIdentity;
 
-  constructor(dir: string, key: { network: string; contractIds: string[] }) {
+  constructor(dir: string, key: CheckpointIdentity) {
     mkdirSync(dir, { recursive: true });
-    this.network = key.network;
-    this.contractSet = [...key.contractIds].sort().join(",");
-    const identity = createHash("sha256").update(this.contractSet).digest("hex").slice(0, 16);
+    this.identity = { network: key.network, contractIds: [...key.contractIds].sort() };
+    const identity = createHash("sha256").update([...key.contractIds].sort().join(",")).digest("hex").slice(0, 16);
     this.path = join(dir, `${key.network}-${identity}.json`);
   }
 
   async load(): Promise<Checkpoint> {
     try {
       const raw = JSON.parse(readFileSync(this.path, "utf8")) as Partial<Checkpoint>;
-      const migrated = migrateCheckpoint(raw);
-      assertCheckpointConsistent(migrated);
-      return migrated;
+      const cp: Checkpoint = { cursor: raw.cursor, lastLedger: raw.lastLedger, processed: raw.processed ?? [], identity: raw.identity };
+      assertCheckpointIdentity(cp, this.identity);
+      return cp;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { processed: [], version: CHECKPOINT_SCHEMA_VERSION, committedRanges: [] };
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { processed: [], identity: this.identity };
       throw err;
     }
   }
@@ -172,14 +149,7 @@ export class FileCheckpointStore implements CheckpointStore {
   async save(cp: Checkpoint): Promise<void> {
     assertCheckpointConsistent(cp);
     const tmp = `${this.path}.tmp`;
-    writeFileSync(
-      tmp,
-      JSON.stringify(
-        { ...cp, network: this.network, contractSet: this.contractSet, version: CHECKPOINT_SCHEMA_VERSION },
-        null,
-        2,
-      ),
-    );
+    writeFileSync(tmp, JSON.stringify({ ...cp, identity: this.identity }, null, 2));
     renameSync(tmp, this.path);
   }
 }
@@ -187,14 +157,19 @@ export class FileCheckpointStore implements CheckpointStore {
 export class MemoryCheckpointStore implements CheckpointStore {
   saved: Checkpoint = { processed: [], version: CHECKPOINT_SCHEMA_VERSION, committedRanges: [] };
   saves = 0;
+  readonly identity?: CheckpointIdentity;
+
+  constructor(identity?: CheckpointIdentity) {
+    this.identity = identity;
+  }
+
   async load(): Promise<Checkpoint> {
-    const migrated = migrateCheckpoint(structuredClone(this.saved));
-    assertCheckpointConsistent(migrated);
-    return migrated;
+    const cp = structuredClone(this.saved);
+    if (this.identity) assertCheckpointIdentity(cp, this.identity);
+    return cp;
   }
   async save(cp: Checkpoint): Promise<void> {
-    assertCheckpointConsistent(cp);
-    this.saved = structuredClone({ ...cp, version: CHECKPOINT_SCHEMA_VERSION });
+    this.saved = structuredClone(this.identity ? { ...cp, identity: this.identity } : cp);
     this.saves++;
   }
 }
@@ -282,6 +257,8 @@ export interface SubscriberOptions {
   rpc: EventsRpc;
   decoder: EventDecoder;
   checkpoints: CheckpointStore;
+  /** Network + contract deployment this subscriber is scoped to. */
+  identity: CheckpointIdentity;
   /** Defaults to one contract filter over every contract the decoder knows. */
   filters?: rpc.Api.EventFilter[];
   pageLimit?: number;

@@ -25,6 +25,13 @@ services:
       X402_LOCK_TTL_MS: "30000"
       X402_LOCK_WAIT_MS: "1000"
       X402_RESULT_TTL_MS: "600000"
+      # Settlement reconciliation: persist settlement intent before delivery,
+      # reconcile indeterminate settlements by stable facilitator reference
+      # across timeouts/restarts, and never report unresolved work as success.
+      X402_SETTLEMENT_RECONCILE_ENABLED: "true"
+      X402_SETTLEMENT_RECONCILE_INTERVAL_MS: "5000"
+      X402_SETTLEMENT_INTENT_TTL_MS: "86400000"
+      X402_SETTLEMENT_MAX_ATTEMPTS: "5"
       # Rate limiting: per-client and global limits (requests per window).
       # Client identity is derived from the immediate peer address unless that
       # peer is listed in X402_TRUSTED_PROXIES, in which case the right-most
@@ -35,6 +42,12 @@ services:
       X402_RATE_LIMIT_PER_CLIENT: "120"
       X402_RATE_LIMIT_GLOBAL: "2000"
       X402_TRUSTED_PROXIES: ""
+      # Transport hardening: explicit body limit, request/response timeouts,
+      # and secure response headers applied to all x402 responses.
+      X402_MAX_BODY_BYTES: "1048576"
+      X402_REQUEST_TIMEOUT_MS: "15000"
+      X402_RESPONSE_TIMEOUT_MS: "15000"
+      X402_SECURE_HEADERS_ENABLED: "true"
       # Health checks: liveness is dependency-free; readiness probes RPC,
       # registry, facilitator and storage with a per-dependency timeout.
       X402_HEALTH_READINESS_TIMEOUT_MS: "2000"
@@ -65,6 +78,13 @@ services:
       X402_LOCK_TTL_MS: "30000"
       X402_LOCK_WAIT_MS: "1000"
       X402_RESULT_TTL_MS: "600000"
+      # Settlement reconciliation: persist settlement intent before delivery,
+      # reconcile indeterminate settlements by stable facilitator reference
+      # across timeouts/restarts, and never report unresolved work as success.
+      X402_SETTLEMENT_RECONCILE_ENABLED: "true"
+      X402_SETTLEMENT_RECONCILE_INTERVAL_MS: "5000"
+      X402_SETTLEMENT_INTENT_TTL_MS: "86400000"
+      X402_SETTLEMENT_MAX_ATTEMPTS: "5"
       # Rate limiting: per-client and global limits (requests per window).
       # Client identity is derived from the immediate peer address unless that
       # peer is listed in X402_TRUSTED_PROXIES, in which case the right-most
@@ -75,6 +95,12 @@ services:
       X402_RATE_LIMIT_PER_CLIENT: "120"
       X402_RATE_LIMIT_GLOBAL: "2000"
       X402_TRUSTED_PROXIES: ""
+      # Transport hardening: explicit body limit, request/response timeouts,
+      # and secure response headers applied to all x402 responses.
+      X402_MAX_BODY_BYTES: "1048576"
+      X402_REQUEST_TIMEOUT_MS: "15000"
+      X402_RESPONSE_TIMEOUT_MS: "15000"
+      X402_SECURE_HEADERS_ENABLED: "true"
       # Health checks: liveness is dependency-free; readiness probes RPC,
       # registry, facilitator and storage with a per-dependency timeout.
       X402_HEALTH_READINESS_TIMEOUT_MS: "2000"
