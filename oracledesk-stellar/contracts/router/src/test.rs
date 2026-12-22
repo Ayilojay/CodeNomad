@@ -615,3 +615,196 @@ fn buy_and_publish_trace_without_registry_reverts() {
     );
     assert_eq!(err, Err(Ok(Error::NotInitialized)));
 }
+
+// ---------------------------------------------------------------------------
+// Batch trade limits and deterministic failure reporting
+// ---------------------------------------------------------------------------
+
+fn batch_action(
+    env: &Env,
+    market_id: u64,
+    outcome: Outcome,
+    amount: i128,
+    min_shares_out: i128,
+) -> BatchTradeAction {
+    BatchTradeAction {
+        market_id,
+        outcome,
+        amount,
+        min_shares_out,
+        action: String::from_str(env, "batch"),
+        trace_hash: BytesN::from_array(env, &[1u8; 32]),
+        ipfs_cid: String::from_str(env, "ipfs://batch"),
+    }
+}
+
+fn open_market(f: &Fixture) -> u64 {
+    let spec = envelope(
+        &f.env,
+        &f.market_core.address,
+        ResolutionSpec::Signers(signer_config(&f.env, &f.signer)),
+    );
+    f.router.create_and_reveal_signers(
+        &f.creator,
+        &BytesN::from_array(&f.env, &[7u8; 32]),
+        &String::from_str(&f.env, "ipfs://q"),
+        &Category::Crypto,
+        &2_000,
+        &(100 * 10_000_000_i128),
+        &5000u32,
+        &spec,
+    )
+}
+
+fn fund_and_register(f: &Fixture, trader: &Address) {
+    let admin = f.market_core.get_config().admin;
+    f.registry.register_agent(trader);
+    let token = StellarAssetClient::new(&f.env, &f.market_core.get_config().collateral);
+    token.mint(trader, &(100 * 10_000_000_i128));
+    let _ = admin;
+}
+
+#[test]
+fn batch_trade_executes_all_actions_atomically() {
+    let f = fixture();
+    let market_id = open_market(&f);
+    let admin = f.market_core.get_config().admin;
+    fund_and_register(&f, &admin);
+
+    let actions = vec![
+        &f.env,
+        batch_action(&f.env, market_id, Outcome::Yes, 10 * 10_000_000_i128, 0),
+        batch_action(&f.env, market_id, Outcome::No, 5 * 10_000_000_i128, 0),
+    ];
+    let result = f.router.batch_trade(&admin, &actions);
+    assert_eq!(result.succeeded, 2);
+    assert_eq!(result.failed_index, None);
+    assert_eq!(result.error, None);
+
+    let pos = f.market_core.get_position(&market_id, &admin);
+    assert!(pos.yes > 0);
+    assert!(pos.no > 0);
+}
+
+#[test]
+fn batch_trade_rejects_oversized_batch() {
+    let f = fixture();
+    let market_id = open_market(&f);
+    let admin = f.market_core.get_config().admin;
+    fund_and_register(&f, &admin);
+
+    let mut actions = vec![&f.env];
+    for _ in 0..(MAX_BATCH_ACTIONS + 1) {
+        actions.push_back(batch_action(
+            &f.env,
+            market_id,
+            Outcome::Yes,
+            1 * 10_000_000_i128,
+            0,
+        ));
+    }
+    let err = f.router.try_batch_trade(&admin, &actions);
+    assert_eq!(err, Err(Ok(Error::BatchTooLarge)));
+    let pos = f.market_core.get_position(&market_id, &admin);
+    assert_eq!(pos.yes, 0);
+    assert_eq!(pos.no, 0);
+}
+
+#[test]
+fn batch_trade_reports_failing_action_index_and_rolls_back() {
+    let f = fixture();
+    let market_id = open_market(&f);
+    let admin = f.market_core.get_config().admin;
+    fund_and_register(&f, &admin);
+    let token = TokenClient::new(&f.env, &f.market_core.get_config().collateral);
+    let before = token.balance(&admin);
+
+    // Second action has an impossible slippage bound.
+    let actions = vec![
+        &f.env,
+        batch_action(&f.env, market_id, Outcome::Yes, 10 * 10_000_000_i128, 0),
+        batch_action(&f.env, market_id, Outcome::Yes, 10 * 10_000_000_i128, i128::MAX),
+    ];
+    let result = f.router.batch_trade(&admin, &actions);
+    assert_eq!(result.succeeded, 0);
+    assert_eq!(result.failed_index, Some(1));
+    assert_eq!(result.error, Some(Error::SlippageExceeded));
+
+    // Earlier subcall rolled back: no position, no collateral movement.
+    let pos = f.market_core.get_position(&market_id, &admin);
+    assert_eq!(pos.yes, 0);
+    assert_eq!(pos.no, 0);
+    assert_eq!(token.balance(&admin), before);
+}
+
+#[test]
+fn batch_trade_reports_invalid_trace_index() {
+    let f = fixture();
+    let market_id = open_market(&f);
+    let admin = f.market_core.get_config().admin;
+    fund_and_register(&f, &admin);
+
+    let mut bad = batch_action(&f.env, market_id, Outcome::Yes, 10 * 10_000_000_i128, 0);
+    bad.action = String::from_str(&f.env, "");
+    let actions = vec![
+        &f.env,
+        batch_action(&f.env, market_id, Outcome::Yes, 10 * 10_000_000_i128, 0),
+        bad,
+    ];
+    let result = f.router.batch_trade(&admin, &actions);
+    assert_eq!(result.failed_index, Some(1));
+    assert_eq!(result.error, Some(Error::InvalidTrace));
+    let pos = f.market_core.get_position(&market_id, &admin);
+    assert_eq!(pos.yes, 0);
+}
+
+#[test]
+fn batch_trade_reports_authorization_failure_index() {
+    let f = fixture();
+    let market_id = open_market(&f);
+    let trader = Address::generate(&f.env);
+    // Trader is funded but NOT registered as an agent.
+    let token = StellarAssetClient::new(&f.env, &f.market_core.get_config().collateral);
+    token.mint(&trader, &(100 * 10_000_000_i128));
+
+    let actions = vec![
+        &f.env,
+        batch_action(&f.env, market_id, Outcome::Yes, 10 * 10_000_000_i128, 0),
+    ];
+    let result = f.router.batch_trade(&trader, &actions);
+    assert_eq!(result.failed_index, Some(0));
+    assert!(result.error.is_some());
+    let pos = f.market_core.get_position(&market_id, &trader);
+    assert_eq!(pos.yes, 0);
+}
+
+#[test]
+fn batch_trade_reports_downstream_failure_index() {
+    let f = fixture();
+    let market_id = open_market(&f);
+    let admin = f.market_core.get_config().admin;
+    fund_and_register(&f, &admin);
+
+    // Second action targets a market that does not exist.
+    let actions = vec![
+        &f.env,
+        batch_action(&f.env, market_id, Outcome::Yes, 10 * 10_000_000_i128, 0),
+        batch_action(&f.env, 999u64, Outcome::Yes, 10 * 10_000_000_i128, 0),
+    ];
+    let result = f.router.batch_trade(&admin, &actions);
+    assert_eq!(result.failed_index, Some(1));
+    assert!(result.error.is_some());
+    let pos = f.market_core.get_position(&market_id, &admin);
+    assert_eq!(pos.yes, 0);
+}
+
+#[test]
+fn batch_trade_empty_batch_is_noop() {
+    let f = fixture();
+    let admin = f.market_core.get_config().admin;
+    let actions = vec![&f.env];
+    let result = f.router.batch_trade(&admin, &actions);
+    assert_eq!(result.succeeded, 0);
+    assert_eq!(result.failed_index, None);
+    assert_eq!(result.error, None);
+}

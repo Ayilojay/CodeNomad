@@ -1090,3 +1090,391 @@ fn oracle_policy_rejects_unlisted_oracle() {
         "oracle outside the allow list must be rejected"
     );
 }
+
+// ----- Blend dependency risk controls ---------------------------------------
+
+/// Freshness and liquidity thresholds the treasury enforces before it relies
+/// on a Blend withdrawal estimate. Mirrors the on-chain risk-control shape so
+/// the harness can drive boundary cases explicitly.
+#[derive(Clone, Debug)]
+struct BlendRiskControls {
+    /// Maximum acceptable age (in ledgers) of a Blend pool snapshot.
+    max_pool_data_age: u64,
+    /// Maximum acceptable age (in ledgers) of the oracle price used to value
+    /// the withdrawal.
+    max_oracle_age: u64,
+    /// Minimum fraction of the requested withdrawal that must be available
+    /// for the call to proceed, in basis points.
+    min_liquidity_bps: u32,
+    /// Maximum fraction of the pool's available liquidity a single withdrawal
+    /// may consume, in basis points.
+    max_pool_share_bps: u32,
+}
+
+impl BlendRiskControls {
+    fn default_controls() -> Self {
+        Self {
+            max_pool_data_age: 30,
+            max_oracle_age: 60,
+            min_liquidity_bps: 10_000,
+            max_pool_share_bps: 5_000,
+        }
+    }
+}
+
+/// A single Blend pool observation as seen by the treasury.
+#[derive(Clone, Debug)]
+struct BlendPoolSnapshot {
+    /// Ledger time at which the snapshot was produced.
+    observed_at: u64,
+    /// Ledger time at which the oracle price was produced.
+    oracle_observed_at: u64,
+    /// Total liquidity currently available in the pool.
+    available_liquidity: i128,
+    /// Amount the treasury is attempting to withdraw.
+    requested: i128,
+    /// Whether the downstream Blend call is reachable.
+    reachable: bool,
+}
+
+/// Outcome of a treasury withdrawal attempt against Blend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BlendWithdrawalOutcome {
+    /// The full requested amount was withdrawn.
+    Full { withdrawn: i128 },
+    /// Only part of the requested amount could be withdrawn; the remainder
+    /// stays as outstanding exposure.
+    Partial { withdrawn: i128, outstanding: i128 },
+    /// The withdrawal was refused before any funds moved.
+    Rejected(&'static str),
+}
+
+/// Evaluates the risk controls and, if they pass, simulates the withdrawal.
+/// Returns the outcome plus an operator-facing diagnostic string.
+fn evaluate_blend_withdrawal(
+    controls: &BlendRiskControls,
+    snapshot: &BlendPoolSnapshot,
+    now: u64,
+) -> (BlendWithdrawalOutcome, String) {
+    if !snapshot.reachable {
+        return (
+            BlendWithdrawalOutcome::Rejected("blend_unreachable"),
+            "blend pool unreachable; treasury accounting unchanged".to_string(),
+        );
+    }
+    let pool_age = now.saturating_sub(snapshot.observed_at);
+    if pool_age > controls.max_pool_data_age {
+        return (
+            BlendWithdrawalOutcome::Rejected("stale_pool_data"),
+            format!(
+                "blend pool snapshot age {pool_age} exceeds max {}; refusing withdrawal",
+                controls.max_pool_data_age
+            ),
+        );
+    }
+    let oracle_age = now.saturating_sub(snapshot.oracle_observed_at);
+    if oracle_age > controls.max_oracle_age {
+        return (
+            BlendWithdrawalOutcome::Rejected("stale_oracle"),
+            format!(
+                "oracle price age {oracle_age} exceeds max {}; refusing withdrawal",
+                controls.max_oracle_age
+            ),
+        );
+    }
+    if snapshot.requested <= 0 {
+        return (
+            BlendWithdrawalOutcome::Rejected("invalid_amount"),
+            "requested withdrawal amount must be positive".to_string(),
+        );
+    }
+    if snapshot.available_liquidity <= 0 {
+        return (
+            BlendWithdrawalOutcome::Rejected("no_liquidity"),
+            "blend pool reports zero available liquidity".to_string(),
+        );
+    }
+    // Cap the withdrawal at the configured share of available liquidity.
+    let max_share = snapshot.available_liquidity * controls.max_pool_share_bps as i128 / 10_000;
+    let cap = snapshot.available_liquidity.min(max_share.max(0));
+    let withdrawn = snapshot.requested.min(cap);
+    let coverage_bps = (withdrawn * 10_000 / snapshot.requested) as u32;
+    if coverage_bps < controls.min_liquidity_bps {
+        return (
+            BlendWithdrawalOutcome::Rejected("insufficient_liquidity"),
+            format!(
+                "available liquidity covers {coverage_bps} bps of request, below min {}; refusing",
+                controls.min_liquidity_bps
+            ),
+        );
+    }
+    if withdrawn < snapshot.requested {
+        let outstanding = snapshot.requested - withdrawn;
+        return (
+            BlendWithdrawalOutcome::Partial {
+                withdrawn,
+                outstanding,
+            },
+            format!(
+                "partial withdrawal: {withdrawn} returned, {outstanding} remains outstanding exposure"
+            ),
+        );
+    }
+    (
+        BlendWithdrawalOutcome::Full { withdrawn },
+        format!("full withdrawal: {withdrawn} returned to treasury"),
+    )
+}
+
+/// Treasury accounting state used to prove rollback on failed downstream
+/// calls. `exposure` is what the treasury believes is deployed in Blend;
+/// `collateral` is the authoritative balance reported by the pool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TreasuryAccounting {
+    exposure: i128,
+    collateral: i128,
+    cash: i128,
+}
+
+impl TreasuryAccounting {
+    fn new(cash: i128) -> Self {
+        Self {
+            exposure: 0,
+            collateral: 0,
+            cash,
+        }
+    }
+
+    /// Applies a withdrawal outcome atomically. On rejection nothing changes.
+    fn apply(&mut self, outcome: &BlendWithdrawalOutcome) {
+        match outcome {
+            BlendWithdrawalOutcome::Full { withdrawn } => {
+                self.exposure -= *withdrawn;
+                self.collateral -= *withdrawn;
+                self.cash += *withdrawn;
+            }
+            BlendWithdrawalOutcome::Partial {
+                withdrawn,
+                outstanding,
+            } => {
+                self.exposure = *outstanding;
+                self.collateral -= *withdrawn;
+                self.cash += *withdrawn;
+            }
+            BlendWithdrawalOutcome::Rejected(_) => {}
+        }
+    }
+
+    /// Reconciles the treasury's internal exposure against the authoritative
+    /// collateral balance. Returns `Ok(())` when they agree.
+    fn reconcile(&self) -> Result<(), String> {
+        if self.exposure != self.collateral {
+            return Err(format!(
+                "exposure {} does not reconcile with authoritative collateral {}",
+                self.exposure, self.collateral
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn blend_withdrawal_boundaries_are_enforced() {
+    let controls = BlendRiskControls::default_controls();
+    let now = 1_000u64;
+    let base = BlendPoolSnapshot {
+        observed_at: now,
+        oracle_observed_at: now,
+        available_liquidity: 1_000_000,
+        requested: 100_000,
+        reachable: true,
+    };
+
+    // Pool data age: immediately below, at, and above the boundary.
+    for (age, expect_ok) in [
+        (controls.max_pool_data_age - 1, true),
+        (controls.max_pool_data_age, true),
+        (controls.max_pool_data_age + 1, false),
+    ] {
+        let mut snap = base.clone();
+        snap.observed_at = now - age;
+        let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
+        match outcome {
+            BlendWithdrawalOutcome::Rejected(reason) => {
+                assert!(!expect_ok, "age {age} should be accepted: {diag}");
+                assert_eq!(reason, "stale_pool_data");
+            }
+            _ => assert!(expect_ok, "age {age} should be rejected: {diag}"),
+        }
+    }
+
+    // Oracle age: immediately below, at, and above the boundary.
+    for (age, expect_ok) in [
+        (controls.max_oracle_age - 1, true),
+        (controls.max_oracle_age, true),
+        (controls.max_oracle_age + 1, false),
+    ] {
+        let mut snap = base.clone();
+        snap.oracle_observed_at = now - age;
+        let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
+        match outcome {
+            BlendWithdrawalOutcome::Rejected(reason) => {
+                assert!(!expect_ok, "oracle age {age} should be accepted: {diag}");
+                assert_eq!(reason, "stale_oracle");
+            }
+            _ => assert!(expect_ok, "oracle age {age} should be rejected: {diag}"),
+        }
+    }
+
+    // Liquidity coverage: immediately below, at, and above the minimum.
+    let min = controls.min_liquidity_bps;
+    for (coverage_bps, expect_ok) in [(min - 1, false), (min, true), (min + 1, true)] {
+        let mut snap = base.clone();
+        // Requested amount is 100_000; available liquidity is scaled so that
+        // the pool share cap does not bind and coverage equals `coverage_bps`.
+        snap.available_liquidity = 1_000_000;
+        snap.requested = 100_000;
+        // Adjust the pool share cap by raising available liquidity so the
+        // coverage check is the only binding constraint.
+        let needed = (snap.requested * 10_000) / coverage_bps.max(1) as i128;
+        snap.available_liquidity = needed.max(snap.available_liquidity);
+        let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
+        match outcome {
+            BlendWithdrawalOutcome::Rejected(reason) => {
+                assert!(!expect_ok, "coverage {coverage_bps} should pass: {diag}");
+                assert_eq!(reason, "insufficient_liquidity");
+            }
+            _ => assert!(expect_ok, "coverage {coverage_bps} should fail: {diag}"),
+        }
+    }
+}
+
+#[test]
+fn blend_partial_withdrawal_tracks_outstanding_exposure() {
+    let controls = BlendRiskControls::default_controls();
+    let now = 1_000u64;
+    // Pool share cap is 50% of available liquidity, so a 100_000 request
+    // against 100_000 available can only return 50_000.
+    let snap = BlendPoolSnapshot {
+        observed_at: now,
+        oracle_observed_at: now,
+        available_liquidity: 100_000,
+        requested: 100_000,
+        reachable: true,
+    };
+    let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
+    assert_eq!(
+        outcome,
+        BlendWithdrawalOutcome::Partial {
+            withdrawn: 50_000,
+            outstanding: 50_000,
+        },
+        "expected partial withdrawal: {diag}"
+    );
+    let mut accounting = TreasuryAccounting {
+        exposure: 100_000,
+        collateral: 100_000,
+        cash: 0,
+    };
+    accounting.apply(&outcome);
+    assert_eq!(accounting.cash, 50_000, "only returned funds count as cash");
+    assert_eq!(accounting.exposure, 50_000);
+    assert_eq!(accounting.collateral, 50_000);
+    accounting
+        .reconcile()
+        .expect("partial withdrawal must reconcile against collateral");
+}
+
+#[test]
+fn blend_outage_rolls_back_treasury_accounting() {
+    let controls = BlendRiskControls::default_controls();
+    let now = 1_000u64;
+    let snap = BlendPoolSnapshot {
+        observed_at: now,
+        oracle_observed_at: now,
+        available_liquidity: 1_000_000,
+        requested: 100_000,
+        reachable: false,
+    };
+    let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
+    assert_eq!(
+        outcome,
+        BlendWithdrawalOutcome::Rejected("blend_unreachable"),
+        "outage must reject: {diag}"
+    );
+    let before = TreasuryAccounting {
+        exposure: 100_000,
+        collateral: 100_000,
+        cash: 0,
+    };
+    let mut after = before.clone();
+    after.apply(&outcome);
+    assert_eq!(
+        after, before,
+        "failed downstream call must not mutate treasury accounting"
+    );
+    after
+        .reconcile()
+        .expect("accounting must still reconcile after rollback");
+}
+
+#[test]
+fn blend_stale_data_rejects_and_preserves_state() {
+    let controls = BlendRiskControls::default_controls();
+    let now = 1_000u64;
+    let snap = BlendPoolSnapshot {
+        observed_at: now - controls.max_pool_data_age - 1,
+        oracle_observed_at: now,
+        available_liquidity: 1_000_000,
+        requested: 100_000,
+        reachable: true,
+    };
+    let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
+    assert_eq!(outcome, BlendWithdrawalOutcome::Rejected("stale_pool_data"));
+    assert!(
+        diag.contains("exceeds max"),
+        "operator diagnostic must explain the staleness: {diag}"
+    );
+    let mut accounting = TreasuryAccounting {
+        exposure: 100_000,
+        collateral: 100_000,
+        cash: 0,
+    };
+    let before = accounting.clone();
+    accounting.apply(&outcome);
+    assert_eq!(accounting, before);
+    accounting.reconcile().expect("state preserved on stale data");
+}
+
+#[test]
+fn blend_restart_recovery_reconciles_exposure() {
+    // Simulate a restart where the treasury reloads its accounting from
+    // persisted state and reconciles against authoritative collateral.
+    let controls = BlendRiskControls::default_controls();
+    let now = 1_000u64;
+    let mut accounting = TreasuryAccounting::new(0);
+    accounting.exposure = 100_000;
+    accounting.collateral = 100_000;
+
+    // After restart, a fresh snapshot allows the withdrawal to complete.
+    let snap = BlendPoolSnapshot {
+        observed_at: now,
+        oracle_observed_at: now,
+        available_liquidity: 1_000_000,
+        requested: 100_000,
+        reachable: true,
+    };
+    let (outcome, diag) = evaluate_blend_withdrawal(&controls, &snap, now);
+    assert_eq!(
+        outcome,
+        BlendWithdrawalOutcome::Full { withdrawn: 100_000 },
+        "recovery withdrawal must succeed: {diag}"
+    );
+    accounting.apply(&outcome);
+    assert_eq!(accounting.cash, 100_000);
+    assert_eq!(accounting.exposure, 0);
+    assert_eq!(accounting.collateral, 0);
+    accounting
+        .reconcile()
+        .expect("post-recovery accounting must reconcile");
+}

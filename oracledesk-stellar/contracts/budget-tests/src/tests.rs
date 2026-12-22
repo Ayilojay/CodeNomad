@@ -778,6 +778,67 @@ fn e2e_router_dispatch_sell() -> Metrics {
     })
 }
 
+/// Maximum batch length accepted by the router's batch entrypoints.
+/// Mirrors `router::MAX_BATCH_OPS`; the budget baseline pins the worst-case
+/// cross-contract cost at this operation count.
+const MAX_ROUTER_BATCH_OPS: usize = 10;
+
+/// Worst-case path: router batch of `MAX_ROUTER_BATCH_OPS` buys, each
+/// dispatched through treasury into market-core.
+fn e2e_router_batch_buy_max_ops() -> Metrics {
+    let fx = e2e_fixture();
+    let mut market_ids = Vec::new();
+    for _ in 0..MAX_ROUTER_BATCH_OPS {
+        market_ids.push(e2e_create_market(&fx, "ipfs://e2e"));
+    }
+    let env = fx.env.clone();
+    let ops = soroban_sdk::Vec::from_slice(
+        &env,
+        &market_ids
+            .iter()
+            .map(|id| router_wasm::BatchOp {
+                market_id: *id,
+                outcome: market_core_wasm::Outcome::Yes,
+                amount: 10 * UNIT,
+                min_out: 0i128,
+            })
+            .collect::<Vec<_>>(),
+    );
+    measure(&env, || fx.router.batch_buy(&fx.agent, &ops))
+}
+
+/// Worst-case path: router batch of `MAX_ROUTER_BATCH_OPS` sells against
+/// pre-funded positions, each dispatched through treasury into market-core.
+fn e2e_router_batch_sell_max_ops() -> Metrics {
+    let fx = e2e_fixture();
+    let mut market_ids = Vec::new();
+    for _ in 0..MAX_ROUTER_BATCH_OPS {
+        let id = e2e_create_market(&fx, "ipfs://e2e");
+        fx.router.dispatch_buy(
+            &fx.agent,
+            &id,
+            &market_core_wasm::Outcome::Yes,
+            &(10 * UNIT),
+            &0i128,
+        );
+        market_ids.push(id);
+    }
+    let env = fx.env.clone();
+    let ops = soroban_sdk::Vec::from_slice(
+        &env,
+        &market_ids
+            .iter()
+            .map(|id| router_wasm::BatchOp {
+                market_id: *id,
+                outcome: market_core_wasm::Outcome::Yes,
+                amount: 2 * UNIT,
+                min_out: i128::MAX,
+            })
+            .collect::<Vec<_>>(),
+    );
+    measure(&env, || fx.router.batch_sell(&fx.agent, &ops))
+}
+
 // ---------------------------------------------------------------------------
 // Registry of scenarios
 // ---------------------------------------------------------------------------
@@ -862,6 +923,14 @@ fn scenarios() -> Vec<Scenario> {
         ("e2e.treasury.agent_sell", e2e_treasury_agent_sell),
         ("e2e.router.dispatch_buy", e2e_router_dispatch_buy),
         ("e2e.router.dispatch_sell", e2e_router_dispatch_sell),
+        (
+            "e2e.router.batch_buy.max_ops",
+            e2e_router_batch_buy_max_ops,
+        ),
+        (
+            "e2e.router.batch_sell.max_ops",
+            e2e_router_batch_sell_max_ops,
+        ),
     ]
 }
 
