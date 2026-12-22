@@ -174,69 +174,169 @@ On localnet, run propose, monitor, accept, and verify for one contract, then
 repeat with an intentional expiry and an intentional cancellation to confirm
 recovery paths behave as documented.
 
-## Emergency pause authority and recovery invariants
+## Incident and recovery runbook (agent and payment services)
 
-Pause controls, treasury migration, and timelocked configuration have different
-delay guarantees and admin blast radii. This matrix is the authoritative
-reference for who may invoke each emergency action, what delay applies, and how
-far the action can reach.
+This runbook covers containment, key rotation, pausing, uncertain
+transaction/payment reconciliation, state restore, and service resumption for
+the agent and payment services. It is written for on-call operators. Every step
+is designed to be **restartable**: if a step is interrupted or its outcome is
+uncertain, re-run the read-only verification for that step before taking the
+next action. Never assume a write succeeded without reading state back.
 
-### Emergency-action matrix
+### Prerequisites (configuration and backups)
 
-| Action | Authorized role | Delay / quorum | Blast radius | Can move assets? | Can bypass spend caps? |
-| --- | --- | --- | --- | --- | --- |
-| Pause (emergency) | Pause guardian (dedicated role, distinct from admin) | Immediate; single guardian signature | Halts new payments and settlement entrypoints only | No | No |
-| Unpause | Timelock admin | Timelock delay + configured quorum | Restores normal operation | No | No |
-| Treasury migration | Timelock admin | Timelock delay + configured quorum | Reassigns treasury destination only | Only via the normal, capped treasury path | No |
-| Timelocked configuration change | Timelock admin | Timelock delay + configured quorum | Single named config key per proposal | No | No |
+Before an incident, confirm the following are in place and recorded in the
+service's operations ticket:
 
-### Authority invariants
+- **Configuration.** Service env/config is validated against the typed schema
+  (see the deployment/config validation tests). Keep a copy of the last-known
+  good config per environment.
+- **RPC access.** Read-only RPC endpoints for the target network, plus a
+  separate signer path for admin actions. Observers must not hold signer keys.
+- **Backups.** A recent, verified backup of service state (database/ledger
+  snapshot) and the deployment manifest. Record the backup timestamp and
+  checksum; a backup that has not been restore-tested is not a backup.
+- **Key custody.** Current admin key, new admin signer set, and service signing
+  keys are held separately with documented owners. Rotation follows the
+  multisig admin rotation runbook above.
+- **Evidence store.** A durable location (incident ticket + log archive) for
+  preserving evidence before any destructive action.
 
-- **Pause is not admin.** The pause guardian can only pause. It cannot unpause,
-  migrate the treasury, or change configuration.
-- **Unpause requires the timelock.** Only the timelock admin, after the full
-  timelock delay and quorum, may unpause. A guardian cannot unpause its own
-  pause.
-- **Emergency controls never move assets.** Pause and unpause touch only the
-  operational gate; they cannot transfer funds or alter balances.
-- **Emergency controls never bypass spend caps.** Pausing halts activity; it
-  never raises a cap, skips a cap check, or authorizes an over-cap transfer.
-- **No replay.** Each proposal carries a unique identifier and nonce; a
-  consumed or expired proposal cannot be re-executed.
-- **Atomic, restartable transitions.** Each state transition (pause, unpause,
-  migration, config change) is applied atomically and is idempotent on retry,
-  so an interrupted operator run can be resumed without duplicating effects.
+### Reversible vs. irreversible actions
 
-### Unpause requirements
+| Action | Reversible? | Notes |
+| --- | --- | --- |
+| Pause a service / contract entrypoint | Yes | Resume after validation. |
+| Rotate a service signing key | Yes (with old key retained until verified) | Keep old key until read-back confirms new key works. |
+| Cancel a pending admin transfer | Yes | Never changes the active admin. |
+| Propose a new admin | Yes | Pending only; cancel to undo. |
+| Accept a new admin | **Irreversible** without the new admin's cooperation | Verify destination before accepting. |
+| Restore state from backup | **Irreversible** for state written after the backup | Snapshot current state first. |
+| Re-submit / settle a payment | **Irreversible** once settled | Reconcile before retrying; never double-submit. |
 
-To unpause, an operator must satisfy all of the following:
+Treat every irreversible action as requiring a second operator review and a
+recorded decision in the incident ticket.
 
-1. The pause was raised by the pause guardian and is recorded in the event log.
-2. A timelock proposal to unpause has been queued and has waited the full
-   timelock delay.
-3. The proposal has reached the configured quorum of timelock signers.
-4. The proposal has not been cancelled, has not expired, and has not already
-   been executed (no replay).
-5. Execution is submitted by an authorized timelock executor; unauthorized
-   callers are rejected.
+### Failure mode 1: Agent service degraded or misbehaving
 
-### Evidence and verification
+- **Observable symptoms.** Elevated error rate or latency on agent endpoints,
+  repeated `DEPENDENCY_UNAVAILABLE` responses, failed health checks, or
+  unexpected signing activity in logs.
+- **Severity / decision points.** Sev2 if errors are isolated and retryable;
+  escalate to Sev1 if signing keys may be compromised or payments are affected.
+  Decision: can the fault be contained by pausing, or does it require key
+  rotation?
+- **Owner actions.** (1) Preserve evidence: archive logs and the current config
+  before changing anything. (2) Pause the affected agent entrypoint (reversible).
+  (3) Verify the dependency (RPC/verifier) is healthy; if it is the cause, wait
+  for recovery rather than rotating keys. (4) If key compromise is suspected,
+  proceed to key rotation (failure mode 3).
+- **Escalation.** Page the service owner; if payments are affected, page the
+  payment owner and open a Sev1 incident.
+- **Validation of recovery.** Unpause, confirm health checks pass, error rate
+  returns to baseline, and a canary request succeeds before declaring resolved.
 
-- Every emergency action emits an event recording the action, actor, proposal
-  identifier, and resulting state, so the authority and configuration can be
-  independently verified from the event log.
-- The deployment/operations manifest records the resulting pause state and the
-  active authority for each contract, providing a second, machine-readable
-  source of truth.
+### Failure mode 2: Payment service paused or refusing payments
 
-### Validation
+- **Observable symptoms.** Payers receive `DEPENDENCY_UNAVAILABLE` or the
+  service is intentionally paused; settlement throughput drops to zero.
+- **Severity / decision points.** Sev2 while paused intentionally; Sev1 if the
+  pause was triggered by an unexpected fault. Decision: is the pause a
+  containment action (keep paused until root cause is fixed) or a false alarm
+  (resume after verification)?
+- **Owner actions.** (1) Confirm the pause is intentional and recorded in the
+  ticket. (2) Preserve evidence (logs, recent payment traces). (3) Fix the
+  underlying cause. (4) Resume the service (reversible) only after the cause is
+  verified resolved.
+- **Escalation.** Payment owner; escalate to Sev1 if any payer funds are at risk.
+- **Validation of recovery.** A canary payment settles end-to-end and the
+  payer-facing taxonomy reports success; no `UNCERTAIN_SETTLEMENT` remains
+  unresolved.
 
-Run the workspace tests and the authority matrix integration test:
+### Failure mode 3: Suspected key compromise / key rotation
+
+- **Observable symptoms.** Unexpected signing activity, unauthorized admin
+  proposals, or a leaked key reported by a signer.
+- **Severity / decision points.** Sev1. Decision: rotate the service signing
+  key immediately (reversible if the old key is retained until verified) and,
+  if the admin key is affected, rotate admin via the multisig rotation runbook
+  (accept step is irreversible — verify destination first).
+- **Owner actions.** (1) Preserve evidence: export logs and any pending admin
+  transfers before rotating. (2) Pause the affected service to stop further
+  signing. (3) Rotate the service signing key; keep the old key disabled but
+  retained until read-back confirms the new key is active. (4) If admin is
+  affected, cancel any unexpected pending transfer from the current admin, then
+  follow the multisig admin rotation runbook. (5) Revoke the compromised key.
+- **Escalation.** Security owner and service owner; Sev1 incident.
+- **Validation of recovery.** Read back the active key/admin and confirm it
+  matches the intended new value; confirm no unexpected pending transfers
+  remain; resume and run a canary.
+
+### Failure mode 4: Uncertain transaction or payment settlement
+
+- **Observable symptoms.** Payers receive `UNCERTAIN_SETTLEMENT`; settlement
+  status cannot be confirmed; RPC timeouts during submission.
+- **Severity / decision points.** Sev2, escalating to Sev1 if funds may be
+  double-spent or lost. Decision: **never** assume success or failure —
+  reconcile against on-chain state before any retry.
+- **Owner actions.** (1) Preserve evidence: record the trace id, payload hash,
+  and all submission attempts. (2) Re-query settlement status using the trace
+  id until a definitive outcome is observed. (3) If confirmed settled, mark
+  resolved and do **not** retry. (4) If confirmed not settled, retry once with
+  backoff. (5) If still uncertain, pause the payment service and escalate.
+- **Escalation.** Payment owner; Sev1 if reconciliation cannot reach a
+  definitive outcome.
+- **Validation of recovery.** Every affected trace has a definitive settled or
+  failed status recorded; no duplicate settlement exists for the same trace.
+
+### Failure mode 5: State corruption / state restore
+
+- **Observable symptoms.** Service state inconsistent with on-chain state,
+  failed integrity checks, or a bad deployment manifest.
+- **Severity / decision points.** Sev1. Decision: restore from backup is
+  **irreversible** for state written after the backup — snapshot current state
+  first and get second-operator review.
+- **Owner actions.** (1) Preserve evidence: snapshot the current (corrupt)
+  state and logs. (2) Pause the service. (3) Identify the last verified backup
+  (timestamp + checksum). (4) Restore state from that backup. (5) Reconcile
+  restored state against on-chain state before resuming.
+- **Escalation.** Service owner and data owner; Sev1 incident.
+- **Validation of recovery.** Integrity checks pass, restored state matches
+  on-chain state, and a canary request succeeds after resumption.
+
+### Failure mode 6: Service resumption after an incident
+
+- **Observable symptoms.** Service is paused or degraded following containment.
+- **Severity / decision points.** Decision: only resume once the root cause is
+  fixed and recovery validation for the triggering failure mode has passed.
+- **Owner actions.** (1) Confirm all containment actions are complete and
+  evidence is preserved. (2) Confirm the triggering failure mode's validation
+  passed. (3) Resume the service (reversible). (4) Run a canary request and
+  monitor error rate and settlement throughput. (5) If regressions appear,
+  re-pause and return to the relevant failure mode.
+- **Escalation.** Service owner; reopen the incident if regressions appear.
+- **Validation of recovery.** Canary succeeds, metrics return to baseline, and
+  the incident ticket records the decision and evidence.
+
+### Evidence preservation
+
+Before any destructive or irreversible action, preserve: service logs, the
+current config, the deployment manifest, pending admin transfers, and the trace
+ids of any uncertain payments. Store them in the incident ticket and log
+archive so post-incident review can reconstruct the timeline.
+
+### Validation of this runbook
+
+Validate the runbook against deterministic failure scenarios or localnet
+exercises before relying on it in production:
 
 ```sh
-cargo test --workspace && cargo test -p integration-tests --test auth_matrix
+cd oracledesk-stellar && go test ./agents/core/... ./deploy/...
 ```
 
-The `auth_matrix` test exercises proposer/acceptor and role boundaries,
-delay/quorum edges, cancellation, expiry, replay, and unauthorized execution,
-and includes a deterministic proposal-to-execution and recovery scenario.
+On localnet, exercise at least: pausing and resuming a service, an uncertain
+payment reconciled to a definitive outcome, a key rotation with read-back
+verification, and a state restore from a verified backup. Record the results in
+the operations ticket. The focused package test/build is run in CI; for
+deployment-specific behavior, verify on localnet or with deterministic fixtures
+before testnet use.
