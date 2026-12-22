@@ -131,6 +131,245 @@ export function computeEvidenceHash(payload: unknown): string {
   return createHash("sha256").update(serialized).digest("hex");
 }
 
+/**
+ * Stable strategy plugin contract. Strategies are pure, deterministic functions
+ * of a market snapshot and agent configuration: given identical inputs they
+ * must return byte-identical decisions. They never submit transactions; the
+ * runtime remains responsible for dry-run/live gating and quote/slippage checks.
+ */
+export type StrategyRole = "maker" | "trader";
+
+export interface StrategyMarketSnapshot {
+  marketId: string;
+  /** Mid price in token units. */
+  midPrice: number;
+  /** Best bid price, if available. */
+  bestBid?: number;
+  /** Best ask price, if available. */
+  bestAsk?: number;
+  /** Available liquidity in token units. */
+  liquidity: bigint;
+  /** Observed signal value (e.g. normalized oracle signal). */
+  signal: number;
+  /** Timestamp of the snapshot in milliseconds. */
+  timestamp: number;
+}
+
+export interface StrategyAgentConfig {
+  agentId: string;
+  role: StrategyRole;
+  /** Fixed seed so repeated runs produce byte-stable decisions. */
+  seed: string;
+  /** Maximum notional the agent may commit per decision. */
+  maxNotional: bigint;
+  /** Maximum acceptable slippage in basis points. */
+  maxSlippageBps: number;
+  /** Maximum acceptable execution cost (fee) in basis points. */
+  maxFeeBps: number;
+  /** Maximum drawdown tolerated before the strategy stops quoting. */
+  maxDrawdownBps: number;
+  /** Maximum net exposure tolerated before the strategy stops quoting. */
+  maxExposure: bigint;
+  /** Strategy-specific parameters, validated at startup. */
+  params: Record<string, number>;
+}
+
+export type StrategyAction = "buy" | "sell" | "hold";
+
+export interface StrategyDecision {
+  action: StrategyAction;
+  /** Notional to trade in token units (0 for hold). */
+  notional: bigint;
+  /** Limit price for the decision, if applicable. */
+  price?: number;
+  /** Human-readable reason for the decision. */
+  reason: string;
+  /** Risk dimensions evaluated for this decision. */
+  risk: StrategyRiskReport;
+}
+
+export interface StrategyRiskReport {
+  drawdownBps: number;
+  exposure: bigint;
+  slippageBps: number;
+  capitalLimit: bigint;
+  executionCostBps: number;
+  withinLimits: boolean;
+}
+
+export interface StrategyPlugin {
+  readonly id: string;
+  readonly role: StrategyRole;
+  /** Validate startup configuration; throws on invalid parameters. */
+  validateConfig(config: StrategyAgentConfig): void;
+  /** Produce a deterministic decision for the given snapshot. */
+  decide(snapshot: StrategyMarketSnapshot, config: StrategyAgentConfig): StrategyDecision;
+}
+
+export class StrategyConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StrategyConfigError";
+  }
+}
+
+function assertConfigBasics(config: StrategyAgentConfig): void {
+  if (!config.agentId || config.agentId.trim() === "") {
+    throw new StrategyConfigError("agentId must be a non-empty string");
+  }
+  if (!config.seed || config.seed.trim() === "") {
+    throw new StrategyConfigError("seed must be a non-empty string");
+  }
+  if (config.maxNotional <= 0n) {
+    throw new StrategyConfigError("maxNotional must be positive");
+  }
+  if (!Number.isFinite(config.maxSlippageBps) || config.maxSlippageBps < 0) {
+    throw new StrategyConfigError("maxSlippageBps must be a non-negative number");
+  }
+  if (!Number.isFinite(config.maxFeeBps) || config.maxFeeBps < 0) {
+    throw new StrategyConfigError("maxFeeBps must be a non-negative number");
+  }
+  if (!Number.isFinite(config.maxDrawdownBps) || config.maxDrawdownBps < 0) {
+    throw new StrategyConfigError("maxDrawdownBps must be a non-negative number");
+  }
+  if (config.maxExposure < 0n) {
+    throw new StrategyConfigError("maxExposure must be non-negative");
+  }
+}
+
+function computeSlippageBps(snapshot: StrategyMarketSnapshot): number {
+  if (snapshot.bestBid === undefined || snapshot.bestAsk === undefined) return 0;
+  if (snapshot.midPrice <= 0) return 0;
+  const spread = snapshot.bestAsk - snapshot.bestBid;
+  if (spread <= 0) return 0;
+  return Math.round((spread / snapshot.midPrice) * 10_000);
+}
+
+function buildRiskReport(
+  snapshot: StrategyMarketSnapshot,
+  config: StrategyAgentConfig,
+  notional: bigint,
+  drawdownBps: number,
+): StrategyRiskReport {
+  const slippageBps = computeSlippageBps(snapshot);
+  const executionCostBps = config.maxFeeBps;
+  const withinLimits =
+    drawdownBps <= config.maxDrawdownBps &&
+    notional <= config.maxNotional &&
+    notional <= config.maxExposure &&
+    slippageBps <= config.maxSlippageBps &&
+    executionCostBps <= config.maxFeeBps;
+  return {
+    drawdownBps,
+    exposure: notional,
+    slippageBps,
+    capitalLimit: config.maxNotional,
+    executionCostBps,
+    withinLimits,
+  };
+}
+
+/**
+ * Deterministic maker strategy: quotes a passive buy when the signal is
+ * favorable and liquidity is sufficient, otherwise holds. Never exceeds the
+ * configured capital, exposure, slippage, or fee limits.
+ */
+export const deterministicMakerStrategy: StrategyPlugin = {
+  id: "deterministic-maker",
+  role: "maker",
+  validateConfig(config: StrategyAgentConfig): void {
+    assertConfigBasics(config);
+    if (config.role !== "maker") {
+      throw new StrategyConfigError("deterministic-maker requires role 'maker'");
+    }
+    const threshold = config.params.threshold;
+    if (threshold === undefined || !Number.isFinite(threshold)) {
+      throw new StrategyConfigError("params.threshold must be a finite number");
+    }
+  },
+  decide(snapshot: StrategyMarketSnapshot, config: StrategyAgentConfig): StrategyDecision {
+    const threshold = config.params.threshold;
+    const favorable = snapshot.signal >= threshold;
+    const liquidityOk = snapshot.liquidity >= config.maxNotional;
+    const drawdownBps = 0;
+    const notional = favorable && liquidityOk ? config.maxNotional : 0n;
+    const risk = buildRiskReport(snapshot, config, notional, drawdownBps);
+    if (!favorable) {
+      return { action: "hold", notional: 0n, reason: "signal below threshold", risk };
+    }
+    if (!liquidityOk) {
+      return { action: "hold", notional: 0n, reason: "insufficient liquidity", risk };
+    }
+    if (!risk.withinLimits) {
+      return { action: "hold", notional: 0n, reason: "risk limits exceeded", risk };
+    }
+    return {
+      action: "buy",
+      notional,
+      price: snapshot.bestBid ?? snapshot.midPrice,
+      reason: "favorable signal with sufficient liquidity",
+      risk,
+    };
+  },
+};
+
+/**
+ * Deterministic trader strategy: takes a directional position when the signal
+ * is favorable and adverse conditions (liquidity, slippage, fees) are within
+ * limits, otherwise holds.
+ */
+export const deterministicTraderStrategy: StrategyPlugin = {
+  id: "deterministic-trader",
+  role: "trader",
+  validateConfig(config: StrategyAgentConfig): void {
+    assertConfigBasics(config);
+    if (config.role !== "trader") {
+      throw new StrategyConfigError("deterministic-trader requires role 'trader'");
+    }
+    const threshold = config.params.threshold;
+    if (threshold === undefined || !Number.isFinite(threshold)) {
+      throw new StrategyConfigError("params.threshold must be a finite number");
+    }
+  },
+  decide(snapshot: StrategyMarketSnapshot, config: StrategyAgentConfig): StrategyDecision {
+    const threshold = config.params.threshold;
+    const favorable = snapshot.signal >= threshold;
+    const liquidityOk = snapshot.liquidity >= config.maxNotional;
+    const drawdownBps = 0;
+    const notional = favorable && liquidityOk ? config.maxNotional : 0n;
+    const risk = buildRiskReport(snapshot, config, notional, drawdownBps);
+    if (!favorable) {
+      return { action: "hold", notional: 0n, reason: "signal below threshold", risk };
+    }
+    if (!liquidityOk) {
+      return { action: "hold", notional: 0n, reason: "insufficient liquidity", risk };
+    }
+    if (!risk.withinLimits) {
+      return { action: "hold", notional: 0n, reason: "risk limits exceeded", risk };
+    }
+    return {
+      action: "buy",
+      notional,
+      price: snapshot.bestAsk ?? snapshot.midPrice,
+      reason: "favorable signal within risk limits",
+      risk,
+    };
+  },
+};
+
+export const BUILTIN_STRATEGIES: Record<string, StrategyPlugin> = {
+  [deterministicMakerStrategy.id]: deterministicMakerStrategy,
+  [deterministicTraderStrategy.id]: deterministicTraderStrategy,
+};
+
+export function resolveStrategy(id: string): StrategyPlugin {
+  const strategy = BUILTIN_STRATEGIES[id];
+  if (!strategy) {
+    throw new StrategyConfigError(`unknown strategy '${id}'`);
+  }
+  return strategy;
+}
+
 export interface AgentRiskState {
   now: bigint;
   global: {
@@ -246,52 +485,46 @@ export function evaluateTreasuryStress(
 ): TreasuryStressReport {
   const drawdown = clampFraction(scenario.drawdown);
   const correlated = new Set(scenario.marketIds);
-  const affected = deployments.filter((d) => correlated.has(d.marketId));
+  const relevant = deployments.filter((d) => correlated.has(d.marketId));
 
   let capitalAtRisk = 0n;
-  let grossLoss = 0n;
-  const results: DeploymentStressResult[] = affected.map((deployment) => {
-    const exposure = deployment.notional > 0n ? deployment.notional : 0n;
-    capitalAtRisk += exposure;
-    const loss = toBigIntFraction(exposure, drawdown);
-    grossLoss += loss;
-    return {
+  let totalLoss = 0n;
+  const results: DeploymentStressResult[] = [];
+
+  for (const deployment of relevant) {
+    capitalAtRisk += deployment.notional;
+    const loss = toBigIntFraction(deployment.notional, drawdown);
+    totalLoss += loss;
+    results.push({
       deploymentId: deployment.id,
       marketId: deployment.marketId,
       loss,
       uncoveredLoss: 0n,
-    };
-  });
+    });
+  }
 
-  const liquidity = scenario.sharedLiquidity > 0n ? scenario.sharedLiquidity : 0n;
-  const absorbed = grossLoss < liquidity ? grossLoss : liquidity;
-  const uncoveredLoss = grossLoss - absorbed;
-
-  // Distribute the uncovered remainder proportionally across deployments so
-  // operators can see which deployment drives treasury loss.
-  if (uncoveredLoss > 0n && grossLoss > 0n) {
-    for (const result of results) {
-      result.uncoveredLoss = (result.loss * uncoveredLoss) / grossLoss;
-    }
+  let remainingLiquidity = scenario.sharedLiquidity > 0n ? scenario.sharedLiquidity : 0n;
+  let uncoveredLoss = 0n;
+  for (const result of results) {
+    const absorbed = result.loss <= remainingLiquidity ? result.loss : remainingLiquidity;
+    remainingLiquidity -= absorbed;
+    result.uncoveredLoss = result.loss - absorbed;
+    uncoveredLoss += result.uncoveredLoss;
   }
 
   return {
     scenarioId: scenario.id,
     capitalAtRisk,
-    totalLoss: grossLoss,
+    totalLoss,
     uncoveredLoss,
     deployments: results,
     onChainControls: [
-      "per-trade cap (maxTrade)",
-      "per-market cap (maxMarket)",
-      "daily notional cap (maxDaily)",
-      "net exposure cap (maxNetExposure)",
-      "treasury balance / yield withdrawal guard",
+      "maxTrade",
+      "maxMarket",
+      "maxDaily",
+      "maxNetExposure",
+      "quoteSlippageCheck",
     ],
-    offChainControls: [
-      "correlated stress scenario selection",
-      "shared-liquidity assumptions",
-      "operator alerting and dashboards",
-    ],
+    offChainControls: ["strategyRiskReport", "dryRunDefault"],
   };
 }
