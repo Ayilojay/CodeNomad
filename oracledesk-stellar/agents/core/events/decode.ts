@@ -317,6 +317,36 @@ export class EventDecoder {
       case "market_core.MarketResolved":
         return { ...meta, kind: "MarketResolved", marketId: d.market_id as bigint, outcome: d.outcome == null ? null : side(d.outcome) };
       case "resolver.ResolutionProposedV2":
+        return { ...meta, kind: "ResolutionProposed", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, proposedAt: d.proposed_at as bigint };
+      case "resolver.ResolutionFinalizedV2":
+        return { ...meta, kind: "ResolutionFinalized", marketId: d.market_id as bigint, outcome: tag(d.outcome) as AttestedOutcome, finalizedAt: d.finalized_at as bigint };
+      case "resolver.PriceResolution":
+        return {
+          ...meta,
+          kind: "PriceResolution",
+          marketId: d.market_id as bigint,
+          price: d.price as bigint,
+          priceTimestamp: d.price_timestamp as bigint,
+          outcome: side(d.outcome),
+          fromSnapshot: d.from_snapshot as boolean,
+        };
+      case "reasoning_registry.TracePublished":
+        return {
+          ...meta,
+          kind: "TracePublished",
+          traceId: d.trace_id as bigint,
+          marketId: d.market_id as bigint,
+          agent: d.agent as string,
+          action: d.action as string,
+          traceHash: d.trace_hash as string,
+          ipfsCid: d.ipfs_cid as string,
+        };
+      default:
+        // Unknown event variant: retain the decoded name/data plus raw XDR.
+        return { ...meta, kind: "Unknown", name: parsed.name, data: d, raw: rawXdr };
+    }
+  }
+}
         return { ...meta, kind: "ResolutionProposed", marketId: d.market_id as bigint, outcome: tag(d.outcome) as At
 
 /* … truncated 2022 chars — edit only what you need near the top … */

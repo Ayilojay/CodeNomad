@@ -50,12 +50,23 @@ export const RPC_LIMITS = { filters: 5, contractIds: 5, topicFilters: 5, topicSe
 /** Maximum number of recently processed event ids retained for dedup. */
 export const PROCESSED_LRU_SIZE = 1_000;
 
+/** Event schema versions this subscriber understands. */
+export const SUPPORTED_EVENT_VERSIONS = [1] as const;
+
+/** Identity of the network + contract deployment a checkpoint belongs to. */
+export interface CheckpointIdentity {
+  network: string;
+  contractIds: string[];
+}
+
 export interface Checkpoint {
   cursor?: string;
   /** Highest ledger whose events have all been acknowledged. */
   lastLedger?: number;
   /** Recently processed event ids (the dispatcher's LRU), oldest first. */
   processed: string[];
+  /** Network/deployment identity this checkpoint was written for. */
+  identity?: CheckpointIdentity;
 }
 
 export interface CheckpointStore {
@@ -69,15 +80,56 @@ export interface EventsRpc {
   getLatestLedger(): Promise<{ sequence: number }>;
 }
 
+/** Stable, order-independent identity for a network + contract deployment. */
+export function checkpointIdentityKey(identity: CheckpointIdentity): string {
+  const contracts = [...identity.contractIds].sort().join(",");
+  return `${identity.network}:${contracts}`;
+}
+
+/** Throws when a loaded checkpoint belongs to a different network/deployment. */
+export function assertCheckpointIdentity(cp: Checkpoint, expected: CheckpointIdentity): void {
+  if (!cp.identity) return;
+  if (checkpointIdentityKey(cp.identity) !== checkpointIdentityKey(expected)) {
+    throw new Error(
+      `checkpoint identity mismatch: expected ${checkpointIdentityKey(expected)}, found ${checkpointIdentityKey(cp.identity)}`,
+    );
+  }
+}
+
+/**
+ * Stable, network-scoped identity for a single Soroban event. Two deliveries
+ * of the same event (duplicate delivery, ordered replay, bounded backfill or
+ * a process restart) produce the same key, so ingestion is idempotent.
+ */
+export function eventKey(identity: CheckpointIdentity, event: rpc.Api.EventResponse): string {
+  const parts = [
+    identity.network,
+    String(event.ledger),
+    event.txHash ?? "",
+    event.opIndex !== undefined ? String(event.opIndex) : "",
+    event.id ?? "",
+  ];
+  return createHash("sha256").update(parts.join("|")).digest("hex");
+}
+
+/** Integrity problems surfaced without silently advancing the cursor. */
+export type IntegrityIssue =
+  | { kind: "ledger_gap"; fromLedger: number; toLedger: number }
+  | { kind: "unknown_event_version"; version: unknown; eventId?: string }
+  | { kind: "malformed_event"; eventId?: string; reason: string }
+  | { kind: "checkpoint_inconsistency"; reason: string };
+
 /**
  * One JSON file per (network, contract set) under `dir`, written atomically
  * (temp file + rename) so a crash never leaves a torn checkpoint.
  */
 export class FileCheckpointStore implements CheckpointStore {
   readonly path: string;
+  readonly identity: CheckpointIdentity;
 
-  constructor(dir: string, key: { network: string; contractIds: string[] }) {
+  constructor(dir: string, key: CheckpointIdentity) {
     mkdirSync(dir, { recursive: true });
+    this.identity = { network: key.network, contractIds: [...key.contractIds].sort() };
     const identity = createHash("sha256").update([...key.contractIds].sort().join(",")).digest("hex").slice(0, 16);
     this.path = join(dir, `${key.network}-${identity}.json`);
   }
@@ -85,16 +137,18 @@ export class FileCheckpointStore implements CheckpointStore {
   async load(): Promise<Checkpoint> {
     try {
       const raw = JSON.parse(readFileSync(this.path, "utf8")) as Partial<Checkpoint>;
-      return { cursor: raw.cursor, lastLedger: raw.lastLedger, processed: raw.processed ?? [] };
+      const cp: Checkpoint = { cursor: raw.cursor, lastLedger: raw.lastLedger, processed: raw.processed ?? [], identity: raw.identity };
+      assertCheckpointIdentity(cp, this.identity);
+      return cp;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { processed: [] };
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { processed: [], identity: this.identity };
       throw err;
     }
   }
 
   async save(cp: Checkpoint): Promise<void> {
     const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(cp, null, 2));
+    writeFileSync(tmp, JSON.stringify({ ...cp, identity: this.identity }, null, 2));
     renameSync(tmp, this.path);
   }
 }
@@ -102,11 +156,19 @@ export class FileCheckpointStore implements CheckpointStore {
 export class MemoryCheckpointStore implements CheckpointStore {
   saved: Checkpoint = { processed: [] };
   saves = 0;
+  readonly identity?: CheckpointIdentity;
+
+  constructor(identity?: CheckpointIdentity) {
+    this.identity = identity;
+  }
+
   async load(): Promise<Checkpoint> {
-    return structuredClone(this.saved);
+    const cp = structuredClone(this.saved);
+    if (this.identity) assertCheckpointIdentity(cp, this.identity);
+    return cp;
   }
   async save(cp: Checkpoint): Promise<void> {
-    this.saved = structuredClone(cp);
+    this.saved = structuredClone(this.identity ? { ...cp, identity: this.identity } : cp);
     this.saves++;
   }
 }
@@ -194,6 +256,8 @@ export interface SubscriberOptions {
   rpc: EventsRpc;
   decoder: EventDecoder;
   checkpoints: CheckpointStore;
+  /** Network + contract deployment this subscriber is scoped to. */
+  identity: CheckpointIdentity;
   /** Defaults to one contract filter over every contract the decoder knows. */
   filters?: rpc.Api.EventFilter[];
   pageLimit?: number;
