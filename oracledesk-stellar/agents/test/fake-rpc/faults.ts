@@ -41,7 +41,14 @@ export type Fault =
   /** sendTransaction: simulation succeeded, but application fails with this `Error` variant (fee charged). */
   | { kind: "apply-failure"; error: string }
   /** sendTransaction: accepted and applied, then the connection is reset before the response. */
-  | { kind: "reset-after-accept" };
+  | { kind: "reset-after-accept" }
+  /** getLedgerEntries: the feed entry is present but its last-updated ledger is older than the caller's freshness bound. */
+  | { kind: "stale-feed"; lastUpdatedLedger: number }
+  /** getLedgerEntries: the feed entry is absent (expired or never committed). */
+  | { kind: "missing-feed" }
+  /** sendTransaction: the connection is interrupted mid-submission; the envelope may or may not have been applied. */
+  | { kind: "interrupt-during-submit"; applied: boolean };
+=======
 
 export interface FaultRule {
   method: RpcMethod;
@@ -84,6 +91,20 @@ export class FaultPlan {
   readonly history: FiredFault[] = [];
   private readonly seen = new Map<FaultRule, number>();
   private seq = 0;
+
+  /**
+   * Deterministic rules for snapshot automation tests: a stale feed on the
+   * first read, a missing feed on the second, and an interrupted submission
+   * that was applied on the node so the retry must be idempotent.
+   */
+  static snapshot(): FaultPlan {
+    return FaultPlan.script([
+      { method: "getLedgerEntries", nth: 1, fault: { kind: "stale-feed", lastUpdatedLedger: 1 } },
+      { method: "getLedgerEntries", nth: 2, fault: { kind: "missing-feed" } },
+      { method: "sendTransaction", nth: 1, fault: { kind: "interrupt-during-submit", applied: true } },
+      { method: "sendTransaction", nth: 2, fault: { kind: "duplicate" } },
+    ]);
+  }
 
   private constructor(
     private readonly rules: FaultRule[],

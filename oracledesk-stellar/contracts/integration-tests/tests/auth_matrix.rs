@@ -791,6 +791,124 @@ fn auth_resolver_snapshot_price_signs_as_caller() {
 }
 
 #[test]
+fn auth_resolver_snapshot_price_duplicate_submission_is_rejected_without_state_change() {
+    let w = World::new();
+    w.set_oracle_price(MARKET_CLOSE, 2_100);
+    w.set_time(MARKET_CLOSE + 1);
+    w.env.set_auths(&[]);
+    let args: Vec<Val> = (w.price_market, w.random.clone()).into_val(&w.env);
+    w.resolver
+        .mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &w.random,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &w.resolver_id,
+                fn_name: "snapshot_price",
+                args: args.clone(),
+                sub_invokes: &[],
+            },
+        }])
+        .snapshot_price(&w.price_market, &w.random);
+    let committed = w.resolver.snapshot(&w.price_market);
+    assert!(committed.is_some(), "first snapshot must be stored");
+
+    // A second submission, even from a different plausible caller, must be
+    // rejected and leave the committed snapshot untouched.
+    w.env.set_auths(&[]);
+    let result = w
+        .resolver
+        .mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &w.admin,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &w.resolver_id,
+                fn_name: "snapshot_price",
+                args: (w.price_market, w.admin.clone()).into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_snapshot_price(&w.price_market, &w.admin);
+    assert!(result.is_err(), "duplicate snapshot must be rejected");
+    assert_eq!(
+        w.resolver.snapshot(&w.price_market),
+        committed,
+        "rejected duplicate must not overwrite the committed snapshot"
+    );
+}
+
+#[test]
+fn auth_resolver_snapshot_price_competing_transition_after_resolution_is_rejected() {
+    let w = World::new();
+    w.set_oracle_price(MARKET_CLOSE, 2_100);
+    w.set_time(MARKET_CLOSE + 1);
+    w.env.set_auths(&[]);
+    // The market resolves first; a late snapshot must not be accepted.
+    let outcome = w.resolver.resolve_price(&w.price_market);
+    assert_eq!(outcome, resolver::Outcome::Yes);
+    let before = w.resolver.snapshot(&w.price_market);
+
+    w.env.set_auths(&[]);
+    let result = w
+        .resolver
+        .mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &w.random,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &w.resolver_id,
+                fn_name: "snapshot_price",
+                args: (w.price_market, w.random.clone()).into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_snapshot_price(&w.price_market, &w.random);
+    assert!(
+        result.is_err(),
+        "snapshot after the competing resolution transition must fail"
+    );
+    assert_eq!(
+        w.resolver.snapshot(&w.price_market),
+        before,
+        "rejected snapshot must not mutate resolver state"
+    );
+    assert_eq!(
+        w.core.get_market(&w.price_market).status,
+        market_core::MarketStatus::Resolved(market_core::Outcome::Yes),
+        "rejected snapshot must not disturb the resolved market"
+    );
+}
+
+#[test]
+fn auth_resolver_snapshot_price_rejects_wrong_roles_without_state_change() {
+    let w = World::new();
+    w.set_oracle_price(MARKET_CLOSE, 2_100);
+    w.set_time(MARKET_CLOSE + 1);
+    let before = w.resolver.snapshot(&w.price_market);
+
+    // Plausible wrong roles: the admin, a registered signer, and the trader.
+    for wrong in [&w.admin, &w.signer_a, &w.trader] {
+        w.env.set_auths(&[]);
+        let result = w
+            .resolver
+            .mock_auths(&[soroban_sdk::testutils::MockAuth {
+                address: wrong,
+                invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                    contract: &w.resolver_id,
+                    fn_name: "snapshot_price",
+                    args: (w.price_market, wrong.clone()).into_val(&w.env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_snapshot_price(&w.price_market, wrong);
+        assert!(
+            result.is_err(),
+            "snapshot_price must sign for the caller argument, not a privileged role"
+        );
+        assert_eq!(
+            w.resolver.snapshot(&w.price_market),
+            before,
+            "rejected snapshot must not partially change state"
+        );
+    }
+}
+
+#[test]
 fn resolver_contract_is_only_address_that_can_resolve() {
     let w = World::new();
     w.set_time(MARKET_CLOSE + 1);

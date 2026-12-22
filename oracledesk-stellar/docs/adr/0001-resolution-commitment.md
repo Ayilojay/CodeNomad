@@ -372,3 +372,59 @@ leaves entries behind for a live run. Creating and revealing atomically in
 one transaction (`agent_create_market_and_reveal`, used by
 `scripts/seed-market.sh`) removes this window entirely; this flow and its
 recovery loop cover agents that still use the two-step path.
+
+## Historical oracle snapshots
+
+A price market can close after the committed feed's bounded history has
+already rolled past `close_time` (Reflector keeps a fixed retention window
+of records). Resolution then fails `StalePrice` even though a valid print
+existed at close. Issue #309 adds a restartable snapshot service
+(`agents/bin/oracle-snapshot.ts`, `agents/core/oracle-snapshot.ts`) that
+samples the committed feed *before* retention expires and stores the
+contract snapshot, so the market stays resolvable.
+
+* **Deadline from retention.** The snapshot deadline for a market is
+  `min(close_time, feed_latest_ts - retention_secs)` — the earlier of the
+  market's close and the last moment the feed still holds the record the
+  resolver will read. `retention_secs` comes from the feed's own
+  configuration (`SNAPSHOT_RETENTION_SECS` override for feeds that do not
+  publish it); a market whose deadline has already passed is reported as
+  missed rather than retried forever.
+* **Committed evidence.** The snapshot is stored under the market's
+  committed `resolution_hash` and the sampled `(asset, timestamp, price,
+  decimals)` tuple is recorded verbatim, so `resolve_price` /
+  `resolve_twap` can replay the exact read the resolver would have made.
+  The stored snapshot is evidence, not a new commitment: it cannot change
+  which outcome the committed spec selects, and a snapshot whose price
+  disagrees with the committed threshold still resolves to the outcome the
+  spec dictates.
+* **Authorization.** Taking a snapshot is permissionless (like revealing a
+  spec): only a party who can produce a record matching the committed feed
+  and timestamp can write one, and the write is keyed by
+  `(market_id, resolution_hash)`. A snapshot for a market whose spec is
+  unrevealed is rejected, and a snapshot for a market already `Finalized`
+  or `Expired` is rejected without touching state.
+* **Duplicates and competing transitions.** A second snapshot for the same
+  `(market_id, resolution_hash, timestamp)` is a no-op that returns the
+  existing record (`SnapshotAlreadyRecorded`), so a retried submission
+  after an RPC interruption is idempotent. If a resolution (`resolve_price`,
+  `finalize_signers`, `expire_market`) lands between the sample and the
+  write, the write is refused and the market's terminal state is left
+  untouched — a rejected transition never partially changes state.
+* **Missed or stale feeds.** A feed that is unavailable, returns a
+  non-positive price, or whose record is already outside retention is
+  recorded as a `SnapshotMissed` event with the reason (`Unavailable`,
+  `Stale`, `NonPositive`) for operator action instead of being silently
+  dropped; the service keeps retrying until the deadline and then stops.
+* **Replayability and event versions.** Every snapshot attempt emits a
+  structured event carrying the market id, `resolution_hash`, sampled
+  timestamp, price, decimals and outcome (`Recorded` / `Missed`), so the
+  committed spec, the evidence and the final outcome can be replayed from
+  emitted events alone. The event is additive: it introduces a new event
+  version and does not change the encoding of any existing resolver event
+  or of `ResolutionSpec`, so previously committed `resolution_hash` values
+  and golden vectors are unaffected.
+* **Restartability.** Progress is persisted per market (deadline, last
+  attempt, last outcome) so a restart resumes where it stopped; a retry
+  after an RPC interruption re-reads the market state first and skips
+  markets that are already terminal or already snapshotted.
