@@ -111,7 +111,7 @@ read the numbers. Node 20.19+ or 22.12+ is required (c8).
 `make formal` model-checks the resolution lifecycle ([docs/formal/](docs/formal/README.md)),
 `python3 model/fpmm_bounds.py --quick` checks the FPMM economics claims
 ([docs/fpmm-economics.md](docs/fpmm-economics.md)), and
-`cargo test -p integration-tests treasury_caps_exhaustive` searches the treasury's
+`cargo test -p integration-tests --features native-treasury treasury_caps_exhaustive` searches the treasury's
 spending caps ([architecture.md](docs/architecture.md#treasury-cap-guarantees);
 about 2 minutes on 8 cores, `TREASURY_SEARCH_DEPTH=5` for a quick run).
 
@@ -210,4 +210,142 @@ timelock. Do them one at a time and confirm each before moving on.
 
 ```bash
 stellar contract invoke --id <CONTRACT_ID> --network testnet \
-  --source <CURRENT_
+  --source <CURRENT_ADMIN> -- propose_admin --new_admin <NEW_ADMIN>
+
+# Confirm the proposal landed and note the expiry.
+stellar contract invoke --id <CONTRACT_ID> --network testnet -- get_pending_admin
+stellar contract invoke --id <CONTRACT_ID> --network testnet -- get_admin_transfer_expiry
+```
+
+### 4. Accept from the new admin
+
+The new admin must accept **before the expiry**. For a multisig, collect the
+required signatures and submit a single transaction; for a smart account, use
+its own auth entry point.
+
+```bash
+stellar contract invoke --id <CONTRACT_ID> --network testnet \
+  --source <NEW_ADMIN> -- accept_admin
+
+# Verify the rotation took effect.
+stellar contract invoke --id <CONTRACT_ID> --network testnet -- get_admin
+stellar contract invoke --id <CONTRACT_ID> --network testnet -- get_pending_admin  # expect None
+```
+
+Repeat steps 3–4 for every contract and the timelock. Do **not** leave a
+contract half-rotated: either all are rotated or none are.
+
+### 5. Expiry and recovery
+
+- If the proposal **expires** before acceptance, the pending admin is cleared
+  and the current admin is unchanged. Re-run step 3 to re-propose.
+- If the new admin **cannot accept** (lost keys, wrong signer set), cancel the
+  pending transfer from the current admin and re-propose to a corrected
+  address:
+
+```bash
+stellar contract invoke --id <CONTRACT_ID> --network testnet \
+  --source <CURRENT_ADMIN> -- cancel_admin_transfer
+stellar contract invoke --id <CONTRACT_ID> --network testnet -- get_pending_admin  # expect None
+```
+
+- If the **current admin is compromised**, do not rely on the two-step flow
+  alone: escalate per the incident process, and use the timelock to stage any
+  emergency change so it is observable before it takes effect.
+
+### 6. Validate against localnet
+
+Smoke-test the full lifecycle locally before touching testnet. This is the
+reproducible verification for this runbook:
+
+```bash
+# Start a local network and deploy the contracts (see Makefile targets).
+make localnet-up
+
+# Propose -> accept -> verify, then propose -> cancel -> verify.
+# Run the same invoke commands from steps 2-5 against the localnet IDs.
+make localnet-smoke   # exercises propose/accept/cancel/expiry paths
+```
+
+A rotation is only considered complete when, for every contract and the
+timelock, `get_admin` returns the new admin and `get_pending_admin` returns
+`None`.
+
+## Release review checklist (independent review gate)
+
+This project is unaudited and a release spans several contracts plus generated
+artifacts. Before tagging a release, an **independent reviewer** (someone other
+than the release author) must complete the checklist below and attach the
+referenced evidence to the release PR. **Any unchecked item blocks tagging** —
+the gate is fail-closed: missing evidence is treated as a failed check, not a
+waiver. Record the outcome in the release PR description using the template at
+the end of this section.
+
+### 1. Auth matrix
+
+- [ ] Every privileged entry point across all contracts is listed with its
+      required caller/role, and each has a passing `wrong_caller_cannot_*`
+      test (non-mocked auth).
+- [ ] Evidence: link to the auth matrix (or the `wrong_caller_cannot_*` test
+      list from `cargo test --workspace -- --list`) in the release PR.
+
+### 2. Budget deltas
+
+- [ ] CPU/memory budget deltas versus the previous release are within the
+      limits enforced by `make test` / CI; any increase is explained.
+- [ ] Evidence: CI artifact or `cargo test` output showing budget assertions
+      passing.
+
+### 3. Interface manifests
+
+- [ ] `make interface-check` passes and every changed `interface.json` has a
+      corresponding semantic version bump and `CHANGELOG.md` entry (see
+      [Changing a contract interface](#changing-a-contract-interface)).
+- [ ] Evidence: `interface-check` output and the `interface.json` diff.
+
+### 4. Vendored WASM
+
+- [ ] `make verify-wasm` passes: vendored copies of `market-core` and
+      `reasoning-registry` match a clean build and their `.sha256` pins are
+      current.
+- [ ] Evidence: `make verify-wasm` output.
+
+### 5. Formal checks
+
+- [ ] `make formal` (TLC model check) and `python3 model/fpmm_bounds.py --quick`
+      pass, plus `cargo test -p integration-tests --features native-treasury treasury_caps_exhaustive`.
+- [ ] Evidence: CI artifact or logs for each of the three checks.
+
+### 6. Migration compatibility
+
+- [ ] Any storage-layout or interface change ships with a migration path, and
+      the migration is reviewed for compatibility with existing deployed
+      instances (including hash-critical `ResolutionSpec`/`ResolutionSpecV2`
+      types — see ADR 0001).
+- [ ] Evidence: migration notes in the release PR, or an explicit "no
+      migration required" statement with justification.
+
+### 7. Testnet verification
+
+- [ ] The release candidate is deployed to testnet and the smoke tests pass
+      against the deployed contracts.
+- [ ] Evidence: testnet contract IDs and smoke-test output in the release PR.
+
+### Release PR template
+
+```markdown
+## Release review — <version>
+Reviewer: <independent reviewer>
+
+| Check | Status | Evidence |
+| --- | --- | --- |
+| Auth matrix | PASS/FAIL | <link> |
+| Budget deltas | PASS/FAIL | <link> |
+| Interface manifests | PASS/FAIL | <link> |
+| Vendored WASM | PASS/FAIL | <link> |
+| Formal checks | PASS/FAIL | <link> |
+| Migration compatibility | PASS/FAIL | <link> |
+| Testnet verification | PASS/FAIL | <link> |
+
+Tagging is blocked unless every row is PASS with evidence attached.
+```

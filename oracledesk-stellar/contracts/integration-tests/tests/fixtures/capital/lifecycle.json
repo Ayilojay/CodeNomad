@@ -1,0 +1,899 @@
+{
+  "description": "Seed, buy, sell, fees, gift, migration, resolution, void and settlement, captured from the compiled contracts.",
+  "opening": {
+    "treasury": "treasury",
+    "active_core": "core",
+    "cores": [
+      "core"
+    ],
+    "cursor": null,
+    "through_ledger": 0,
+    "idle": "0",
+    "markets": {},
+    "resolutions": {},
+    "operations": {},
+    "transactions": {},
+    "drift": {},
+    "findings": []
+  },
+  "journal": {
+    "schema_version": 1,
+    "through_ledger": 27,
+    "transactions": [
+      {
+        "ledger": 1,
+        "tx_index": 0,
+        "tx_hash": "tx0001",
+        "event_count": 1,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "issuer",
+            "to": "admin",
+            "amount": "1000000000000"
+          }
+        ]
+      },
+      {
+        "ledger": 2,
+        "tx_index": 0,
+        "tx_hash": "tx0002",
+        "event_count": 1,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "issuer",
+            "to": "trader",
+            "amount": "1000000000000"
+          }
+        ]
+      },
+      {
+        "ledger": 3,
+        "tx_index": 0,
+        "tx_hash": "tx0003",
+        "event_count": 2,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "admin",
+            "to": "treasury",
+            "amount": "100000000000"
+          },
+          {
+            "index": 1,
+            "event": "other",
+            "contract": "treasury",
+            "name": "deposited"
+          }
+        ]
+      },
+      {
+        "ledger": 4,
+        "tx_index": 0,
+        "tx_hash": "tx0004",
+        "event_count": 4,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "treasury",
+            "to": "core",
+            "amount": "10000000000"
+          },
+          {
+            "index": 1,
+            "event": "market_created",
+            "core": "core",
+            "market": 0,
+            "creator": "treasury",
+            "seed": "10000000000",
+            "yes_bps": 6000
+          },
+          {
+            "index": 2,
+            "event": "trade_authorized",
+            "treasury": "treasury",
+            "market": 0,
+            "amount": "10000000000",
+            "market_total": "10000000000"
+          },
+          {
+            "index": 3,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 0,
+            "net_market": "10000000000",
+            "net_total": "10000000000"
+          }
+        ]
+      },
+      {
+        "ledger": 5,
+        "tx_index": 0,
+        "tx_hash": "tx0005",
+        "event_count": 4,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "treasury",
+            "to": "core",
+            "amount": "10000000000"
+          },
+          {
+            "index": 1,
+            "event": "market_created",
+            "core": "core",
+            "market": 1,
+            "creator": "treasury",
+            "seed": "10000000000",
+            "yes_bps": 5000
+          },
+          {
+            "index": 2,
+            "event": "trade_authorized",
+            "treasury": "treasury",
+            "market": 1,
+            "amount": "10000000000",
+            "market_total": "10000000000"
+          },
+          {
+            "index": 3,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 1,
+            "net_market": "10000000000",
+            "net_total": "20000000000"
+          }
+        ]
+      },
+      {
+        "ledger": 6,
+        "tx_index": 0,
+        "tx_hash": "tx0006",
+        "event_count": 4,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "treasury",
+            "to": "core",
+            "amount": "10000000000"
+          },
+          {
+            "index": 1,
+            "event": "market_created",
+            "core": "core",
+            "market": 2,
+            "creator": "treasury",
+            "seed": "10000000000",
+            "yes_bps": 4000
+          },
+          {
+            "index": 2,
+            "event": "trade_authorized",
+            "treasury": "treasury",
+            "market": 2,
+            "amount": "10000000000",
+            "market_total": "10000000000"
+          },
+          {
+            "index": 3,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 2,
+            "net_market": "10000000000",
+            "net_total": "30000000000"
+          }
+        ]
+      },
+      {
+        "ledger": 7,
+        "tx_index": 0,
+        "tx_hash": "tx0007",
+        "event_count": 4,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "treasury",
+            "to": "core",
+            "amount": "5000000000"
+          },
+          {
+            "index": 1,
+            "event": "market_created",
+            "core": "core",
+            "market": 3,
+            "creator": "treasury",
+            "seed": "5000000000",
+            "yes_bps": 5000
+          },
+          {
+            "index": 2,
+            "event": "trade_authorized",
+            "treasury": "treasury",
+            "market": 3,
+            "amount": "5000000000",
+            "market_total": "5000000000"
+          },
+          {
+            "index": 3,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 3,
+            "net_market": "5000000000",
+            "net_total": "35000000000"
+          }
+        ]
+      },
+      {
+        "ledger": 8,
+        "tx_index": 0,
+        "tx_hash": "tx0008",
+        "event_count": 4,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "treasury",
+            "to": "core",
+            "amount": "400000000"
+          },
+          {
+            "index": 1,
+            "event": "trade",
+            "core": "core",
+            "market": 0,
+            "trader": "treasury",
+            "side": "yes",
+            "is_buy": true,
+            "collateral": "400000000",
+            "shares": "649943824"
+          },
+          {
+            "index": 2,
+            "event": "trade_authorized",
+            "treasury": "treasury",
+            "market": 0,
+            "amount": "400000000",
+            "market_total": "10400000000"
+          },
+          {
+            "index": 3,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 0,
+            "net_market": "10400000000",
+            "net_total": "35400000000"
+          }
+        ]
+      },
+      {
+        "ledger": 9,
+        "tx_index": 0,
+        "tx_hash": "tx0009",
+        "event_count": 3,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "core",
+            "to": "treasury",
+            "amount": "150000000"
+          },
+          {
+            "index": 1,
+            "event": "trade",
+            "core": "core",
+            "market": 0,
+            "trader": "treasury",
+            "side": "yes",
+            "is_buy": false,
+            "collateral": "150000000",
+            "shares": "246358836"
+          },
+          {
+            "index": 2,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 0,
+            "net_market": "10250000000",
+            "net_total": "35250000000"
+          }
+        ]
+      },
+      {
+        "ledger": 10,
+        "tx_index": 0,
+        "tx_hash": "tx0010",
+        "event_count": 2,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "trader",
+            "to": "core",
+            "amount": "200000000"
+          },
+          {
+            "index": 1,
+            "event": "trade",
+            "core": "core",
+            "market": 0,
+            "trader": "trader",
+            "side": "no",
+            "is_buy": true,
+            "collateral": "200000000",
+            "shares": "500496141"
+          }
+        ]
+      },
+      {
+        "ledger": 11,
+        "tx_index": 0,
+        "tx_hash": "tx0011",
+        "event_count": 3,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "core",
+            "to": "treasury",
+            "amount": "3757576"
+          },
+          {
+            "index": 1,
+            "event": "lp_fees_claimed",
+            "core": "core",
+            "market": 0,
+            "creator": "treasury",
+            "amount": "3757576"
+          },
+          {
+            "index": 2,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 0,
+            "net_market": "10246242424",
+            "net_total": "35246242424"
+          }
+        ]
+      },
+      {
+        "ledger": 12,
+        "tx_index": 0,
+        "tx_hash": "tx0012",
+        "event_count": 3,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "core",
+            "to": "treasury",
+            "amount": "3757576"
+          },
+          {
+            "index": 1,
+            "event": "other",
+            "contract": "core",
+            "name": "fees_swept"
+          },
+          {
+            "index": 2,
+            "event": "fees_swept_to",
+            "core": "core",
+            "market": 0,
+            "recipient": "treasury",
+            "amount": "3757576"
+          }
+        ]
+      },
+      {
+        "ledger": 13,
+        "tx_index": 0,
+        "tx_hash": "tx0013",
+        "event_count": 4,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "treasury",
+            "to": "core",
+            "amount": "300000001"
+          },
+          {
+            "index": 1,
+            "event": "trade",
+            "core": "core",
+            "market": 1,
+            "trader": "treasury",
+            "side": "no",
+            "is_buy": true,
+            "collateral": "300000001",
+            "shares": "585433524"
+          },
+          {
+            "index": 2,
+            "event": "trade_authorized",
+            "treasury": "treasury",
+            "market": 1,
+            "amount": "300000001",
+            "market_total": "10300000001"
+          },
+          {
+            "index": 3,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 1,
+            "net_market": "10300000001",
+            "net_total": "35546242425"
+          }
+        ]
+      },
+      {
+        "ledger": 14,
+        "tx_index": 0,
+        "tx_hash": "tx0014",
+        "event_count": 2,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "trader",
+            "to": "core",
+            "amount": "250000000"
+          },
+          {
+            "index": 1,
+            "event": "trade",
+            "core": "core",
+            "market": 1,
+            "trader": "trader",
+            "side": "yes",
+            "is_buy": true,
+            "collateral": "250000000",
+            "shares": "503398231"
+          }
+        ]
+      },
+      {
+        "ledger": 15,
+        "tx_index": 0,
+        "tx_hash": "tx0015",
+        "event_count": 1,
+        "events": [
+          {
+            "index": 0,
+            "event": "position_transferred",
+            "core": "core",
+            "market": 1,
+            "from": "trader",
+            "to": "treasury",
+            "side": "yes",
+            "amount": "70000001"
+          }
+        ]
+      },
+      {
+        "ledger": 16,
+        "tx_index": 0,
+        "tx_hash": "tx0016",
+        "event_count": 4,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "treasury",
+            "to": "core",
+            "amount": "200000000"
+          },
+          {
+            "index": 1,
+            "event": "trade",
+            "core": "core",
+            "market": 2,
+            "trader": "treasury",
+            "side": "yes",
+            "is_buy": true,
+            "collateral": "200000000",
+            "shares": "486433524"
+          },
+          {
+            "index": 2,
+            "event": "trade_authorized",
+            "treasury": "treasury",
+            "market": 2,
+            "amount": "200000000",
+            "market_total": "10200000000"
+          },
+          {
+            "index": 3,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 2,
+            "net_market": "10200000000",
+            "net_total": "35746242425"
+          }
+        ]
+      },
+      {
+        "ledger": 17,
+        "tx_index": 0,
+        "tx_hash": "tx0017",
+        "event_count": 1,
+        "events": [
+          {
+            "index": 0,
+            "event": "other",
+            "contract": "treasury",
+            "name": "successor_set"
+          }
+        ]
+      },
+      {
+        "ledger": 18,
+        "tx_index": 0,
+        "tx_hash": "tx0018",
+        "event_count": 5,
+        "events": [
+          {
+            "index": 0,
+            "event": "position_transferred",
+            "core": "core",
+            "market": 2,
+            "from": "treasury",
+            "to": "successor",
+            "side": "yes",
+            "amount": "486433524"
+          },
+          {
+            "index": 1,
+            "event": "position_transferred",
+            "core": "core",
+            "market": 2,
+            "from": "treasury",
+            "to": "successor",
+            "side": "no",
+            "amount": "3333333334"
+          },
+          {
+            "index": 2,
+            "event": "lp_transferred",
+            "core": "core",
+            "market": 2,
+            "from": "treasury",
+            "to": "successor"
+          },
+          {
+            "index": 3,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 2,
+            "net_market": "0",
+            "net_total": "25546242425"
+          },
+          {
+            "index": 4,
+            "event": "market_migrated",
+            "treasury": "treasury",
+            "market": 2,
+            "successor": "successor"
+          }
+        ]
+      },
+      {
+        "ledger": 19,
+        "tx_index": 0,
+        "tx_hash": "tx0019",
+        "event_count": 4,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "treasury",
+            "to": "core",
+            "amount": "120000000"
+          },
+          {
+            "index": 1,
+            "event": "trade",
+            "core": "core",
+            "market": 3,
+            "trader": "treasury",
+            "side": "yes",
+            "is_buy": true,
+            "collateral": "120000000",
+            "shares": "234842822"
+          },
+          {
+            "index": 2,
+            "event": "trade_authorized",
+            "treasury": "treasury",
+            "market": 3,
+            "amount": "120000000",
+            "market_total": "5120000000"
+          },
+          {
+            "index": 3,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 3,
+            "net_market": "5120000000",
+            "net_total": "25666242425"
+          }
+        ]
+      },
+      {
+        "ledger": 20,
+        "tx_index": 0,
+        "tx_hash": "tx0020",
+        "event_count": 3,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "core",
+            "to": "treasury",
+            "amount": "50000000"
+          },
+          {
+            "index": 1,
+            "event": "trade",
+            "core": "core",
+            "market": 3,
+            "trader": "treasury",
+            "side": "yes",
+            "is_buy": false,
+            "collateral": "50000000",
+            "shares": "99173195"
+          },
+          {
+            "index": 2,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 3,
+            "net_market": "5070000000",
+            "net_total": "25616242425"
+          }
+        ]
+      },
+      {
+        "ledger": 21,
+        "tx_index": 0,
+        "tx_hash": "tx0021",
+        "event_count": 1,
+        "events": [
+          {
+            "index": 0,
+            "event": "other",
+            "contract": "treasury",
+            "name": "position_closed"
+          }
+        ]
+      },
+      {
+        "ledger": 22,
+        "tx_index": 0,
+        "tx_hash": "tx0022",
+        "event_count": 1,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "treasury",
+            "to": "admin",
+            "amount": "1000000000"
+          }
+        ]
+      },
+      {
+        "ledger": 23,
+        "tx_index": 0,
+        "tx_hash": "tx0023",
+        "event_count": 1,
+        "events": [
+          {
+            "index": 0,
+            "event": "market_resolved",
+            "core": "core",
+            "market": 0,
+            "resolution": "yes"
+          }
+        ]
+      },
+      {
+        "ledger": 24,
+        "tx_index": 0,
+        "tx_hash": "tx0024",
+        "event_count": 1,
+        "events": [
+          {
+            "index": 0,
+            "event": "market_resolved",
+            "core": "core",
+            "market": 1,
+            "resolution": "void"
+          }
+        ]
+      },
+      {
+        "ledger": 25,
+        "tx_index": 0,
+        "tx_hash": "tx0025",
+        "event_count": 3,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "core",
+            "to": "treasury",
+            "amount": "3736918322"
+          },
+          {
+            "index": 1,
+            "event": "redeemed",
+            "core": "core",
+            "market": 0,
+            "holder": "treasury",
+            "payout": "3736918322"
+          },
+          {
+            "index": 2,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 0,
+            "net_market": "6509324102",
+            "net_total": "21879324103"
+          }
+        ]
+      },
+      {
+        "ledger": 26,
+        "tx_index": 0,
+        "tx_hash": "tx0026",
+        "event_count": 4,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "core",
+            "to": "treasury",
+            "amount": "6705566526"
+          },
+          {
+            "index": 1,
+            "event": "pool_remainder_claimed",
+            "core": "core",
+            "market": 0,
+            "creator": "treasury",
+            "payout": "6705566526"
+          },
+          {
+            "index": 2,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 0,
+            "net_market": "0",
+            "net_total": "15370000001"
+          },
+          {
+            "index": 3,
+            "event": "other",
+            "contract": "treasury",
+            "name": "pnl_realized"
+          }
+        ]
+      },
+      {
+        "ledger": 27,
+        "tx_index": 0,
+        "tx_hash": "tx0027",
+        "event_count": 8,
+        "events": [
+          {
+            "index": 0,
+            "event": "transfer",
+            "from": "core",
+            "to": "treasury",
+            "amount": "327716762"
+          },
+          {
+            "index": 1,
+            "event": "redeemed",
+            "core": "core",
+            "market": 1,
+            "holder": "treasury",
+            "payout": "327716762"
+          },
+          {
+            "index": 2,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 1,
+            "net_market": "9972283239",
+            "net_total": "15042283239"
+          },
+          {
+            "index": 3,
+            "event": "transfer",
+            "from": "core",
+            "to": "treasury",
+            "amount": "10002834122"
+          },
+          {
+            "index": 4,
+            "event": "pool_remainder_claimed",
+            "core": "core",
+            "market": 1,
+            "creator": "treasury",
+            "payout": "10002834122"
+          },
+          {
+            "index": 5,
+            "event": "net_exposure_updated",
+            "treasury": "treasury",
+            "market": 1,
+            "net_market": "0",
+            "net_total": "5070000000"
+          },
+          {
+            "index": 6,
+            "event": "other",
+            "contract": "treasury",
+            "name": "pnl_realized"
+          },
+          {
+            "index": 7,
+            "event": "other",
+            "contract": "treasury",
+            "name": "market_settled"
+          }
+        ]
+      }
+    ]
+  },
+  "snapshot": {
+    "ledger": 27,
+    "idle": "83960550883",
+    "net_total": "5070000000",
+    "markets": {
+      "core#0": {
+        "lifetime_spend": "10400000000",
+        "collateral_in": "10400000000",
+        "collateral_out": "10596242424",
+        "yes": "0",
+        "no": "0",
+        "lp": false
+      },
+      "core#1": {
+        "lifetime_spend": "10300000001",
+        "collateral_in": "10300000001",
+        "collateral_out": "10330550884",
+        "yes": "0",
+        "no": "0",
+        "lp": false
+      },
+      "core#2": {
+        "lifetime_spend": "10200000000",
+        "collateral_in": "0",
+        "collateral_out": "0",
+        "yes": "0",
+        "no": "0",
+        "lp": false
+      },
+      "core#3": {
+        "lifetime_spend": "5120000000",
+        "collateral_in": "5120000000",
+        "collateral_out": "50000000",
+        "yes": "135669627",
+        "no": "0",
+        "lp": true
+      }
+    }
+  }
+}

@@ -1086,6 +1086,9 @@ name = "integration-tests"
 version = "0.1.0"
 dependencies = [
  "market-core",
+ "proptest",
+ "serde",
+ "serde_json",
  "soroban-sdk",
  "treasury",
 ]
@@ -1230,6 +1233,7 @@ dependencies = [
 name = "market-core"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "oracledesk-types",
  "proptest",
  "soroban-sdk",
@@ -1501,6 +1505,7 @@ name = "reasoning-registry"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "serde_json",
  "soroban-sdk",
 ]
 
@@ -2039,6 +2044,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "storage-compat"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
+]
+
+[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2083,6 +2095,13 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "test-oracle"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
 ]
 
 [[package]]

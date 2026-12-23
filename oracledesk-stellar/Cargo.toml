@@ -1,10 +1,17 @@
 [workspace]
 members = [
-  "contracts/*",
-  "bindings/*",
-  "sdk/*",
-  "api/*",
+    "contracts/oracledesk-types",
+    "contracts/market-core",
+    "contracts/resolver",
+    "contracts/reasoning-registry",
+    "contracts/treasury",
+    "contracts/timelock",
+    "contracts/router",
+    "contracts/integration-tests",
+    "contracts/storage-compat",
+    "contracts/test-oracle",
 ]
+resolver = "2"
 
 # Coordinated release versioning (issue #411).
 #
@@ -40,6 +47,7 @@ license = "Apache-2.0"
 repository = "https://github.com/CodeNomad/oracledesk-stellar"
 
 [workspace.dependencies]
+soroban-sdk = "27.0.6"
 # Shared internal crates inherit the coordinated workspace version.
 oracledesk-contracts = { path = "contracts", version = "0.1.0" }
 oracledesk-bindings = { path = "bindings", version = "0.1.0" }

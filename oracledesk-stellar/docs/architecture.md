@@ -651,8 +651,8 @@ behaviour is covered by each contract's own tests.
 ##### The search
 
 ```bash
-cargo test -p integration-tests treasury_caps_exhaustive -- --nocapture          # depth 6
-TREASURY_SEARCH_DEPTH=8 cargo test -p integration-tests treasury_caps_exhaustive -- --nocapture
+cargo test -p integration-tests --features native-treasury treasury_caps_exhaustive -- --nocapture  # depth 6
+TREASURY_SEARCH_DEPTH=8 cargo test -p integration-tests --features native-treasury treasury_caps_exhaustive -- --nocapture
 TREASURY_SEARCH_ALPHABET=full ...                  # the complete alphabet
 TREASURY_SEARCH_MARKET_CORE=wasm ...               # market-core in the Soroban VM
 ```

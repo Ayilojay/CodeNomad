@@ -1,0 +1,71 @@
+CAPITAL RECONCILIATION: treasury
+Status: NOT RECONCILED (3 to resolve)
+Through ledger 27: 27 transactions, 15 capital operations, 0 quarantined
+
+FINDINGS
+  MISSING  25/tx0025/1
+    core#0: 373.6918322 moved but the treasury emitted no NetExposureUpdated
+  INCONSISTENT  treasury
+    net exposure: replay 507.0000000, chain 861.0675898
+  INCONSISTENT  core#0
+    collateral out: replay 1059.6242424, chain 685.9324102
+
+TOTALS                                  REPLAY               CHAIN
+    idle                          8396.0550883        8396.0550883
+    net exposure                   507.0000000         861.0675898
+
+MARKETS
+  core#0
+    lifetime spend                1040.0000000        1040.0000000
+    in                            1040.0000000        1040.0000000
+    out                           1059.6242424         685.9324102
+    net exposure                     0.0000000         354.0675898
+    YES shares                       0.0000000           0.0000000
+    NO shares                        0.0000000           0.0000000
+    LP role                               none                none
+  core#1
+    lifetime spend                1030.0000001        1030.0000001
+    in                            1030.0000001        1030.0000001
+    out                           1033.0550884        1033.0550884
+    net exposure                     0.0000000           0.0000000
+    YES shares                       0.0000000           0.0000000
+    NO shares                        0.0000000           0.0000000
+    LP role                               none                none
+  core#2
+    lifetime spend                1020.0000000        1020.0000000
+    in                               0.0000000           0.0000000
+    out                              0.0000000           0.0000000
+    net exposure                     0.0000000           0.0000000
+    released by migration         1020.0000000                   -
+    YES shares                       0.0000000           0.0000000
+    NO shares                        0.0000000           0.0000000
+    LP role                               none                none
+  core#3
+    lifetime spend                 512.0000000         512.0000000
+    in                             512.0000000         512.0000000
+    out                              5.0000000           5.0000000
+    net exposure                   507.0000000         507.0000000
+    YES shares                      13.5669627          13.5669627
+    NO shares                        0.0000000           0.0000000
+    LP role                               held                held
+
+RULES
+  Units      Whole collateral units (1 = 0.0000001). Nothing here is rounded;
+             figures show all 7 decimals.
+  Lifetime   Sum of seeds and buys, fees included. Sells, claims, redemptions,
+             transfers and settlement never lower it.
+  Net        max(0, in - out) per market, then summed. Out is the exact
+             collateral received from sells, redemptions, pool remainders and
+             LP fees. Profit in one market never offsets another.
+  Rounding   Only market-core rounds. Void payout: floor((yes + no) / 2), once
+             per holder. Seed: the pool's smaller reserve is floored and the
+             creator keeps the odd unit.
+  Ownership  Capital belongs to the treasury that spent it. Shares received by
+             transfer carry no cost. Migration releases this treasury's net
+             exposure, keeps its lifetime spend, and gives the successor
+             neither.
+  Fees       Swept protocol fees are income: they raise idle, not Out.
+  Markets    Keyed core#id, because ids restart in every market-core.
+  Identity   Operation id = ledger/transaction hash/event index.
+  Conflicts  Totals follow market-core cash records. A record that disagrees is
+             listed below; no total is adjusted to fit.
