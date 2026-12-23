@@ -25,10 +25,4 @@ treasury = { path = "../treasury", optional = true }
 [dev-dependencies]
 soroban-sdk = { version = "27.0.6", features = ["testutils", "experimental_spec_shaking_v2"] }
 market-core = { path = "../market-core" }
-proptest = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-
-[[test]]
-name = "treasury_caps_exhaustive"
-required-features = ["native-treasury"]
+timelock = { path = "../timelock" }
