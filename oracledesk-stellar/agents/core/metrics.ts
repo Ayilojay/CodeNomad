@@ -11,7 +11,7 @@
  *   side-channel and has no control-flow authority.
  */
 
-export type TaskOutcome = "success" | "failure";
+export type TaskOutcome = "success" | "failure" | "timeout" | "skipped";
 
 export type FailureReason =
   | "validation"
@@ -327,4 +327,186 @@ export class AgentMetrics {
 
     return lines.join("\n") + "\n";
   }
+}
+
+// ---------------------------------------------------------------------------
+// MetricsRegistry — the shape consumed by metrics.test.ts
+//
+// Design: dry-run is the unbreakable default. `isDryRun()` always returns
+// true; this module is observational only and has no control-flow authority.
+// ---------------------------------------------------------------------------
+
+type IndexerDecodeReason = "decode" | "schema" | "timeout" | "other";
+type IndexerRetryReason  = "rpc" | "checkpoint" | "other";
+
+interface BucketEntry { le: number; count: number }
+
+interface HistogramSnapshot { count: number; sum: number; buckets: BucketEntry[] }
+
+interface IndexerSnapshot {
+  ledgerLag:              number;
+  pollDuration:           HistogramSnapshot;
+  decodeFailuresTotal:    number;
+  decodeFailuresByReason: Record<IndexerDecodeReason, number>;
+  retriesTotal:           number;
+  retriesByReason:        Record<IndexerRetryReason, number>;
+  checkpointAge:          number;
+}
+
+export interface MetricsSnapshot {
+  taskRunsTotal:       number;
+  taskFailuresTotal:   number;
+  taskOutcomes:        Record<"success" | "failure" | "timeout" | "skipped", number>;
+  submissionsTotal:    number;
+  submissionsByOutcome: Record<"submitted" | "rejected", number>;
+  circuitState:        "open" | "closed" | "half_open";
+  traceBacklog:        number;
+  schedulerDelay:      HistogramSnapshot;
+  indexer:             IndexerSnapshot;
+  dryRun:              true;
+}
+
+const HISTOGRAM_BUCKETS = [1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, Infinity];
+
+function makeHistogram() {
+  const counts = new Array<number>(HISTOGRAM_BUCKETS.length).fill(0);
+  let total = 0;
+  let sum   = 0;
+  return {
+    observe(v: number) {
+      if (!Number.isFinite(v) || v < 0) return;
+      total++;
+      sum += v;
+      for (let i = 0; i < HISTOGRAM_BUCKETS.length; i++) {
+        if (v <= HISTOGRAM_BUCKETS[i]) { counts[i]++; break; }
+      }
+    },
+    snapshot(): HistogramSnapshot {
+      return {
+        count:   total,
+        sum,
+        buckets: HISTOGRAM_BUCKETS.map((le, i) => ({ le, count: counts[i] }))
+          .filter((b) => b.le !== Infinity || b.count > 0)
+          .slice(0, 16),
+      };
+    },
+  };
+}
+
+function clampNonNeg(v: number): number {
+  return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+}
+
+function boundedReason<T extends string>(
+  raw: string,
+  valid: readonly T[],
+): T {
+  return (valid as readonly string[]).includes(raw) ? (raw as T) : (valid[valid.length - 1] as T);
+}
+
+const DECODE_REASONS: readonly IndexerDecodeReason[] = ["decode", "schema", "timeout", "other"];
+const RETRY_REASONS:  readonly IndexerRetryReason[]  = ["rpc", "checkpoint", "other"];
+
+export type { IndexerDecodeReason, IndexerRetryReason };
+
+export class MetricsRegistry {
+  private taskRuns:    Record<string, number> = { success: 0, failure: 0, timeout: 0, skipped: 0 };
+  private taskFails    = 0;
+  private submissions: Record<string, number> = { submitted: 0, rejected: 0 };
+  private circuit:     "open" | "closed" | "half_open" = "closed";
+  private backlog      = 0;
+  private schedHist    = makeHistogram();
+  private pollHist     = makeHistogram();
+  private ledgerLag_   = 0;
+  private checkAge_    = 0;
+  private decodeTotal  = 0;
+  private decodeBy:    Record<IndexerDecodeReason, number> = { decode: 0, schema: 0, timeout: 0, other: 0 };
+  private retryTotal   = 0;
+  private retryBy:     Record<IndexerRetryReason, number> = { rpc: 0, checkpoint: 0, other: 0 };
+  private failedFlag   = false;
+
+  /** Always true — this registry is observational only and has no signing authority. */
+  isDryRun(): true { return true; }
+
+  recordTaskRun(outcome: TaskOutcome): void {
+    if (!(outcome in this.taskRuns)) return;
+    this.taskRuns[outcome] = (this.taskRuns[outcome] ?? 0) + 1;
+    if (outcome === "failure" || outcome === "timeout") this.taskFails++;
+  }
+
+  recordSubmission(outcome: "submitted" | "rejected"): void {
+    if (!(outcome in this.submissions)) return;
+    this.submissions[outcome]++;
+  }
+
+  setCircuitState(state: "open" | "closed" | "half_open"): void {
+    this.circuit = state;
+  }
+
+  setTraceBacklog(n: number): void {
+    this.backlog = clampNonNeg(n);
+  }
+
+  observeSchedulerDelay(ms: number): void {
+    this.schedHist.observe(ms);
+  }
+
+  setIndexerLedgerLag(n: number): void {
+    this.ledgerLag_ = clampNonNeg(n);
+  }
+
+  observeIndexerPollDuration(ms: number): void {
+    this.pollHist.observe(ms);
+  }
+
+  recordIndexerDecodeFailure(reason: IndexerDecodeReason | string): void {
+    const r = boundedReason(reason, DECODE_REASONS);
+    this.decodeTotal++;
+    this.decodeBy[r]++;
+    this.failedFlag = true;
+  }
+
+  recordIndexerRetry(reason: IndexerRetryReason | string): void {
+    const r = boundedReason(reason, RETRY_REASONS);
+    this.retryTotal++;
+    this.retryBy[r]++;
+  }
+
+  setIndexerCheckpointAge(n: number): void {
+    this.checkAge_ = clampNonNeg(n);
+  }
+
+  indexerHealth(): "healthy" | "stale" | "failed" {
+    if (this.failedFlag)       return "failed";
+    if (this.ledgerLag_ >= 100 || this.checkAge_ >= 300) return "stale";
+    return "healthy";
+  }
+
+  snapshot(): MetricsSnapshot {
+    return {
+      taskRunsTotal:        Object.values(this.taskRuns).reduce((a, b) => a + b, 0),
+      taskFailuresTotal:    this.taskFails,
+      taskOutcomes:         { success: 0, failure: 0, timeout: 0, skipped: 0, ...this.taskRuns } as MetricsSnapshot["taskOutcomes"],
+      submissionsTotal:     Object.values(this.submissions).reduce((a, b) => a + b, 0),
+      submissionsByOutcome: { submitted: 0, rejected: 0, ...this.submissions } as MetricsSnapshot["submissionsByOutcome"],
+      circuitState:         this.circuit,
+      traceBacklog:         this.backlog,
+      schedulerDelay:       this.schedHist.snapshot(),
+      indexer: {
+        ledgerLag:              this.ledgerLag_,
+        pollDuration:           this.pollHist.snapshot(),
+        decodeFailuresTotal:    this.decodeTotal,
+        decodeFailuresByReason: { ...this.decodeBy },
+        retriesTotal:           this.retryTotal,
+        retriesByReason:        { ...this.retryBy },
+        checkpointAge:          this.checkAge_,
+      },
+      dryRun: true,
+    };
+  }
+}
+
+/** Create a new MetricsRegistry. Dry-run is always true. */
+export function createMetrics(): MetricsRegistry {
+  return new MetricsRegistry();
 }

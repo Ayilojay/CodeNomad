@@ -353,3 +353,123 @@ export function replayArchive(
  * controls act
 
 /* … truncated 4724 chars — edit only what you need near the top … */
+
+// ---------------------------------------------------------------------------
+// Tournament evaluation — required by metrics.test.ts
+//
+// Variants are compared across a shared set of fixed seeds. Each `SeedRunResult`
+// captures the per-seed metrics produced by a full backtest run. `runTournament`
+// aggregates them into a risk-adjusted score and a bootstrap confidence interval.
+// ---------------------------------------------------------------------------
+
+/** Per-seed metrics for one strategy variant. */
+export interface SeedRunResult {
+  seed:        number;
+  pnl:         number;
+  maxDrawdown: number;
+  tailLoss:    number;
+  turnover:    number;
+  calibration: number;
+  capitalUse:  number;
+}
+
+/** One variant submitted to the tournament. */
+export interface StrategyVariant {
+  id:   string;
+  runs: SeedRunResult[];
+}
+
+export interface TournamentScore {
+  variantId:        string;
+  meanPnl:          number;
+  meanDrawdown:     number;
+  tailLoss:         number;
+  meanCalibration:  number;
+  score:            number;
+  scoreInterval:    [number, number];
+}
+
+export interface TournamentResult {
+  scores:  TournamentScore[];
+  /** Variant id of the highest-scoring variant. */
+  winner?: string;
+}
+
+function mean(xs: number[]): number {
+  return xs.length === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / xs.length;
+}
+
+function tailLoss(pnls: number[], p = 0.05): number {
+  if (pnls.length === 0) return 0;
+  const sorted = [...pnls].sort((a, b) => a - b);
+  const cut = Math.max(1, Math.floor(sorted.length * p));
+  const tail = sorted.slice(0, cut);
+  return -mean(tail);
+}
+
+function bootstrapInterval(scores: number[], iters = 200, seed = 1): [number, number] {
+  if (scores.length === 0) return [0, 0];
+  let state = (seed >>> 0) || 1;
+  const rand = () => { state = (state * 1664525 + 1013904223) >>> 0; return state / 0x100000000; };
+  const bootstrapped: number[] = [];
+  for (let i = 0; i < iters; i++) {
+    let s = 0;
+    for (let j = 0; j < scores.length; j++) s += scores[Math.floor(rand() * scores.length)];
+    bootstrapped.push(s / scores.length);
+  }
+  bootstrapped.sort((a, b) => a - b);
+  return [bootstrapped[Math.floor(iters * 0.025)], bootstrapped[Math.floor(iters * 0.975)]];
+}
+
+/**
+ * Compare strategy variants across shared seeds with risk-adjusted scoring.
+ *
+ * All variants must supply results for the same seed set; mismatched seeds
+ * cause the missing variant to score 0 for that seed. The composite score is:
+ *   score = meanPnl − meanDrawdown × 2 − tailLoss × 1.5
+ * Higher is better.
+ */
+export function runTournament(variants: StrategyVariant[]): TournamentResult {
+  if (variants.length === 0) return { scores: [] };
+
+  // Validate all variants share the same seed set.
+  const seedSets = variants.map((v) => new Set(v.runs.map((r) => r.seed)));
+  const reference = seedSets[0];
+  for (const s of seedSets) {
+    for (const seed of reference) {
+      if (!s.has(seed)) {
+        throw new Error(
+          `Unpaired comparison: variant has missing seed ${seed}. All variants must share the same seed set.`,
+        );
+      }
+    }
+  }
+
+  const scores: TournamentScore[] = variants.map((v) => {
+    const pnls         = v.runs.map((r) => r.pnl);
+    const drawdowns    = v.runs.map((r) => r.maxDrawdown);
+    const calibrations = v.runs.map((r) => r.calibration);
+
+    const meanPnl_        = mean(pnls);
+    const meanDrawdown_   = mean(drawdowns);
+    const tail_           = tailLoss(pnls);
+    const meanCalibration = mean(calibrations);
+
+    const perSeed = v.runs.map((r) => r.pnl - r.maxDrawdown * 2 - r.tailLoss * 1.5);
+    const score   = mean(perSeed);
+    const interval = bootstrapInterval(perSeed);
+
+    return {
+      variantId:       v.id,
+      meanPnl:         meanPnl_,
+      meanDrawdown:    meanDrawdown_,
+      tailLoss:        tail_,
+      meanCalibration,
+      score,
+      scoreInterval:   interval,
+    };
+  });
+
+  scores.sort((a, b) => b.score - a.score);
+  return { scores, winner: scores[0]?.variantId };
+}
