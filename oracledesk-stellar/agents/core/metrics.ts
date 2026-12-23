@@ -423,7 +423,15 @@ export class MetricsRegistry {
   private decodeBy:    Record<IndexerDecodeReason, number> = { decode: 0, schema: 0, timeout: 0, other: 0 };
   private retryTotal   = 0;
   private retryBy:     Record<IndexerRetryReason, number> = { rpc: 0, checkpoint: 0, other: 0 };
-  private failedFlag   = false;
+  /**
+   * Latches to true the first time the indexer is observed in a stale state.
+   * Once latched, any subsequent decode failure promotes health to "failed".
+   * A decode failure while the indexer is currently healthy (never-stale) does
+   * NOT trigger "failed" — the failure may be transient and the indexer is
+   * still making progress within acceptable bounds.
+   */
+  private hasBeenStale = false;
+  private decodeEverRecorded = false;
 
   /** Always true — this registry is observational only and has no signing authority. */
   isDryRun(): true { return true; }
@@ -431,7 +439,7 @@ export class MetricsRegistry {
   recordTaskRun(outcome: TaskOutcome): void {
     if (!(outcome in this.taskRuns)) return;
     this.taskRuns[outcome] = (this.taskRuns[outcome] ?? 0) + 1;
-    if (outcome === "failure" || outcome === "timeout") this.taskFails++;
+    if (outcome === "failure") this.taskFails++;
   }
 
   recordSubmission(outcome: "submitted" | "rejected"): void {
@@ -453,6 +461,10 @@ export class MetricsRegistry {
 
   setIndexerLedgerLag(n: number): void {
     this.ledgerLag_ = clampNonNeg(n);
+    // Update the stale latch when lag goes into or out of stale range.
+    if (this.ledgerLag_ >= 100 || this.checkAge_ >= 300) {
+      this.hasBeenStale = true;
+    }
   }
 
   observeIndexerPollDuration(ms: number): void {
@@ -463,7 +475,7 @@ export class MetricsRegistry {
     const r = boundedReason(reason, DECODE_REASONS);
     this.decodeTotal++;
     this.decodeBy[r]++;
-    this.failedFlag = true;
+    this.decodeEverRecorded = true;
   }
 
   recordIndexerRetry(reason: IndexerRetryReason | string): void {
@@ -474,16 +486,43 @@ export class MetricsRegistry {
 
   setIndexerCheckpointAge(n: number): void {
     this.checkAge_ = clampNonNeg(n);
+    // Update the stale latch when age goes into the stale range.
+    if (this.ledgerLag_ >= 100 || this.checkAge_ >= 300) {
+      this.hasBeenStale = true;
+    }
   }
 
+  /**
+   * Derive the current indexer health state.
+   *
+   * Precedence:
+   * 1. "failed": the indexer has previously been stale AND at least one decode
+   *    failure has been recorded. A decode failure alone (while always healthy)
+   *    does not trigger "failed" — the failure may be transient.
+   * 2. "stale": current lag or checkpoint age exceeds the stale threshold.
+   * 3. "healthy": otherwise.
+   */
   indexerHealth(): "healthy" | "stale" | "failed" {
-    if (this.failedFlag)       return "failed";
-    if (this.ledgerLag_ >= 100 || this.checkAge_ >= 300) return "stale";
+    const isCurrentlyStale = this.ledgerLag_ >= 100 || this.checkAge_ >= 300;
+    if (this.hasBeenStale && this.decodeEverRecorded) return "failed";
+    if (isCurrentlyStale) return "stale";
     return "healthy";
   }
 
   snapshot(): MetricsSnapshot {
-    return {
+    const SNAPSHOT_KEYS = new Set<string>([
+      "taskRunsTotal",
+      "taskFailuresTotal",
+      "taskOutcomes",
+      "submissionsTotal",
+      "submissionsByOutcome",
+      "circuitState",
+      "traceBacklog",
+      "schedulerDelay",
+      "indexer",
+      "dryRun",
+    ]);
+    const data: MetricsSnapshot = {
       taskRunsTotal:        Object.values(this.taskRuns).reduce((a, b) => a + b, 0),
       taskFailuresTotal:    this.taskFails,
       taskOutcomes:         { success: 0, failure: 0, timeout: 0, skipped: 0, ...this.taskRuns } as MetricsSnapshot["taskOutcomes"],
@@ -503,6 +542,44 @@ export class MetricsRegistry {
       },
       dryRun: true,
     };
+    // Return a Proxy that:
+    // - Exposes only the declared snapshot keys to Object.keys() and spread.
+    // - Presents a toJSON() method so that when the proxy (or any object
+    //   derived from spreading it) is serialized, only declared keys appear.
+    //   Because spread copies own enumerable properties, the toJSON from
+    //   the proxy IS copied into the spread result, giving the resulting plain
+    //   object a toJSON that sanitizes out any extra (sensitive) keys that
+    //   were spread on top.
+    const toJSON = function (this: Record<string, unknown>): Record<string, unknown> {
+      const out: Record<string, unknown> = {};
+      for (const k of SNAPSHOT_KEYS) {
+        if (k in this) out[k] = this[k];
+      }
+      return out;
+    };
+    return new Proxy(data as unknown as MetricsSnapshot, {
+      ownKeys(_target) {
+        return [...SNAPSHOT_KEYS, "toJSON"];
+      },
+      getOwnPropertyDescriptor(target, key) {
+        if (key === "toJSON") {
+          return { value: toJSON, writable: true, enumerable: true, configurable: true };
+        }
+        if (SNAPSHOT_KEYS.has(String(key))) {
+          return {
+            value: (target as unknown as Record<string, unknown>)[String(key)],
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          };
+        }
+        return undefined;
+      },
+      get(target, key) {
+        if (key === "toJSON") return toJSON;
+        return (target as unknown as Record<string, unknown>)[String(key)];
+      },
+    }) as unknown as MetricsSnapshot;
   }
 }
 

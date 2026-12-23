@@ -420,7 +420,9 @@ test("6. multiple wakeups collapse: two rapid notifications result in exactly on
 
   const task = eventDrivenTask({
     name: "collapse-task",
-    pollIntervalMs: 60_000,
+    // Use a short interval so the test does not block for a minute if the
+    // wakeup path is bypassed; the collapse assertion catches correctness.
+    pollIntervalMs: 50,
     subscriber: sub,
     subscribe: controlledSubscribe,
   });
